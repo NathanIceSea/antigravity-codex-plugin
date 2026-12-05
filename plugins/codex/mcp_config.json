@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "codex": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "timeoutSeconds": -1,
+      "env": {
+        "AGY_CODEX_DATA_DIR": "${PLUGIN_DATA}",
+        "AGY_CODEX_PLUGIN_ROOT": "${PLUGIN_ROOT}"
+      }
+    }
+  }
+}

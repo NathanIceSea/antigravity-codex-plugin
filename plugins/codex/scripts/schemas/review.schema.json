@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "Two or three sentences on the change and its overall quality."
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "needs-changes", "needs-discussion"]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["critical", "major", "minor", "nit"]
+          },
+          "category": {
+            "type": "string",
+            "enum": ["correctness", "security", "performance", "maintainability", "style"]
+          },
+          "file": { "type": "string" },
+          "line": { "type": ["integer", "null"] },
+          "title": { "type": "string" },
+          "detail": {
+            "type": "string",
+            "description": "The problem, and for adversarial reviews a concrete failure scenario."
+          },
+          "suggestion": {
+            "type": "string",
+            "description": "A concrete fix or alternative."
+          }
+        },
+        "required": ["severity", "category", "file", "line", "title", "detail", "suggestion"]
+      }
+    }
+  },
+  "required": ["summary", "verdict", "findings"]
+}

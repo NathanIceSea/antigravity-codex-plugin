@@ -1,0 +1,15 @@
+{
+  "name": "antigravity-codex-plugin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Google Antigravity plugin that drives the OpenAI Codex CLI (app-server v2) as a second model via a local MCP server and background-task wait bridge.",
+  "type": "module",
+  "engines": {
+    "node": ">=18.18"
+  },
+  "scripts": {
+    "test": "node tests/run-tests.mjs",
+    "smoke": "node tests/smoke/codex-smoke.mjs"
+  },
+  "license": "MIT"
+}

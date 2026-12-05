@@ -1,0 +1,619 @@
+#!/usr/bin/env node
+// Zero-dependency Stdio MCP Server (JSON-RPC 2.0) - the primary scheduling and
+// execution center for `antigravity-codex-plugin`.
+//
+// Responsibilities:
+//   - Hosts the warm ControlPlane `codex app-server` for fast metadata/admin calls
+//   - Hosts the loopback-only authenticated WaitServer for Background Task attached waits
+//   - Spawns hermetic per-job workers (attached or detached)
+//   - Decouples waiting (`agy-codex-wait` / `codex_wait`) from result consumption
+//     (`codex_result` / `codex_export_result`)
+//   - Honours MCP `notifications/cancelled` via per-request AbortControllers
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ControlPlane } from "./lib/codex-runtime.mjs";
+import { ArgError, MAX_TIMEOUT_SEC } from "./lib/args.mjs";
+import { failQueuedJob } from "./lib/jobs.mjs";
+import {
+  RUN_KINDS, UserError, cancelCommand, cleanupCommand, conversationsCommand,
+  exportJobResult, getJobResult, modelCommand, modelsCommand, prepareRun,
+  setupCommand, spawnDetachedWorker, statusCommand,
+} from "./lib/service.mjs";
+import { WaitServer } from "./lib/wait-server.mjs";
+
+const SERVER_INFO = { name: "agy-codex", version: "1.0.0" };
+const PROTOCOL_VERSION = "2025-06-18";
+
+const TOOLS = [
+  {
+    name: "codex_start",
+    description:
+      "Prepare and launch a Codex job (ask, plan, research, review, adversarial-review, rescue, or transfer). " +
+      "Returns immediately with jobId, startLine, and (for attached mode) the narrow-prefix waitCommand to run as a Background Task.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        kind: { type: "string", enum: RUN_KINDS, description: "Command kind to execute." },
+        prompt: { type: "string", description: "Request text, plan brief, review focus, or handoff brief." },
+        workspace: { type: "string", description: "Absolute workspace path (defaults to current working directory)." },
+        conversationId: { type: "string", description: "Current Antigravity conversation ID for session-scoped --resume and transfer transcript lookup." },
+        level: { type: "string", enum: ["read", "write", "auto"], description: "Explicit access level override (only when user requested it; never self-escalate). Review, adversarial-review, and transfer allow read only." },
+        model: { type: "string", description: "Optional Codex model slug, label, or alias." },
+        effort: { type: "string", description: "Optional reasoning effort (low, medium, high, xhigh, max, ultra)." },
+        resume: { anyOf: [{ type: "boolean" }, { type: "string" }], description: "true to resume latest thread of this conversation, or a specific thread ID / 6+ char prefix / job ID." },
+        fork: { type: "string", description: "Thread ID, 6+ char prefix, or job ID to fork into a new Codex thread." },
+        detach: { type: "boolean", description: "Run as a detached worker process outside Background Task management." },
+        sync: { type: "boolean", description: "Prefer synchronous MCP codex_wait instead of Background Task waitCommand." },
+        timeoutSec: { type: "integer", minimum: 20, maximum: MAX_TIMEOUT_SEC, description: `Optional job timeout in seconds (20..${MAX_TIMEOUT_SEC}). Omitted means no timeout.` },
+        base: { type: "string", description: "Review only: base branch/ref to diff against HEAD." },
+        commit: { type: "string", description: "Review only: single commit SHA to review." },
+        nativeReview: { type: "boolean", description: "Review only: use Codex's native review/start RPC instead of structured schema review." },
+        source: { type: "string", description: "Transfer only: explicit Antigravity .jsonl transcript path." },
+        webSearch: { type: "string", enum: ["live", "cached", "disabled"], description: "Override Codex native web_search mode (defaults: cached for read/write, live for auto)." },
+      },
+      required: ["kind"],
+    },
+  },
+  {
+    name: "codex_wait",
+    description:
+      "Synchronously wait for a single Codex job to reach a terminal state (done, failed, or cancelled) and return ONLY a compact completion receipt (not the full answer body). " +
+      "Use as --sync fallback when Background Task wait is unavailable, or with cancelOnAbort=false to wait on a detached job.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        jobId: { type: "string", description: "Job ID returned by codex_start." },
+        workspace: { type: "string", description: "Optional workspace path." },
+        cancelOnAbort: { type: "boolean", description: "If true, cancelling this MCP call interrupts the running Codex job. Default false." },
+        maxWaitSec: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: `Optional wait cap in seconds (1..${MAX_TIMEOUT_SEC}) before returning still-running status.` },
+      },
+      required: ["jobId"],
+    },
+  },
+  {
+    name: "codex_result",
+    description:
+      "Read the output of a finished Codex job into context. Decoupled from waiting so the agent can choose full output, a compact summary, or a line slice.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        jobId: { type: "string", description: "Job ID (defaults to latest finished job in workspace)." },
+        workspace: { type: "string", description: "Optional workspace path." },
+        mode: { type: "string", enum: ["full", "summary", "slice"], description: "Retrieval mode (default: full)." },
+        startLine: { type: "integer", minimum: 1, description: "1-based start line when mode='slice'." },
+        maxLines: { type: "integer", minimum: 1, maximum: 2000, description: "Max lines to return when mode='slice' (default 200)." },
+      },
+    },
+  },
+  {
+    name: "codex_export_result",
+    description:
+      "Save a finished Codex job's verbatim Markdown output directly to a file inside the workspace or conversation artifact directory without loading the full payload into LLM context.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        jobId: { type: "string", description: "Job ID (defaults to latest finished job in workspace)." },
+        workspace: { type: "string", description: "Optional workspace path." },
+        conversationId: { type: "string", description: "Current Antigravity conversation ID (permits exporting into its artifact directory)." },
+        destPath: { type: "string", description: "Destination path (absolute, or relative to workspace root)." },
+        overwrite: { type: "boolean", description: "Replace an existing regular file if true (default false)." },
+      },
+      required: ["destPath"],
+    },
+  },
+  {
+    name: "codex_status",
+    description: "Show status for one Codex job (optionally blocking with wait=true) or list recent jobs in the workspace.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        jobId: { type: "string", description: "Specific job ID to inspect." },
+        workspace: { type: "string", description: "Workspace path." },
+        wait: { type: "boolean", description: "Wait up to 9 minutes for jobId to finish (does not cancel job on abort)." },
+        lines: { type: "integer", minimum: 1, description: "Number of recent jobs to list when jobId is omitted (default 10)." },
+      },
+    },
+  },
+  {
+    name: "codex_cancel",
+    description: "Cancel one active Codex job (or all active jobs in the workspace with all=true). Interrupts Codex cleanly via turn/interrupt.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        jobId: { type: "string", description: "Job ID to cancel (defaults to newest active job when all is false)." },
+        workspace: { type: "string", description: "Workspace path." },
+        all: { type: "boolean", description: "Cancel every active job in the workspace." },
+        force: { type: "boolean", description: "Close one explicit stalled job locally after checking its worker." },
+      },
+    },
+  },
+  {
+    name: "codex_conversations",
+    description: "List, inspect, release, or preview/delete plugin-tracked Codex threads (handoff and external threads are never tracked).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        action: { type: "string", enum: ["list", "show", "release", "clean"], description: "Operation (default: list)." },
+        scope: { type: "string", enum: ["session", "workspace", "all"], description: "List filter scope (default: session)." },
+        workspace: { type: "string", description: "Workspace path." },
+        conversationId: { type: "string", description: "Current Antigravity conversation ID." },
+        session: { type: "string", description: "Specific Antigravity conversation ID to filter by." },
+        ids: { type: "array", items: { type: "string" }, description: "Thread IDs (or 6+ char prefixes) for show, release, or clean." },
+        confirm: { type: "string", description: "One-time confirmation token returned by a clean preview." },
+      },
+    },
+  },
+  {
+    name: "codex_cleanup",
+    description: "Age-based cleanup of plugin-tracked Codex threads. Always previews first and returns a one-time 30-minute confirmation token; never deletes without confirm.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        workspace: { type: "string", description: "Workspace path." },
+        olderThan: { type: "string", description: "Minimum inactivity duration such as '7d', '24h', '2w' (default '7d')." },
+        all: { type: "boolean", description: "Select all tracked threads regardless of age." },
+        confirm: { type: "string", description: "One-time confirmation token from a prior preview." },
+      },
+    },
+  },
+  {
+    name: "codex_models",
+    description: "List Codex models available to this account (live from Codex app-server `model/list`, cached 24h) along with supported reasoning efforts and aliases.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        refresh: { type: "boolean", description: "Bypass cache and query Codex live." },
+      },
+    },
+  },
+  {
+    name: "codex_model",
+    description: "Show or set the plugin's default Codex model and reasoning effort. Pass model='default' to fall back to Codex's own current model.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        model: { type: "string", description: "Model slug, display label, alias, or 'default' to reset." },
+        effort: { type: "string", description: "Default reasoning effort (low, medium, high, xhigh, max, ultra)." },
+      },
+    },
+  },
+  {
+    name: "codex_setup",
+    description: "Run health check for Node.js, Codex CLI version, authentication, live model list, sandbox readiness, and host SessionStart binding.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        workspace: { type: "string", description: "Workspace path." },
+        conversationId: { type: "string", description: "Current Antigravity conversation ID." },
+        probe: { type: "boolean", description: "Run a zero-quota read-only command/exec probe to verify host OS sandbox execution." },
+        doctor: { type: "boolean", description: "Also run `codex doctor --json`." },
+      },
+    },
+  },
+];
+
+const TOOLS_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
+
+function matchesSchemaValue(val, schema) {
+  if (!schema || typeof schema !== "object") return true;
+  if (Array.isArray(schema.anyOf)) {
+    return schema.anyOf.some((branch) => matchesSchemaValue(val, branch));
+  }
+  if (schema.type === "string") {
+    if (typeof val !== "string") return false;
+  } else if (schema.type === "boolean") {
+    if (typeof val !== "boolean") return false;
+  } else if (schema.type === "integer") {
+    if (typeof val !== "number" || !Number.isInteger(val)) return false;
+    if (schema.minimum !== undefined && val < schema.minimum) return false;
+    if (schema.maximum !== undefined && val > schema.maximum) return false;
+  } else if (schema.type === "array") {
+    if (!Array.isArray(val)) return false;
+    if (schema.items && !val.every((el) => matchesSchemaValue(el, schema.items))) return false;
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(val)) return false;
+  return true;
+}
+
+function describeSchema(schema) {
+  if (Array.isArray(schema.enum)) return `one of [${schema.enum.join(", ")}]`;
+  if (Array.isArray(schema.anyOf)) return schema.anyOf.map(describeSchema).join(" or ");
+  if (schema.type === "integer") {
+    const bounds = [
+      schema.minimum !== undefined ? `>= ${schema.minimum}` : null,
+      schema.maximum !== undefined ? `<= ${schema.maximum}` : null,
+    ].filter(Boolean).join(" and ");
+    return bounds ? `integer (${bounds})` : "integer";
+  }
+  if (schema.type === "array" && schema.items) return `array of ${describeSchema(schema.items)}`;
+  return schema.type || "valid value";
+}
+
+/** Strict runtime validator enforcing every MCP tool's declared JSON Schema. */
+export function validateToolArgs(tool, rawArgs) {
+  const schema = tool?.inputSchema;
+  if (!schema) return;
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+    throw new ArgError(`Tool "${tool.name}" expects a JSON object of arguments.`);
+  }
+  const props = schema.properties || {};
+  for (const reqKey of schema.required || []) {
+    if (!Object.prototype.hasOwnProperty.call(rawArgs, reqKey) || rawArgs[reqKey] === undefined) {
+      throw new ArgError(`Missing required argument "${reqKey}" for ${tool.name}.`);
+    }
+  }
+  for (const [key, val] of Object.entries(rawArgs)) {
+    if (val === undefined) continue;
+    if (!Object.prototype.hasOwnProperty.call(props, key)) {
+      if (schema.additionalProperties === false) {
+        throw new ArgError(`Unknown argument "${key}" for ${tool.name}.`);
+      }
+      continue;
+    }
+    const propSchema = props[key];
+    if (!matchesSchemaValue(val, propSchema)) {
+      const got = val === null ? "null" : Array.isArray(val) ? "array" : typeof val;
+      throw new ArgError(
+        `Invalid argument "${key}" for ${tool.name}: expected ${describeSchema(propSchema)}, got ${got}.`,
+      );
+    }
+  }
+}
+
+function startArgsToFlags(args) {
+  const flags = {};
+  if (args.level === "read") flags.read = true;
+  if (args.level === "write") flags.write = true;
+  if (args.level === "auto") flags.auto = true;
+  if (args.model !== undefined) flags.model = args.model;
+  if (args.effort !== undefined) flags.effort = args.effort;
+  if (args.resume !== undefined && args.resume !== false) flags.resume = args.resume;
+  if (args.fork !== undefined) flags.fork = args.fork;
+  if (args.detach === true) flags.detach = true;
+  if (args.sync === true) flags.sync = true;
+  if (args.timeoutSec !== undefined) flags.timeout = args.timeoutSec;
+  if (args.base !== undefined) flags.base = args.base;
+  if (args.commit !== undefined) flags.commit = args.commit;
+  if (args.nativeReview === true) flags["native-review"] = true;
+  if (args.source !== undefined) flags.source = args.source;
+  if (args.webSearch !== undefined) flags["web-search"] = args.webSearch;
+  return flags;
+}
+
+export class CodexMcpServer {
+  constructor({ input = process.stdin, output = process.stdout, startWaitServer = true } = {}) {
+    this.input = input;
+    this.output = output;
+    this.controlPlane = new ControlPlane();
+    this.waitServer = startWaitServer ? new WaitServer() : null;
+    this.inFlight = new Map(); // requestId -> AbortController
+    this.buf = "";
+    this.started = false;
+    this.handshake = "new";
+    this.closing = false;
+    this._shutdownPromise = null;
+  }
+
+  _send(msg) {
+    if (!this.output.writable) return;
+    this.output.write(JSON.stringify(msg) + "\n");
+  }
+
+  _ok(id, result) {
+    this._send({ jsonrpc: "2.0", id, result });
+  }
+
+  _err(id, code, message, data = undefined) {
+    const error = data === undefined ? { code, message } : { code, message, data };
+    this._send({ jsonrpc: "2.0", id, error });
+  }
+
+  async start() {
+    if (this.started) return;
+    this.started = true;
+    if (this.waitServer) {
+      await this.waitServer.start();
+    }
+    this.input.setEncoding("utf8");
+    this.input.on("data", (chunk) => this._onData(chunk));
+    this.input.on("end", () => { this.shutdown().catch(() => {}); });
+    this.input.on("close", () => { this.shutdown().catch(() => {}); });
+  }
+
+  shutdown() {
+    if (this._shutdownPromise) return this._shutdownPromise;
+    this._shutdownPromise = this._shutdownInternal();
+    return this._shutdownPromise;
+  }
+
+  async _shutdownInternal() {
+    this.closing = true;
+    for (const ac of this.inFlight.values()) {
+      try { ac.abort("server_shutdown"); } catch {}
+    }
+    this.inFlight.clear();
+    await Promise.allSettled([
+      this.controlPlane.close(),
+      this.waitServer ? this.waitServer.close() : Promise.resolve(),
+    ]);
+  }
+
+  _onData(chunk) {
+    this.buf += chunk;
+    let nl;
+    while ((nl = this.buf.indexOf("\n")) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (line) this._dispatchLine(line);
+    }
+  }
+
+  _dispatchLine(line) {
+    let msg;
+    try { msg = JSON.parse(line); } catch { this._err(null, -32700, "Parse error"); return; }
+    const validId = typeof msg?.id === "string" || Number.isSafeInteger(msg?.id);
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0" ||
+        typeof msg.method !== "string" || !msg.method ||
+        (msg.id !== undefined && !validId) ||
+        (msg.params !== undefined && (!msg.params || typeof msg.params !== "object" || Array.isArray(msg.params)))) {
+      this._err(validId ? msg.id : null, -32600, "Invalid request");
+      return;
+    }
+    const { id, method, params } = msg;
+
+    if (id === undefined) {
+      if (method === "notifications/cancelled") this.inFlight.get(params?.requestId)?.abort("user_cancelled");
+      if (method === "notifications/initialized" && this.handshake === "initializing") this.handshake = "ready";
+      return;
+    }
+    if (this.inFlight.has(id)) { this._err(id, -32600, "Request ID already in flight"); return; }
+
+    this._handleRequest(id, method, params || {}).catch((err) => {
+      this._err(id, -32603, err?.message || "Internal error");
+    });
+  }
+
+  async _handleRequest(id, method, params) {
+    if (method === "initialize") {
+      if (this.handshake !== "new") { this._err(id, -32600, "Already initialized"); return; }
+      this.handshake = "initializing";
+      this._ok(id, {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: SERVER_INFO,
+      });
+      return;
+    }
+    if (method === "ping") {
+      this._ok(id, {});
+      return;
+    }
+    if (this.handshake !== "ready" || this.closing) {
+      this._err(id, -32600, this.closing ? "Server is shutting down" : "Complete MCP initialization first");
+      return;
+    }
+    if (method === "tools/list") {
+      this._ok(id, { tools: TOOLS });
+      return;
+    }
+    if (method === "tools/call") {
+      const ac = new AbortController();
+      this.inFlight.set(id, ac);
+      try {
+        const rawArgs = params.arguments === undefined ? {} : params.arguments;
+        const res = await this._callTool(params.name, rawArgs, ac.signal);
+        if (!ac.signal.aborted) this._ok(id, res);
+      } catch (err) {
+        if (ac.signal.aborted || err?.code === "ABORT_ERR") return;
+        if (err instanceof UserError || err instanceof ArgError) {
+          this._ok(id, { isError: true, content: [{ type: "text", text: err.message }] });
+        } else {
+          this._ok(id, { isError: true, content: [{ type: "text", text: `agy-codex error: ${err?.message || err}` }] });
+        }
+      } finally {
+        this.inFlight.delete(id);
+      }
+      return;
+    }
+    this._err(id, -32601, `Method not found: ${method}`);
+  }
+
+  async _callTool(name, args, signal) {
+    const tool = TOOLS_BY_NAME.get(name);
+    if (!tool) throw new UserError(`Unknown tool: ${name}`);
+    validateToolArgs(tool, args);
+
+    const textResult = (text, structuredContent = undefined) => ({
+      content: [{ type: "text", text }],
+      ...(structuredContent ? { structuredContent } : {}),
+    });
+
+    if (name === "codex_start") {
+      if (this.closing) throw new UserError("Codex MCP server is shutting down; refusing new job.");
+      const flags = startArgsToFlags(args);
+      const prep = await prepareRun(
+        args.kind,
+        { cwd: args.workspace || process.cwd(), conversationId: args.conversationId || null, flags, text: args.prompt || "" },
+        { controlPlane: this.controlPlane, runtimeFile: this.waitServer?.runtimeFile || null, signal, requireHostSession: true },
+      );
+
+      if (this.closing || signal?.aborted) {
+        failQueuedJob(prep.root, prep.id, "cancelled before worker started", { cancelled: true });
+        if (signal?.aborted) throw Object.assign(new Error("Tool call cancelled."), { code: "ABORT_ERR" });
+        throw new UserError("Codex MCP server is shutting down; cancelled queued job.");
+      }
+
+      if (prep.detach) {
+        spawnDetachedWorker(prep.root, prep.id);
+        const msg = [
+          prep.startLine,
+          `Started detached job ${prep.id}.`,
+          `Check progress: codex_status(jobId="${prep.id}")`,
+          `Fetch result:   codex_result(jobId="${prep.id}") or codex_export_result(jobId="${prep.id}", destPath=...)`,
+          `Cancel job:     codex_cancel(jobId="${prep.id}")`,
+        ].join("\n");
+        return textResult(msg, { ...prep, mode: "detached" });
+      }
+
+      if (this.waitServer) {
+        const child = this.waitServer.spawnAttachedWorker(prep.root, prep.id);
+        if (!child) throw new UserError("Codex MCP server is shutting down; cancelled queued job.");
+      } else {
+        spawnDetachedWorker(prep.root, prep.id);
+      }
+
+      const mode = prep.sync ? "sync" : "attached";
+      const nextHint = mode === "sync"
+        ? `Wait synchronously: codex_wait(jobId="${prep.id}", cancelOnAbort=true)`
+        : `Wait via Background Task (BypassSandbox=true, WaitMsBeforeAsync=5000): ${prep.waitCommand}`;
+      const msg = [
+        prep.startLine,
+        `Job ID: ${prep.id} (mode: ${mode})`,
+        nextHint,
+        `After completion, retrieve output with codex_result(jobId="${prep.id}") or save with codex_export_result(jobId="${prep.id}", destPath=...).`,
+      ].join("\n");
+      return textResult(msg, { ...prep, mode });
+    }
+
+    if (name === "codex_wait") {
+      if (!this.waitServer) throw new UserError("Wait service is unavailable.");
+      const res = await this.waitServer.waitForJob(args.jobId, {
+        workspace: args.workspace || null,
+        cancelOnAbort: Boolean(args.cancelOnAbort),
+        maxWaitSec: args.maxWaitSec || null,
+        signal,
+      });
+      return textResult(res.receipt, {
+        jobId: args.jobId,
+        status: res.job?.status || "unknown",
+        threadId: res.job?.threadId || null,
+        timedOutWait: Boolean(res.timedOutWait),
+      });
+    }
+
+    if (name === "codex_result") {
+      const res = await getJobResult({
+        cwd: args.workspace || null,
+        id: args.jobId || null,
+        mode: args.mode || "full",
+        startLine: args.startLine || 1,
+        maxLines: args.maxLines || 200,
+      });
+      return textResult(res.text, {
+        jobId: res.job?.id,
+        status: res.job?.status,
+        ready: res.ready,
+        totalLines: res.totalLines,
+        totalBytes: res.totalBytes,
+        range: res.range,
+      });
+    }
+
+    if (name === "codex_export_result") {
+      const res = exportJobResult({
+        cwd: args.workspace || null,
+        id: args.jobId || null,
+        destPath: args.destPath,
+        overwrite: Boolean(args.overwrite),
+        conversationId: args.conversationId || null,
+      });
+      return textResult(
+        `Exported job ${res.jobId} output (${res.lines} lines, ${res.bytes} bytes) to: ${res.savedTo}`,
+        res,
+      );
+    }
+
+    if (name === "codex_status") {
+      const res = await statusCommand({
+        cwd: args.workspace || null,
+        signal,
+        id: args.jobId || null,
+        wait: Boolean(args.wait),
+        lines: args.lines || 10,
+      });
+      return textResult(res.text);
+    }
+
+    if (name === "codex_cancel") {
+      const res = await cancelCommand({
+        cwd: args.workspace || null,
+        force: Boolean(args.force),
+        id: args.jobId || null,
+        all: Boolean(args.all),
+      });
+      return textResult(res.text, { cancelled: res.cancelled });
+    }
+
+    if (name === "codex_conversations") {
+      const res = await conversationsCommand({
+        cwd: args.workspace || process.cwd(),
+        action: args.action || "list",
+        scope: args.scope || "session",
+        session: args.session || null,
+        conversationId: args.conversationId || null,
+        ids: Array.isArray(args.ids) ? args.ids : [],
+        confirm: args.confirm || null,
+      }, { controlPlane: this.controlPlane, signal });
+      return textResult(res.text);
+    }
+
+    if (name === "codex_cleanup") {
+      const res = await cleanupCommand({
+        cwd: args.workspace || process.cwd(),
+        olderThan: args.olderThan || "7d",
+        all: Boolean(args.all),
+        confirm: args.confirm || null,
+      }, { controlPlane: this.controlPlane, signal });
+      return textResult(res.text, res.token ? { token: res.token, count: res.candidates?.length || 0 } : undefined);
+    }
+
+    if (name === "codex_models") {
+      const res = await modelsCommand({ refresh: Boolean(args.refresh) }, { controlPlane: this.controlPlane, signal });
+      return textResult(res.text);
+    }
+
+    if (name === "codex_model") {
+      const res = await modelCommand({ model: args.model || null, effort: args.effort || null }, { controlPlane: this.controlPlane, signal });
+      return textResult(res.text);
+    }
+
+    if (name === "codex_setup") {
+      const res = await setupCommand({
+        cwd: args.workspace || process.cwd(),
+        conversationId: args.conversationId || null,
+        probe: Boolean(args.probe),
+        doctor: Boolean(args.doctor),
+      }, { controlPlane: this.controlPlane, signal });
+      return textResult(res.text, { ready: res.ready, probe: res.probe });
+    }
+
+    throw new ArgError(`Unknown tool: ${name}`);
+  }
+}
+
+// Entrypoint when executed directly as an MCP stdio server.
+const isDirect = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirect) {
+  const srv = new CodexMcpServer();
+  const stop = async () => {
+    await srv.shutdown();
+    process.exit(0);
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  srv.start().catch((err) => {
+    process.stderr.write(`agy-codex mcp-server fatal: ${err?.stack || err}\n`);
+    process.exit(1);
+  });
+}

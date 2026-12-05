@@ -1,0 +1,193 @@
+#!/usr/bin/env node
+// Thin CLI Companion adapter sharing 100% of `lib/service.mjs` with the MCP Server.
+// Used for standalone terminal runs, debugging, E2E testing, and environments without MCP.
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants as osConstants, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { ArgError, SPECS, parseArgv, parseWithSpec, splitInput, tokenize, validateRunFlags } from "./lib/args.mjs";
+import { ControlPlane } from "./lib/codex-runtime.mjs";
+import {
+  RUN_KINDS, UserError, cancelCommand, cleanupCommand, conversationsCommand,
+  executeJob, exportJobResult, getJobResult, modelCommand, modelsCommand,
+  prepareRun, setupCommand, spawnDetachedWorker, statusCommand,
+} from "./lib/service.mjs";
+
+const out = (s = "") => process.stdout.write(s.endsWith("\n") ? s : s + "\n");
+
+function readInputFile(transport) {
+  if (!transport.input) return "";
+  const file = resolve(transport.input);
+  let raw;
+  try { raw = readFileSync(file, "utf8"); } catch (e) { throw new UserError(`Cannot read input file ${file}: ${e.message}`); }
+  try { unlinkSync(file); } catch {}
+  return raw;
+}
+
+function readRunInput(sub, transport, tokens) {
+  const spec = SPECS[sub];
+  const fromArgv = parseWithSpec(tokens, spec, { stopAtText: true });
+  const fromFile = splitInput(readInputFile(transport), spec);
+  for (const name of Object.keys(fromArgv.flags)) {
+    if (Object.prototype.hasOwnProperty.call(fromFile.flags, name)) {
+      throw new ArgError(`--${name} was given more than once.`);
+    }
+  }
+  const flags = { ...fromFile.flags, ...fromArgv.flags };
+  const text = [fromFile.text, fromArgv.rest.join(" ")].filter(Boolean).join("\n").trim();
+  validateRunFlags(sub, flags, text);
+  return { flags, text };
+}
+
+function readAdminInput(sub, transport, tokens) {
+  const all = [...tokens, ...tokenize(readInputFile(transport))];
+  return parseWithSpec(all, SPECS[sub]);
+}
+
+function printHelp() {
+  out([
+    "agy-codex companion CLI",
+    "",
+    "Run commands:   ask | plan | research | review | adversarial-review | rescue | transfer",
+    "Job commands:   status | result | cancel",
+    "Threads:        conversations [list|show|release|clean] | cleanup",
+    "Models & setup: models | model | setup | new-input | help",
+    "",
+    "Common run options: --read | --write | --auto | --model <m> | --effort <e> |",
+    "                    --resume [id] | --fork <id> | --detach | --sync | --timeout <s> |",
+    "                    --web-search <live|cached|disabled>",
+  ].join("\n"));
+}
+
+async function main() {
+  const { sub, transport, tokens } = parseArgv(process.argv.slice(2));
+  const cwd = transport.cwd ? resolve(transport.cwd) : process.cwd();
+  const conversationId = transport.session || null;
+
+  if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
+    printHelp();
+    return 0;
+  }
+
+  if (sub === "new-input") {
+    const file = join(tmpdir(), `agy-codex-input-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
+    writeFileSync(file, "", { encoding: "utf8", mode: 0o600 });
+    out(file);
+    return 0;
+  }
+
+  const cp = new ControlPlane({ idleMs: 0 });
+  try {
+    if (RUN_KINDS.includes(sub)) {
+      const { flags, text } = readRunInput(sub, transport, tokens);
+      const prep = await prepareRun(sub, { cwd, conversationId, flags, text }, { controlPlane: cp });
+      if (prep.detach) {
+        spawnDetachedWorker(prep.root, prep.id);
+        out(`${prep.startLine}\nStarted detached job ${prep.id}.\nCheck progress with \`status ${prep.id}\`; fetch output with \`result ${prep.id}\`.`);
+        return 0;
+      }
+      out(prep.startLine);
+      const res = await executeJob(prep.root, prep.id);
+      if (res.fullText) out(res.fullText.trimEnd());
+      else out(res.receipt);
+      return res.signal ? 128 + (osConstants.signals[res.signal] || 0) : res.ok ? 0 : 1;
+    }
+
+    if (sub === "status") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      const res = await statusCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] || null, wait: Boolean(flags.wait), lines: flags.lines ? Number(flags.lines) : 10 });
+      out(res.text);
+      return 0;
+    }
+
+    if (sub === "result") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      if (flags["save-to"]) {
+        const exp = exportJobResult({
+          cwd: transport.cwd ? cwd : null,
+          id: positionals[0] || null,
+          destPath: flags["save-to"],
+          overwrite: Boolean(flags.overwrite),
+          conversationId,
+        });
+        out(`Exported job ${exp.jobId} (${exp.lines} lines, ${exp.bytes} bytes) to ${exp.savedTo}`);
+        return 0;
+      }
+      const res = await getJobResult({
+        cwd: transport.cwd ? cwd : null,
+        id: positionals[0] || null,
+        mode: flags.mode || "full",
+        startLine: flags["start-line"] ? Number(flags["start-line"]) : 1,
+        maxLines: flags["max-lines"] ? Number(flags["max-lines"]) : 200,
+      });
+      out(res.text);
+      return res.ready && res.job?.status === "done" ? 0 : (res.ready ? 1 : 0);
+    }
+
+    if (sub === "cancel") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      const res = await cancelCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] || null, all: Boolean(flags.all), force: Boolean(flags.force) });
+      out(res.text);
+      return 0;
+    }
+
+    if (sub === "models") {
+      const { flags } = readAdminInput(sub, transport, tokens);
+      const res = await modelsCommand({ refresh: Boolean(flags.refresh) }, { controlPlane: cp });
+      out(res.text);
+      return 0;
+    }
+
+    if (sub === "model") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      const res = await modelCommand({ model: positionals.join(" ").trim() || null, effort: flags.effort || null }, { controlPlane: cp });
+      out(res.text);
+      return 0;
+    }
+
+    if (sub === "conversations") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      const first = positionals[0];
+      const knownActions = new Set(["list", "show", "release", "clean"]);
+      const action = knownActions.has(first) ? first : "list";
+      const ids = knownActions.has(first) ? positionals.slice(1) : positionals;
+      const scope = flags.all ? "all" : flags.workspace ? "workspace" : "session";
+      const res = await conversationsCommand({
+        cwd, action, scope, session: flags.session || null, conversationId, ids, confirm: flags.confirm || null,
+      }, { controlPlane: cp });
+      out(res.text);
+      return 0;
+    }
+
+    if (sub === "cleanup") {
+      const { flags } = readAdminInput(sub, transport, tokens);
+      const res = await cleanupCommand({
+        cwd, olderThan: flags["older-than"] || "7d", all: Boolean(flags.all), confirm: flags.confirm || null,
+      }, { controlPlane: cp });
+      out(res.text);
+      return 0;
+    }
+
+    if (sub === "setup") {
+      const { flags } = readAdminInput(sub, transport, tokens);
+      const res = await setupCommand({ cwd, probe: Boolean(flags.probe), doctor: Boolean(flags.doctor), conversationId }, { controlPlane: cp });
+      out(res.text);
+      return res.ready ? 0 : 1;
+    }
+
+    throw new ArgError(`Unknown command: ${sub}`);
+  } finally {
+    await cp.close();
+  }
+}
+
+main()
+  .then((code) => { process.exitCode = code; })
+  .catch((err) => {
+    if (err instanceof ArgError || err instanceof UserError) {
+      process.stderr.write(`${err.message}\n`);
+      process.exitCode = 1;
+    } else {
+      process.stderr.write(`agy-codex error: ${err?.stack || err}\n`);
+      process.exitCode = 1;
+    }
+  });

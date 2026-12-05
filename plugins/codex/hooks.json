@@ -1,0 +1,11 @@
+{
+  "agy-codex-session-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/session-hook.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

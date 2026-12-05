@@ -1,0 +1,479 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { jobPaths } from "../plugins/codex/scripts/lib/jobs.mjs";
+import { formatWaitCommand } from "../plugins/codex/scripts/lib/service.mjs";
+import { MCP_SERVER, SESSION_HOOK, WAIT_CLIENT, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
+
+function startMcpClient(env) {
+  const child = spawn(process.execPath, [MCP_SERVER], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  let nextId = 1;
+  let buf = "";
+  const pending = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (d) => {
+    buf += d;
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      }
+    }
+  });
+  const request = (method, params = {}) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  };
+  const notify = (method, params = {}) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  };
+  const callTool = (name, args = {}) => request("tools/call", { name, arguments: args });
+  const close = async () => {
+    try { child.stdin.end(); } catch {}
+    await new Promise((r) => {
+      child.once("close", r);
+      setTimeout(() => { try { child.kill(); } catch {} r(); }, 2000).unref?.();
+    });
+  };
+  return { child, request, notify, callTool, close };
+}
+
+function runWaitClient(args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [WAIT_CLIENT, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", () => {
+  it("runs full attached flow: codex_start -> wait-client receipt -> codex_result (full/summary/slice) -> codex_export_result", async () => {
+    const tmp = makeTempDir();
+    const repo = makeGitRepo(join(tmp, "repo"));
+    const env = makeFakeEnv(tmp);
+    const mcp = startMcpClient(env);
+    try {
+      const init = await mcp.request("initialize", { protocolVersion: "2025-03-26", clientInfo: { name: "test", version: "1.0" } });
+      assert.equal(init.serverInfo.name, "agy-codex");
+      assert.equal(init.protocolVersion, "2025-06-18");
+      mcp.notify("notifications/initialized", {});
+
+      const list = await mcp.request("tools/list");
+      assert.ok(list.tools.some((t) => t.name === "codex_start"));
+      assert.ok(list.tools.some((t) => t.name === "codex_export_result"));
+
+      const setup = await mcp.callTool("codex_setup", { workspace: repo, conversationId: "conv-e2e", probe: true });
+      assert.deepEqual(setup.structuredContent.probe, { ok: true, exitCode: 0, error: null });
+      assert.equal(setup.structuredContent.ready, true);
+      assert.match(setup.content[0].text, /Model list: OK \(3 models, live\)/);
+
+      const started = await mcp.callTool("codex_start", {
+        kind: "ask",
+        workspace: repo,
+        conversationId: "conv-e2e",
+        prompt: "Explain cache invalidation",
+      });
+      assert.equal(started.isError, undefined);
+      const { id: jobId, waitCommand, runtimeFile } = started.structuredContent;
+      assert.ok(jobId);
+      assert.ok(runtimeFile);
+      assert.ok(waitCommand.includes(jobId));
+      // PowerShell rejects a bare double-quoted executable without `&`; plain paths stay unquoted
+      if (process.platform === "win32") {
+        assert.ok(!waitCommand.startsWith('"'), `waitCommand must be PowerShell-runnable, got: ${waitCommand}`);
+      }
+
+      // Simulate Antigravity Background Task running wait-client (even without inheriting AGY_CODEX_HOME)
+      const waited = await runWaitClient(["--runtime", runtimeFile, "--workspace", repo, jobId], env);
+      assert.equal(waited.code, 0, waited.stderr);
+      assert.match(waited.stdout, /finished: done/);
+      assert.match(waited.stdout, /codex_result/);
+      // Verify decoupled wait does NOT dump the full body text
+      assert.ok(!waited.stdout.includes("Overrides:"));
+
+      // Now read full, summary, and slice via codex_result
+      const full = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "full" });
+      assert.match(full.content[0].text, /Fake Codex reply/);
+      assert.match(full.content[0].text, /\[codex\] thread confirmed/);
+
+      const summary = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "summary" });
+      assert.match(summary.content[0].text, /finished: done/);
+
+      const slice = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "slice", startLine: 1, maxLines: 2 });
+      assert.deepEqual(slice.structuredContent.range, { startLine: 1, endLine: 2 });
+      const empty = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "slice", startLine: 50000 });
+      assert.equal(empty.structuredContent.range, null);
+      assert.equal(empty.content[0].text, "");
+
+      // Export directly to workspace file
+      const exported = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "docs/codex-out.md" });
+      assert.equal(exported.isError, undefined);
+      assert.ok(existsSync(join(repo, "docs/codex-out.md")));
+      assert.match(readFileSync(join(repo, "docs/codex-out.md"), "utf8"), /Fake Codex reply/);
+
+      // Path traversal outside workspace must be rejected
+      const badExport = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: join(tmp, "escaped.md") });
+      assert.equal(badExport.isError, true);
+      assert.match(badExport.content[0].text, /Refusing to export outside/);
+    } finally {
+      await mcp.close();
+      cleanDir(tmp);
+    }
+  });
+
+  it("cancels running Codex job immediately when Background Task wait-client is killed (socket disconnect)", async () => {
+    const tmp = makeTempDir();
+    const repo = makeGitRepo(join(tmp, "repo"));
+    const env = makeFakeEnv(tmp);
+    const mcp = startMcpClient(env);
+    try {
+      await mcp.request("initialize", { protocolVersion: "2025-06-18" });
+      mcp.notify("notifications/initialized", {});
+      const started = await mcp.callTool("codex_start", {
+        kind: "ask",
+        workspace: repo,
+        conversationId: "conv-kill",
+        prompt: "TRIGGER_SLOW_TURN wait for kill",
+      });
+      const jobId = started.structuredContent.id;
+      const runtimeFile = started.structuredContent.runtimeFile;
+
+      const waiter = spawn(process.execPath, [WAIT_CLIENT, "--runtime", runtimeFile, "--workspace", repo, jobId], {
+        env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+      });
+      let waiterExited = false;
+      const waiterClosed = new Promise((r) => waiter.once("close", () => { waiterExited = true; r(); }));
+
+      // Wait until first progress line proves wait-client is connected and turn started
+      await new Promise((resolve) => {
+        let seen = "";
+        waiter.stdout.setEncoding("utf8");
+        waiter.stdout.on("data", (d) => {
+          seen += d;
+          if (seen.includes("turn started") || seen.includes("commandExecution")) resolve();
+        });
+        waiter.once("close", resolve);
+        setTimeout(resolve, 2000).unref?.();
+      });
+
+      // Simulate Background Task kill (force kill!)
+      if (!waiterExited) waiter.kill("SIGKILL");
+      await waiterClosed;
+
+      // Wait briefly for worker to process cancel.request + turn/interrupt
+      let finalStatus = null;
+      for (let i = 0; i < 30; i++) {
+        const st = await mcp.callTool("codex_status", { jobId, workspace: repo });
+        if (st.content[0].text.includes("cancelled")) { finalStatus = st.content[0].text; break; }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(finalStatus, "job should transition to cancelled on wait socket disconnect");
+      const res = await mcp.callTool("codex_result", { jobId, workspace: repo });
+      assert.match(res.content[0].text, /Partial analysis before stop/);
+    } finally {
+      await mcp.close();
+      cleanDir(tmp);
+    }
+  });
+
+  it("supports --resume (session-scoped + short prefix), --fork, --detach, transfer (not in ledger), and two-step cleanup", async () => {
+    const tmp = makeTempDir();
+    const repo = makeGitRepo(join(tmp, "repo"));
+    const env = makeFakeEnv(tmp);
+
+    // Simulate SessionStart hook writing transcript path for conv-hand
+    const trDir = join(env.AGY_APP_DATA_DIR, "brain", "conv-hand", ".system_generated", "logs");
+    mkdirSync(trDir, { recursive: true });
+    const trPath = join(trDir, "transcript.jsonl");
+    writeFileSync(trPath, '{"role":"user","text":"design context"}\n', "utf8");
+    const hook = spawn(process.execPath, [SESSION_HOOK], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    hook.stdin.end(JSON.stringify({ conversationId: "conv-hand", workspacePaths: [repo], transcriptPath: trPath, cwd: repo }));
+    await new Promise((r) => hook.once("close", r));
+
+    const mcp = startMcpClient(env);
+    try {
+      await mcp.request("initialize", { protocolVersion: "2025-06-18" });
+      mcp.notify("notifications/initialized", {});
+
+      // 1. Detached job in conv-hand
+      const det = await mcp.callTool("codex_start", {
+        kind: "ask", workspace: repo, conversationId: "conv-hand", detach: true, prompt: "first question",
+      });
+      assert.equal(det.structuredContent.mode, "detached");
+      const wait1 = await mcp.callTool("codex_wait", { jobId: det.structuredContent.id, workspace: repo });
+      assert.match(wait1.content[0].text, /finished: done/);
+      const thread1 = wait1.structuredContent.threadId;
+      assert.ok(thread1);
+
+      // 2. Bare resume in another conversation MUST fail (session isolation)
+      const crossFail = await mcp.callTool("codex_start", {
+        kind: "ask", workspace: repo, conversationId: "conv-other", resume: true, prompt: "follow up",
+      });
+      assert.equal(crossFail.isError, true);
+      assert.match(crossFail.content[0].text, /no earlier Codex thread to resume/);
+
+      // 3. Explicit short 8-char prefix fork succeeds and creates a new thread
+      const forked = await mcp.callTool("codex_start", {
+        kind: "ask", workspace: repo, conversationId: "conv-other", fork: thread1.slice(0, 8), sync: true, prompt: "try alternative",
+      });
+      const waitFork = await mcp.callTool("codex_wait", { jobId: forked.structuredContent.id, workspace: repo });
+      const threadFork = waitFork.structuredContent.threadId;
+      assert.ok(threadFork && threadFork !== thread1);
+
+      // 4. Transfer copies transcript read-only, outputs `codex resume`, and does NOT enter ledger
+      const trStart = await mcp.callTool("codex_start", {
+        kind: "transfer", workspace: repo, conversationId: "conv-hand", sync: true, prompt: "Handoff brief: continue refactor",
+      });
+      const trWait = await mcp.callTool("codex_wait", { jobId: trStart.structuredContent.id, workspace: repo });
+      assert.match(trWait.content[0].text, /finished: done/);
+      const trRes = await mcp.callTool("codex_result", { jobId: trStart.structuredContent.id, workspace: repo });
+      assert.match(trRes.content[0].text, /codex resume /);
+      const transferThread = trWait.structuredContent.threadId;
+
+      // 5. Conversations list shows thread1 & threadFork, NEVER transferThread
+      const convs = await mcp.callTool("codex_conversations", { workspace: repo, scope: "all" });
+      assert.ok(convs.content[0].text.includes(thread1.slice(0, 8)));
+      assert.ok(convs.content[0].text.includes(threadFork.slice(0, 8)));
+      assert.ok(!convs.content[0].text.includes(transferThread.slice(0, 8)));
+
+      // 6. Two-step cleanup preview -> confirm deletes tracked threads
+      const preview = await mcp.callTool("codex_cleanup", { workspace: repo, all: true });
+      const token = preview.structuredContent.token;
+      assert.ok(token);
+      const cleaned = await mcp.callTool("codex_cleanup", { workspace: repo, confirm: token });
+      assert.match(cleaned.content[0].text, /Deleted or already absent: 2 Codex thread/);
+    } finally {
+      await mcp.close();
+      cleanDir(tmp);
+    }
+  });
+
+  it("cancels an active job when MCP client sends notifications/cancelled on codex_wait(cancelOnAbort=true)", async () => {
+    const tmp = makeTempDir();
+    const repo = makeGitRepo(join(tmp, "repo"));
+    const env = makeFakeEnv(tmp);
+    const mcp = startMcpClient(env);
+    try {
+      await mcp.request("initialize", { protocolVersion: "2025-06-18" });
+      mcp.notify("notifications/initialized", {});
+      const started = await mcp.callTool("codex_start", {
+        kind: "ask", workspace: repo, conversationId: "conv-mcp-cancel", sync: true, prompt: "TRIGGER_SLOW_TURN mcp cancel",
+      });
+      const jobId = started.structuredContent.id;
+      const waitReqId = 999;
+      const messages = [];
+      const collect = (chunk) => messages.push(chunk);
+      mcp.child.stdout.on("data", collect);
+      const send = (message) => mcp.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+      send({ id: waitReqId, method: "tools/call",
+        params: { name: "codex_wait", arguments: { jobId, workspace: repo, cancelOnAbort: true } } });
+      mcp.notify("notifications/cancelled", { requestId: waitReqId, reason: "user stopped" });
+      await mcp.request("ping", {});
+      let finalStatus = null;
+      for (let i = 0; i < 30; i++) {
+        const st = await mcp.callTool("codex_status", { jobId, workspace: repo });
+        if (st.content[0].text.includes("cancelled")) { finalStatus = st.content[0].text; break; }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.ok(finalStatus, "job should transition to cancelled on MCP notifications/cancelled");
+      assert.ok(!messages.join("").includes('"id":' + waitReqId));
+      mcp.child.stdout.off("data", collect);
+    } finally {
+      await mcp.close();
+      cleanDir(tmp);
+    }
+  });
+
+  it("enforces strict MCP schema validation, config/read fail-closed, safe export, and literal waitCommand quoting", async () => {
+    // 1. formatWaitCommand preserves $ and quotes literally on Windows PowerShell and POSIX
+    assert.equal(
+      formatWaitCommand("K:\\tools\\agy-codex-wait.cmd", "C:\\data\\wait.json", "20261203-010203-abcd", { win: true }),
+      "K:\\tools\\agy-codex-wait.cmd --runtime C:\\data\\wait.json 20261203-010203-abcd",
+    );
+    assert.equal(
+      formatWaitCommand("C:\\My $Dir\\O'Brien\\agy-codex-wait.cmd", "C:\\a $env:PATH\\wait.json", "20261203-010203-abcd", { win: true }),
+      "& 'C:\\My $Dir\\O''Brien\\agy-codex-wait.cmd' --runtime 'C:\\a $env:PATH\\wait.json' 20261203-010203-abcd",
+    );
+    assert.equal(
+      formatWaitCommand("/opt/my $dir/o'brien/agy-codex-wait", "/tmp/$HOME/wait.json", "20261203-010203-abcd", { win: false }),
+      "'/opt/my $dir/o'\\''brien/agy-codex-wait' --runtime '/tmp/$HOME/wait.json' 20261203-010203-abcd",
+    );
+    assert.throws(() => formatWaitCommand("a\nb", null, "20261203-010203-abcd", { win: true }), /Unsafe control character/);
+
+    const tmp = makeTempDir();
+    const repo = makeGitRepo(join(tmp, "repo"));
+    const outsideDir = join(tmp, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    const env = makeFakeEnv(tmp);
+    const mcp = startMcpClient(env);
+    try {
+      await mcp.request("initialize", { protocolVersion: "2025-06-18" });
+      mcp.notify("notifications/initialized", {});
+
+      // 2. Reject string "false" boolean coercion, invalid level enum, removed/unknown args, and cross-kind flags
+      const badBool = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi", detach: "false" });
+      assert.equal(badBool.isError, true);
+      assert.match(badBool.content[0].text, /Invalid argument "detach"/);
+
+      const removedFlag = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi", allowSensitive: true });
+      assert.equal(removedFlag.isError, true);
+      assert.match(removedFlag.content[0].text, /Unknown argument "allowSensitive"/);
+
+      const badLevel = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi", level: "admin" });
+      assert.equal(badLevel.isError, true);
+      assert.match(badLevel.content[0].text, /Invalid argument "level"/);
+
+      const unknownArg = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi", bogus: 123 });
+      assert.equal(unknownArg.isError, true);
+      assert.match(unknownArg.content[0].text, /Unknown argument "bogus"/);
+
+      const wrongKindFlag = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi", base: "main" });
+      assert.equal(wrongKindFlag.isError, true);
+      assert.match(wrongKindFlag.content[0].text, /not allowed for ask/);
+
+      const transferResume = await mcp.callTool("codex_start", { kind: "transfer", workspace: repo, prompt: "handoff", resume: true });
+      assert.equal(transferResume.isError, true);
+      assert.match(transferResume.content[0].text, /not allowed for transfer/);
+
+      // 2b. Verify level & kind are completely decoupled: ask, plan, research, review, and transfer
+      // at level="read" produce identical codexConfig (including identical default web_search="cached")
+      writeFileSync(join(repo, "dirty.txt"), "review me\n", "utf8");
+      const prevHome = process.env.AGY_CODEX_HOME;
+      process.env.AGY_CODEX_HOME = env.AGY_CODEX_HOME;
+      try {
+        const readSpecs = [];
+        for (const [k, prompt] of [
+          ["ask", "q"],
+          ["plan", "brief"],
+          ["research", "topic"],
+          ["review", "focus"],
+          ["transfer", "handoff"],
+        ]) {
+          const st = await mcp.callTool("codex_start", { kind: k, workspace: repo, sync: true, prompt });
+          assert.equal(st.isError, undefined, `${k} failed: ${st.content?.[0]?.text}`);
+          await mcp.callTool("codex_wait", { jobId: st.structuredContent.id, workspace: repo });
+          const spec = JSON.parse(readFileSync(jobPaths(st.structuredContent.workspace, st.structuredContent.id).spec, "utf8"));
+          readSpecs.push({ kind: k, codexConfig: spec.codexConfig });
+        }
+        for (const s of readSpecs.slice(1)) {
+          assert.deepEqual(
+            s.codexConfig,
+            readSpecs[0].codexConfig,
+            `${s.kind} at level=read must produce identical codexConfig to ask`,
+          );
+        }
+      } finally {
+        if (prevHome === undefined) delete process.env.AGY_CODEX_HOME;
+        else process.env.AGY_CODEX_HOME = prevHome;
+      }
+
+      // 3. Complete one real job to test safe export semantics
+      const okStart = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, sync: true, prompt: "export test" });
+      assert.equal(okStart.isError, undefined);
+      assert.ok(Array.isArray(okStart.structuredContent.waitArgv));
+      const jobId = okStart.structuredContent.id;
+      await mcp.callTool("codex_wait", { jobId, workspace: repo });
+
+      // Export rejects overwrite="false" string (type error) and refuses existing file when overwrite=false
+      const badOverwriteType = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md", overwrite: "false" });
+      assert.equal(badOverwriteType.isError, true);
+      assert.match(badOverwriteType.content[0].text, /Invalid argument "overwrite"/);
+
+      const exp1 = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md" });
+      assert.equal(exp1.isError, undefined);
+      const expDup = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md", overwrite: false });
+      assert.equal(expDup.isError, true);
+      assert.match(expDup.content[0].text, /Destination already exists/);
+      const expOv = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md", overwrite: true });
+      assert.equal(expOv.isError, undefined);
+
+      // Export rejects parent directory symlink escape & leaf symlink (when OS allows creating links)
+      const linkParent = join(repo, "escaped-dir");
+      let parentLinked = false;
+      try {
+        symlinkSync(outsideDir, linkParent, process.platform === "win32" ? "junction" : "dir");
+        parentLinked = true;
+      } catch {}
+      if (parentLinked) {
+        const expParentLink = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "escaped-dir/leak.md" });
+        assert.equal(expParentLink.isError, true);
+        assert.match(expParentLink.content[0].text, /symlink|redirected/i);
+        assert.equal(existsSync(join(outsideDir, "leak.md")), false);
+      }
+
+      const insideTarget = join(repo, "important.txt");
+      writeFileSync(insideTarget, "KEEP_ME\n", "utf8");
+      const leafLink = join(repo, "leaf-link.md");
+      let leafLinked = false;
+      try {
+        symlinkSync(insideTarget, leafLink, "file");
+        leafLinked = true;
+      } catch {}
+      if (leafLinked) {
+        const expLeafLink = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "leaf-link.md", overwrite: true });
+        assert.equal(expLeafLink.isError, true);
+        assert.match(expLeafLink.content[0].text, /symlink/i);
+        assert.equal(readFileSync(insideTarget, "utf8"), "KEEP_ME\n");
+      }
+    } finally {
+      await mcp.close();
+    }
+
+    // 4. config/read failure MUST fail closed on read/write, while auto still starts
+    const failCfgMcp = startMcpClient({ ...env, FAKE_CODEX_FAIL_CONFIG: "1" });
+    try {
+      await failCfgMcp.request("initialize", { protocolVersion: "2025-06-18" });
+      failCfgMcp.notify("notifications/initialized", {});
+      const blockedRead = await failCfgMcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi" });
+      assert.equal(blockedRead.isError, true);
+      assert.match(blockedRead.content[0].text, /Refusing to start read run without verified MCP isolation/);
+
+      const blockedWrite = await failCfgMcp.callTool("codex_start", { kind: "rescue", workspace: repo, prompt: "fix" });
+      assert.equal(blockedWrite.isError, true);
+      assert.match(blockedWrite.content[0].text, /Refusing to start write run without verified MCP isolation/);
+
+      const autoStart = await failCfgMcp.callTool("codex_start", { kind: "ask", level: "auto", workspace: repo, sync: true, prompt: "ok" });
+      assert.equal(autoStart.isError, undefined, autoStart.content?.[0]?.text);
+    } finally {
+      await failCfgMcp.close();
+    }
+
+    // 5. Mandatory OS sandbox: without sandbox, codex_setup reports ready=false and ALL levels refuse startup
+    const noSbMcp = startMcpClient({ ...env, AGY_CODEX_SANDBOX: "0" });
+    try {
+      await noSbMcp.request("initialize", { protocolVersion: "2025-06-18" });
+      noSbMcp.notify("notifications/initialized", {});
+      const setupNoSb = await noSbMcp.callTool("codex_setup", { workspace: repo });
+      assert.equal(setupNoSb.structuredContent.ready, false);
+      assert.match(setupNoSb.content[0].text, /Sandbox: UNAVAILABLE/);
+      assert.match(setupNoSb.content[0].text, /Ready: NO/);
+
+      for (const level of ["read", "write", "auto"]) {
+        const res = await noSbMcp.callTool("codex_start", { kind: "ask", level, workspace: repo, prompt: "hi" });
+        assert.equal(res.isError, true, `level=${level} must fail closed without sandbox`);
+        assert.match(res.content[0].text, /OS sandbox is unavailable/);
+      }
+    } finally {
+      await noSbMcp.close();
+      cleanDir(tmp);
+    }
+  });
+});

@@ -1,0 +1,299 @@
+# agy-codex: OpenAI Codex for Google Antigravity
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+Use **OpenAI Codex** (through your local `codex` CLI) as an independent second model inside
+**Google Antigravity** (Antigravity 2.0 App, Antigravity IDE, and `agy` CLI): ask for a blind
+independent plan and compare it side by side, run structured or adversarial code reviews, do
+web-sourced research, delegate scoped edits, or hand the whole task and session context over to
+interactive Codex.
+
+> **Unofficial.** A community plugin, not affiliated with or endorsed by Google or OpenAI. Its
+> command design, safety boundaries, and engineering conventions are modeled after
+> [claude-agy-plugin](https://github.com/NathanIceSea/claude-agy-plugin) and built natively for
+> Google Antigravity.
+
+## How it works
+
+When you run a `/codex` command (or ask in plain language), `agy-codex` starts a dedicated
+**job** with your local Codex CLI: Codex reads the files it needs, runs allowed commands or web
+searches, writes an answer, and exits. Antigravity stays responsive while Codex works, shows live
+progress in **Background Tasks**, and wakes up automatically when the job ends.
+
+Three core concepts control every run:
+
+- **Access level (`read`, `write`, or `auto`):** decides whether Codex can edit files, run
+  mutating commands, or use your configured external MCP servers. Each job applies its level
+  temporarily for that run only and **never modifies `~/.codex/config.toml`**, while repeating the
+  same boundary at the top of the prompt as a **session policy**.
+- **Workspace:** the root directory Codex operates in. Inside a Git repository, this is the
+  repository root; outside Git, it is the current working directory.
+- **Decoupled result viewing:** when a job finishes, Antigravity receives only a short
+  **completion receipt** first. You (or Antigravity) can then load the full answer, a summary, or a
+  line slice into chat, or save the verbatim Markdown straight to a file so you can review a long
+  plan or code review before spending main-agent context.
+
+Everything Codex reads is sent to OpenAI: prompts, code, diffs, and (for `/codex transfer`) a
+private copy of the current Antigravity session transcript. Do not send material you cannot share
+with a third party.
+
+## Before you start
+
+- **Google Antigravity** (Antigravity 2.0 App, Antigravity IDE, or `agy` CLI) with plugin support.
+- **Node.js 18.18 or later.** The plugin has zero third-party runtime dependencies.
+- **OpenAI Codex CLI** (`npm install -g @openai/codex`), version `0.150.0` or later, signed in via
+  `codex login` (ChatGPT subscription or API key).
+- **Codex OS sandbox** (Windows 11 24H2+ sandbox / macOS Seatbelt / Linux Landlock) - **required**
+  for all three access levels (`read`, `write`, `auto`). Without a working OS sandbox, jobs refuse
+  to start instead of falling back to unsandboxed execution.
+
+## Install and verify
+
+### Global install (all workspaces - Antigravity 2.0 App / IDE / `agy` CLI)
+
+Symlink or copy `plugins/codex` into `~/.gemini/config/plugins/agy-codex`:
+
+```bash
+mkdir -p ~/.gemini/config/plugins
+ln -s "$(pwd)/plugins/codex" ~/.gemini/config/plugins/agy-codex
+```
+
+On Windows PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null
+Copy-Item -Recurse -Force ".\plugins\codex" "$HOME\.gemini\config\plugins\agy-codex"
+```
+
+### Single workspace only
+
+```bash
+mkdir -p /path/to/your/project/.agents/plugins
+cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
+```
+
+### Verify setup
+
+Open Antigravity and run `/codex setup` (or ask *"Check if Codex is set up"*). It checks Node.js,
+Codex CLI version, login status, live account models, sandbox readiness, and `SessionStart` hook
+binding.
+
+Pass `--probe` (`/codex setup --probe`) to run a **zero-model-call** read-only command inside the
+host OS sandbox and verify its exit code and output directly.
+
+On your first attached run, Antigravity prompts once to run `bin/agy-codex-wait` outside the
+terminal sandbox. Clicking **Always Allow** scopes approval strictly to that local wait client. If
+your environment forbids bypassing the terminal sandbox, pass `--sync` or `--detach` instead.
+
+## Getting started
+
+Common slash commands:
+
+```text
+/codex ask Where does this repository invalidate its cache?
+/codex plan
+/codex research What are the trade-offs between Node's built-in test runner and Vitest?
+/codex review --base main
+/codex adversarial-review focus on cancellation races and error recovery
+/codex rescue Fix the add() bug in calc.js and verify with npm test
+/codex transfer
+```
+
+Natural language works the same way across Antigravity: *"Have Codex write an independent plan for
+this refactor and save it to docs/codex-plan.md for me to read first"*, *"Resume the last Codex
+thread at --write level and apply finding #2"*, or *"Fork that Codex thread to try an event-driven
+alternative"*.
+
+`/codex plan` and `/codex transfer` work without extra arguments: Antigravity writes a brief from
+the current conversation. For `/codex plan`, the brief states only goals, constraints, and
+acceptance criteria - never Antigravity's own plan - so Codex forms an independent view before you
+compare both side by side. For `/codex transfer`, Codex reads the handoff brief plus a private
+copy of the session transcript, summarizes its understanding, and prints the exact
+`codex resume <thread-id>` command to continue interactively in a terminal or Codex Desktop App.
+
+### What you see during a run
+
+1. **Start line** (printed before waiting):
+
+```text
+[codex] starting ask · requested model Codex's current model (gpt-5.4) · effort high · level read
+```
+
+2. **Completion receipt** (returned when the Background Task finishes): status, elapsed time,
+   model/effort details, thread ID, output size, first-line preview, any blocked actions, and
+   changed file count.
+3. **Info lines** (appended to the saved Markdown output, prefixed with `[codex]`): thread-confirmed
+   model and effort, requested values, any observed model rerouting, access level, thread and job
+   IDs, blocked actions, workspace file changes, observed Git `HEAD` changes, and run warnings.
+
+## Commands and options
+
+| Command | What it does | Default level |
+|---|---|---|
+| `/codex ask` | One-shot question about code or design | `read` |
+| `/codex plan` | Independent blind plan, compared side by side with Antigravity's | `read` |
+| `/codex research` | Web-sourced research (`--web-search live`) with citations | `read` |
+| `/codex review` | Structured review of uncommitted changes, `--base <ref>`, or `--commit <sha>` | `read` (locked) |
+| `/codex adversarial-review` | Challenge design, assumptions, and failure scenarios (same Git scope) | `read` (locked) |
+| `/codex rescue` | Delegate a scoped edit inside the workspace and verify it | `write` |
+| `/codex transfer` | Hand current work + transcript copy over to `codex resume <id>` | `read` first turn (locked) |
+| `/codex status` `/codex result` `/codex export` `/codex cancel` | Inspect jobs, read output into chat, export to a file, or stop jobs | - |
+| `/codex conversations` `/codex cleanup` | List, inspect, release, or two-step delete plugin-created Codex threads | - |
+| `/codex models` `/codex model` | List live account models & reasoning efforts; view or set plugin default | - |
+| `/codex setup` | Health check (`--probe` read-only sandbox check, `--doctor` for `codex doctor`) | - |
+
+### Common options
+
+| Option | Effect |
+|---|---|
+| `--read` `--write` `--auto` | Choose access level (`review`, `adversarial-review`, and `transfer` allow `read` only). |
+| `--model <model>` `--effort <effort>` | Choose model (exact slug, display name, or alias) and reasoning effort. |
+| `--resume [thread-id\|prefix\|job-id]` | Continue an existing Codex thread (see [Continuity and thread cleanup](#continuity-and-thread-cleanup)). |
+| `--fork <thread-id\|prefix\|job-id>` | Branch an existing Codex thread into a new thread without altering the original. |
+| `--detach` / `--sync` | Run as a detached background worker, or block synchronously on MCP `codex_wait`. |
+| `--timeout <seconds>` | Optional job time limit (20s to 21600s). Omitted means no timeout. |
+| `--base <ref>` / `--commit <sha>` | Review committed changes against a base ref or a single commit. |
+| `--native-review` | Use Codex's native `review/start` on a fresh review with a standard target (no focus text, explicit `--effort`, `--resume`, or `--fork`). |
+| `--web-search <live\|cached\|disabled>` | Override Codex's native web search mode for this run. |
+| `--source <transcript.jsonl>` | Explicit Antigravity transcript path for `/codex transfer`. |
+| `--save-to <path>` / `--overwrite` | Save job output to a file (`result` refuses to overwrite existing files unless `--overwrite` is given). |
+| `--force` | With `/codex cancel <job-id> --force`, close one verified stalled job locally (cannot combine with `--all`). |
+
+## Access levels
+
+All three levels require Codex's OS sandbox and use only Codex's standard stable parameters
+(`sandbox`, `approvalPolicy`, and `approvalsReviewer`, never custom `permissions.*` profiles or
+experimental flags). Every saved thread opens cleanly in Codex Desktop App and `codex resume`
+without `config.toml` conflicts, and you can switch permissions freely in Codex afterward.
+
+Access level is strictly decoupled from command kind: identical levels always produce identical
+Codex runtime configuration.
+
+| Capability | `read` | `write` | `auto` |
+|---|---|---|---|
+| Edit workspace files | No (`read-only` sandbox) | Yes (`workspace-write` sandbox; top-level `.git` protected natively + approval checks) | Yes (`workspace-write` sandbox) |
+| Terminal commands | Read-only sandbox (offline) | Workspace sandbox (offline) | Workspace sandbox (offline; Codex `auto_review`) |
+| Local Git writes (`add`, `commit`, `reset`, `clean`, ...) | No | Declined via approval check | Left to Codex `auto_review` |
+| Push and publish (`git push`, `gh`, `* publish`, `docker push`) | No | Declined | Declined (when routed to client) |
+| Codex native `web_search` default | `cached` (`/codex research` sets `live`) | `cached` | `live` |
+| Codex external MCP servers | Off (verified before start) | Off (verified before start) | Inherited from user config |
+| Sensitive files (`.env`, `*.key`, ...) | Soft session-policy rule (omitted from review overviews) | Soft session-policy reminder | Soft session-policy reminder |
+
+**How to choose:**
+
+- **`read`** (default for questions, plans, research, reviews, and handoff): Codex inspects code
+  and runs read-only commands, but cannot modify files. When changes are needed, it explains the
+  exact edits in its answer.
+- **`write`** (default for `/codex rescue`): Codex edits files inside the workspace and runs tests,
+  while local Git rewrites (`git add`, `commit`, `pull`, `fetch`, `reset`, `checkout`, `switch`,
+  `rebase`, `merge`, `cherry-pick`, `revert`, `stash`, `tag`, `clean`, `branch`) and remote
+  push/publish commands (`git push`, `gh`, `npm`/`pnpm`/`yarn`/`cargo publish`, `twine upload`,
+  `docker push`) are declined so version control stays under your control.
+- **`auto`**: use only when you explicitly want Codex to finish autonomously, including local Git
+  operations judged by Codex's own `auto_review`.
+
+Only you raise the access level. Antigravity never adds `--write` or `--auto` on its own to bypass
+a denial. Every run also records observed Git `HEAD` (ref and commit) changes in its `[codex]`
+footer.
+
+## Sensitive files
+
+The plugin recognizes common secret files and directories (case-insensitive across platforms):
+
+- `.env` and `.env.*` (excluding `.env.example`, `.env.sample`, `.env.template`, `.env.dist`, and
+  `.env.defaults`);
+- Certificates and private keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`,
+  `id_ed25519*`, excluding `*.pub`);
+- Any file under `secrets/`, `.secrets/`, `credentials/`, or `.credentials/`.
+
+Sensitive file protection is a **soft prompt constraint** (plus filtering them out of generated
+review file overviews), not an OS-level `deny-read` barrier or DLP scanner. You can customize
+patterns in `<data-dir>/config.json` under `sensitive.add`, `sensitive.remove`, and
+`sensitive.exclude`.
+
+## Models and reasoning effort
+
+No model names are hardcoded. `/codex models` fetches your account's live model catalog from Codex
+(cached for 24 hours per Codex binary version) along with supported reasoning efforts and dynamic
+aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
+
+- Use `--model <name|alias>` and `--effort <level>` on any run.
+- Use `/codex model <name|alias> --effort <level>` to save a plugin default, or `/codex model default`
+  to inherit Codex's own current default.
+- Output footers clearly distinguish what Codex confirmed on the thread, what the run requested,
+  and whether Codex rerouted the turn to another model.
+
+## Running modes and cancellation
+
+- **Attached (default):** runs via Antigravity's native Background Task (`agy-codex-wait`). Keeps
+  chat non-blocking, streams live progress, consumes zero subagent quota, and interrupts Codex
+  immediately if you stop the task.
+- **Sync (`--sync`):** blocks directly on MCP `codex_wait` without running a shell wait command
+  (useful when bypassing the terminal sandbox is not allowed).
+- **Detached (`--detach`):** launches an independent background worker that survives MCP reloads
+  and Antigravity restarts. Manage it with `/codex status`, `/codex result`, `/codex export`, and
+  `/codex cancel`.
+- **Stalled jobs:** if a worker stops updating its heartbeat while its process state cannot be
+  confirmed as dead, the job enters `stalled` and keeps its thread protected from conflicting
+  resumes or deletions. Verify the worker process first, then run `/codex cancel <job-id> --force`
+  to close the local job record (process cleanup remains marked unconfirmed).
+
+## Continuity and thread cleanup
+
+- **Resuming and forking:**
+  - In Antigravity (MCP), bare `--resume` requires a bound conversation and continues only the
+    latest Codex thread from **this** conversation (never another conversation's thread, and never
+    a `/codex transfer` handoff thread).
+  - In the standalone CLI, bare `--resume` can pick the newest workspace thread and prints the
+    selected thread ID.
+  - Pass a full thread UUID, a unique 6+ character prefix from `/codex conversations`, or a job ID
+    to resume across conversations, or `--fork <id>` to branch without mutating the original.
+  - Concurrent `--resume` calls targeting the same active or stalled thread are rejected safely.
+- **Two-step cleanup:**
+  - Only threads created by normal plugin runs are tracked in the plugin ledger (`transfer`
+    handoffs and external threads continued by ID are never tracked or deleted).
+  - `/codex conversations clean <ids...>` and `/codex cleanup --older-than 7d` always show a
+    preview first and issue a one-time 30-minute confirmation token.
+  - On confirmation, the plugin checks each selected thread and its known spawned subagents for
+    active local jobs right before issuing each delete; Codex handles the actual deletion and
+    subagent cascades.
+
+## Local data
+
+When launched by Antigravity, plugin data is stored under `${PLUGIN_DATA}`. In standalone CLI mode
+it defaults to `~/.agy-codex` (overridable via `AGY_CODEX_HOME`):
+
+- `jobs/<workspace-key>/<job-id>/` - `meta.json`, `spec.json`, `progress.log`, immutable
+  `output.<nonce>.md`, `ledger.ack`, and private `transcript/` copies for handoffs (retains the
+  newest 50 acknowledged finished jobs per workspace).
+- `conversations.json` & `pending-clean.json` - tracked thread ledger and 30-minute confirmation
+  tokens.
+- `sessions/<conversationId>.json` - Antigravity `SessionStart` metadata (`0600`).
+- `config.json`, `models.json`, `state.json`, and `runtime/wait-server-<pid>-<nonce>.json`.
+
+## Development and testing
+
+```bash
+# Automated unit and end-to-end tests against a local fake Codex app-server (zero quota)
+npm test
+
+# Live smoke test against your real local Codex CLI
+# Default: zero-model command probe + one read-only turn
+CODEX_SMOKE=1 npm run smoke
+
+# Add workspace-write and git-commit approval checks
+CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 npm run smoke
+```
+
+In Windows PowerShell:
+
+```powershell
+$env:CODEX_SMOKE = '1'; npm run smoke
+```
+
+Architecture, invariants, and maintainer guidance are documented in
+[docs/design.md](docs/design.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

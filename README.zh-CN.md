@@ -1,0 +1,217 @@
+# agy-codex：在 Google Antigravity 中使用 OpenAI Codex
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+在 **Google Antigravity**（Antigravity 2.0 桌面应用、Antigravity IDE 与 `agy` CLI）中，把本机 **OpenAI Codex CLI** 当作独立视角的第二个模型来用：盲写独立方案并与主模型并排对比、做结构化代码审查或对抗性架构质疑、联网调研并附来源、委托局部改码，或把当前任务和会话上下文交接给交互式 Codex 接着做。
+
+> **非官方插件。** 社区开源插件，与 Google、OpenAI 均无关联。命令边界、权限不变量与工程规范参考 [claude-agy-plugin](https://github.com/NathanIceSea/claude-agy-plugin)，并面向 Google Antigravity 原生设计。
+
+## 工作方式
+
+当你在 Antigravity 里输入 `/codex` 命令（或直接用自然语言提出要求）时，`agy-codex` 会通过本机 Codex CLI 启动一个独立的**任务**：Codex 读取需要的代码、按权限运行命令或联网查资料，给出回答后退出。任务运行期间主对话保持畅通，进展实时显示在 **Background Tasks** 面板，结束后自动唤醒主对话。
+
+理解下面三个概念，就能掌握插件的日常使用：
+
+- **权限级别（`read` / `write` / `auto`）**：决定 Codex 能不能改文件、能不能跑会改动东西的命令，以及是否继承外部 MCP 工具。每个任务的权限仅对当次运行临时生效，**永不修改 `~/.codex/config.toml`**，同时会在提示词开头用**会话权限说明**同步告知 Codex。
+- **工作区**：Codex 运行的根目录。在 Git 仓库内是仓库根目录；在仓库之外是当前工作目录。
+- **等待与结果分离**：任务结束时，Antigravity 先收到一份精简的**完成回执**（状态、线程 ID、字数、被拦操作和变更文件数）。之后你可以让主 Agent 把全文、摘要或指定行段读入对话，也可以直接将原样 Markdown 导出成文件，先自己审阅长方案或审查报告，避免占用主对话上下文。
+
+Codex 读到的一切都会发送给 OpenAI，包括提示词、代码、diff，以及 `/codex transfer` 交接时的 Antigravity 会话记录私有副本。不能交给第三方的内容，不要让它处理。
+
+## 开始之前
+
+- 支持插件的 **Google Antigravity**（Antigravity 2.0 App、Antigravity IDE 或 `agy` CLI）。
+- **Node.js 18.18 或更高版本**。插件没有任何第三方运行时依赖。
+- **OpenAI Codex CLI**（`npm install -g @openai/codex`）`0.150.0` 或更高版本，并已在终端执行 `codex login` 完成登录（支持 ChatGPT 订阅或 API Key）。
+- **Codex 操作系统沙盒**（Windows 11 24H2+ 沙盒 / macOS Seatbelt / Linux Landlock）——**所有权限级别（`read` / `write` / `auto`）均强制要求沙盒可用**。无可用沙盒时任务会直接安全拦截，不会降级为无沙盒运行。
+
+## 安装与验证
+
+### 全局安装（所有工作区生效 - Antigravity 2.0 App / IDE / `agy` CLI）
+
+将 `plugins/codex` 软链接或复制到 `~/.gemini/config/plugins/agy-codex`：
+
+```bash
+mkdir -p ~/.gemini/config/plugins
+ln -s "$(pwd)/plugins/codex" ~/.gemini/config/plugins/agy-codex
+```
+
+Windows PowerShell：
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null
+Copy-Item -Recurse -Force ".\plugins\codex" "$HOME\.gemini\config\plugins\agy-codex"
+```
+
+### 仅对单个工作区生效
+
+```bash
+mkdir -p /path/to/your/project/.agents/plugins
+cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
+```
+
+### 验证安装
+
+打开 Antigravity 并运行 `/codex setup`（或直接说“检查 Codex 是否已配置好”），插件会检查 Node.js、Codex CLI 版本与登录状态、实时模型列表、沙盒就绪度以及 `SessionStart` 会话钩子绑定。
+
+加上 `--probe`（`/codex setup --probe`）会在宿主 OS 沙盒里运行一次**零模型调用**的只读命令，通过退出码与输出实测沙盒是否正常。
+
+首次使用默认后台等待模式时，Antigravity 会弹出一次确认，请求在终端沙盒外运行 `bin/agy-codex-wait`；点击 **Always Allow（始终允许）** 即可把授权严格收窄到该本地等待客户端。如果所在环境禁止放行，可直接改用 `--sync` 或 `--detach`。
+
+## 快速上手
+
+常用斜杠命令示例：
+
+```text
+/codex ask 这个仓库里的缓存是在哪里失效的？
+/codex plan
+/codex research Node.js 内置测试运行器和 Vitest 各有什么取舍？
+/codex review --base main
+/codex adversarial-review 重点质疑取消竞态与错误恢复逻辑
+/codex rescue 修好 calc.js 里 add() 的 bug，并运行 npm test 验证
+/codex transfer
+```
+
+直接用自然语言也能驱动，例如：“让 Codex 独立写一份重构方案，先存到 `docs/codex-plan.md` 给我看，你先别读全文”、“接着刚才的 Codex 会话切到 `--write` 把第 2 条问题修掉”、“把刚才那个 Codex 线程 `--fork` 出来试一下事件驱动方案”。
+
+`/codex plan` 和 `/codex transfer` 可以不写参数：主 Agent 会结合当前对话自动整理简报。做独立方案时，简报只写目标、约束和验收标准、绝不泄露主模型自己的思路，等 Codex 返回后再并排比较；做任务交接时，Codex 会读完交接简报和会话记录副本、复述它的理解，并给出可直接续聊的 `codex resume <thread-id>` 命令。
+
+### 运行时你会看到什么
+
+1. **启动行**（等待前先输出）：
+
+```text
+[codex] starting ask · requested model Codex's current model (gpt-5.4) · effort high · level read
+```
+
+2. **完成回执**（后台任务结束时返回）：展示任务状态、耗时、模型与思考强度、线程 ID、输出大小、首行预览、被拦下的操作和变更文件数。
+3. **说明行**（附加在落盘 Markdown 结尾，以 `[codex]` 开头）：依次记录线程确认的模型与思考强度、本次请求值、已观测的模型重路由、权限级别、线程与任务 ID、被拦操作、工作区文件改动、Git `HEAD` 变更观测结果与注意事项。
+
+## 命令一览与常用参数
+
+| 命令 | 做什么 | 默认级别 |
+|---|---|---|
+| `/codex ask` | 针对代码或设计一问一答 | 只读（`read`） |
+| `/codex plan` | 盲写问题简报让 Codex 出独立方案，再与主模型方案并排对比 | 只读（`read`） |
+| `/codex research` | 联网调研并附来源（默认显式传 `--web-search live`） | 只读（`read`） |
+| `/codex review` | 结构化审查未提交改动、`--base <ref>` 或 `--commit <sha>` | 只读，不能提升 |
+| `/codex adversarial-review` | 质疑设计、假设与具体失败场景（范围同 `review`） | 只读，不能提升 |
+| `/codex rescue` | 委托 Codex 在工作区内局部改码并验证 | 写入（`write`） |
+| `/codex transfer` | 将当前任务与会话记录副本交接给 `codex resume <id>` | 首轮只读，不能提升 |
+| `/codex status` `/codex result` `/codex export` `/codex cancel` | 查询任务、按需读入上下文、导出到文件或取消任务 | - |
+| `/codex conversations` `/codex cleanup` | 查看、释放或两步确认清理插件创建的 Codex 线程 | - |
+| `/codex models` `/codex model` | 查看账号实时可用模型与思考强度；查看或设置默认模型 | - |
+| `/codex setup` | 健康检查（`--probe` 零模型沙盒探针，`--doctor` 调 `codex doctor`） | - |
+
+### 常用参数
+
+| 参数 | 作用 |
+|---|---|
+| `--read` `--write` `--auto` | 指定权限级别（`review`、`adversarial-review`、`transfer` 仅允许 `read`）。 |
+| `--model <model>` `--effort <effort>` | 指定模型（精确 slug、显示名或别名）与思考强度。 |
+| `--resume [thread-id\|前缀\|job-id]` | 续聊已有 Codex 线程（见[续聊、分叉与线程清理](#续聊分叉与线程清理)）。 |
+| `--fork <thread-id\|前缀\|job-id>` | 从已有 Codex 线程分叉出新线程，不改动原线程。 |
+| `--detach` / `--sync` | 分离到独立后台 Worker 运行，或直接同步阻塞在 MCP `codex_wait`。 |
+| `--timeout <秒>` | 可选任务时限（20 到 21600 秒）；不传则不限时。 |
+| `--base <ref>` / `--commit <sha>` | 审查相对于某分支/引用的提交改动，或审查单个提交。 |
+| `--native-review` | 仅在新线程标准目标的 `review` 上启用 Codex 原生 `review/start`（需要焦点、显式 `--effort`、`--resume` 或 `--fork` 时请用默认结构化审查）。 |
+| `--web-search <live\|cached\|disabled>` | 覆盖本次运行的 Codex 原生网页搜索模式。 |
+| `--source <transcript.jsonl>` | `/codex transfer` 时显式指定 Antigravity 会话记录路径。 |
+| `--save-to <path>` / `--overwrite` | 将任务结果保存到文件（`result` 默认不覆盖已有文件，需显式 `--overwrite`）。 |
+| `--force` | 配合 `/codex cancel <job-id> --force` 在核实 Worker 后仅本地结案单条失联任务（不能与 `--all` 同用）。 |
+
+## 权限级别
+
+三种权限级别均强制要求 Codex OS 沙盒，且仅使用 Codex 稳定标准参数（`sandbox`、`approvalPolicy`、`approvalsReviewer`），**绝不使用自定义 `permissions.*` profile 或实验开关**。所有落盘会话都能在 Codex Desktop App 与 `codex resume` 中干净打开、自由切换权限，不与 `config.toml` 冲突。
+
+权限级别与命令类型彻底解耦：相同级别下生成的 Codex 运行配置完全一致。
+
+| 能力 | 只读（`read`） | 写入（`write`） | 自动（`auto`） |
+|---|---|---|---|
+| 修改工作区文件 | 否（`read-only` 沙盒） | 是（`workspace-write` 沙盒；顶层 `.git` 由 Codex 原生保护 + 审批拦截） | 是（`workspace-write` 沙盒） |
+| 运行终端命令 | 只读沙盒（Shell 断网） | 工作区沙盒（Shell 断网） | 工作区沙盒（Shell 断网；由 Codex `auto_review` 审查） |
+| 本地 Git 写操作（`add`、`commit`、`reset`、`clean` 等） | 否 | 审批拦截 `decline` | 交由 Codex `auto_review` 决定 |
+| 远端推送与发布（`git push`、`gh`、`* publish`、`docker push`） | 否 | 审批拦截 `decline` | 审批拦截 `decline`（路由到客户端时） |
+| Codex 原生 `web_search` 默认值 | `cached`（`/codex research` 显式传 `live`） | `cached` | `live` |
+| Codex 自身外部 MCP 工具 | 关闭（启动前强制核验） | 关闭（启动前强制核验） | 继承用户配置 |
+| 磁盘敏感文件（`.env`、`*.key` 等） | 会话权限软约束（且不纳入审查概览） | 会话权限软提醒 | 会话权限软提醒 |
+
+**怎么选：**
+
+- **只读（`read`）**：提问、方案、调研、审查与交接默认级别。Codex 只读代码与执行只读命令，需要改码时会在回答中给出具体修改建议。
+- **写入（`write`）**：`/codex rescue` 默认级别。Codex 可在工作区内改码并跑测试，但本地 Git 改写命令（`git add`、`commit`、`pull`、`fetch`、`reset`、`checkout`、`switch`、`rebase`、`merge`、`cherry-pick`、`revert`、`stash`、`tag`、`clean`、`branch`）以及远端推送/发布命令（`git push`、`gh`、`npm`/`pnpm`/`yarn`/`cargo publish`、`twine upload`、`docker push`）均会被拦截，把版本控制留给你和主 Agent。
+- **自动（`auto`）**：仅在你明确希望 Codex 自主收尾（包含本地 Git 操作）时使用，由 Codex 自身的 `auto_review` 审查风险。
+
+只有你可以提升权限级别；主 Agent 和插件绝不会为了绕过拦截自行加 `--write` 或 `--auto`。每次任务还会在 `[codex]` 说明行中报告观测到的 Git `HEAD`（引用与提交）变化。
+
+## 敏感文件
+
+插件按文件名和目录名识别常见敏感文件（全平台忽略大小写）：
+
+- `.env` 与 `.env.*`（排除 `.env.example`、`.env.sample`、`.env.template`、`.env.dist` 与 `.env.defaults`）；
+- 证书与私钥（`*.pem`、`*.key`、`*.p12`、`*.pfx`、`id_rsa*`、`id_ecdsa*`、`id_ed25519*`，排除 `*.pub`）；
+- `secrets/`、`.secrets/`、`credentials/` 与 `.credentials/` 目录下的全部文件。
+
+对敏感文件的约束属于**提示词软约束**（叠加审查文件列表过滤），并非操作系统级禁读或内容扫描（DLP）。你可以在 `<数据目录>/config.json` 中通过 `sensitive.add`、`sensitive.remove` 和 `sensitive.exclude` 自定义匹配规则。
+
+## 模型与思考强度
+
+插件不硬编码任何模型名。`/codex models` 直接从本机 Codex 拉取账号实时可用模型列表（按 Codex 可执行文件指纹缓存 24 小时），并列出支持的思考强度及动态别名（`codex`、`gpt`、`mini`、`spark`、`o3`、`o4`）。
+
+- 任意运行命令都可通过 `--model <名称|别名>` 与 `--effort <强度>` 临时指定；
+- 通过 `/codex model <名称|别名> --effort <强度>` 保存插件默认项，或 `/codex model default` 恢复跟随 Codex 自身默认模型；
+- 结果说明行会如实区分“线程确认的模型与思考强度”、“本次请求值”以及“是否发生模型重路由”。
+
+## 运行模式与任务取消
+
+- **默认后台模式（Attached）**：通过 Antigravity 原生后台任务运行 `agy-codex-wait`，不阻塞对话、实时流式显示进度、不消耗子 Agent 额度；你手动停止任务时立刻通知 Codex 中断回合。
+- **同步模式（`--sync`）**：直接阻塞在 MCP `codex_wait`，不走终端等待命令（适合禁止放行终端沙盒的环境）。
+- **分离模式（`--detach`）**：拉起独立于 MCP Server 的后台 Worker 进程，重载 MCP 或重启 Antigravity 均不中断，后续用 `/codex status`、`/codex result`、`/codex export` 和 `/codex cancel` 管理。
+- **失联任务处理**：若 Worker 停止心跳但无法确认其进程已退出，任务会进入 `stalled` 状态并继续保护对应线程不被并发续聊或删除。请先核实后台进程状态，再运行 `/codex cancel <job-id> --force` 在本地结案（进程清理状态会如实标为未确认）。
+
+## 续聊、分叉与线程清理
+
+- **续聊与分叉**：
+  - 在 Antigravity（MCP）中，裸 `--resume` 要求已绑定当前宿主会话，且仅续接**当前对话**最近一条 Codex 线程（不会串到其他对话，也不会选到 `/codex transfer` 交接线程）；
+  - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接线程并打印所选线程 ID；
+  - 传入完整线程 UUID、`/codex conversations` 中的 6 位以上唯一前缀或任务 ID，即可跨会话续聊；使用 `--fork <id>` 可在不改动原线程的前提下分叉探索；
+  - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
+- **两步确认清理**：
+  - 只有普通插件任务创建的线程会记入台账（`transfer` 交接线程与按 ID 续聊的外部线程绝不纳管、绝不删除）；
+  - `/codex conversations clean <ids...>` 与 `/codex cleanup --older-than 7d` 都会先输出预览并生成 30 分钟有效的一次性确认令牌；
+  - 确认删除时，插件在逐条发出删除前会即时核查目标线程及已知子代理的本地占用，再交由 Codex 执行删除并处理子代理级联。
+
+## 本地数据
+
+在 Antigravity 内运行时数据保存在宿主分配的 `${PLUGIN_DATA}` 目录；独立 CLI 运行时默认保存在 `~/.agy-codex`（可用 `AGY_CODEX_HOME` 覆盖）：
+
+- `jobs/<workspace-key>/<job-id>/` - `meta.json`、`spec.json`、`progress.log`、不可变输出 `output.<nonce>.md`、`ledger.ack` 及交接私有 `transcript/` 副本（每个工作区保留最近 50 条已确认落账的结束任务）。
+- `conversations.json` 与 `pending-clean.json` - 插件线程台账与 30 分钟一次性确认令牌。
+- `sessions/<conversationId>.json` - Antigravity `SessionStart` 钩子静默记录的宿主会话信息（权限 `0600`）。
+- `config.json`、`models.json`、`state.json` 与 `runtime/wait-server-<pid>-<nonce>.json`。
+
+## 开发与测试
+
+```bash
+# 针对本地模拟 codex app-server 的单元与端到端测试（不消耗配额）
+npm test
+
+# 针对本机真实 codex CLI 的实弹冒烟测试
+# 默认运行：零模型调用的只读命令探针 + 一条只读回合
+CODEX_SMOKE=1 npm run smoke
+
+# 附加工作区写入与 git commit 审批拦截检查
+CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 npm run smoke
+```
+
+Windows PowerShell：
+
+```powershell
+$env:CODEX_SMOKE = '1'; npm run smoke
+```
+
+完整架构、核心不变量与维护指南见 [docs/design.md](docs/design.md)。
+
+## 许可证
+
+MIT，详见 [LICENSE](LICENSE)。

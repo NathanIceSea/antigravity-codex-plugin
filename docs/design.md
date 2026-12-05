@@ -1,0 +1,401 @@
+# agy-codex: Design Notes
+
+Architecture, invariants, and maintainer guide for `antigravity-codex-plugin` (`agy-codex`), a
+zero-dependency Node.js (>= 18.18 ESM) Google Antigravity plugin that drives the local OpenAI
+**Codex CLI** (`codex app-server` v2) through `/codex`.
+
+## 1. Goals and Core Principles
+
+`agy-codex` lets Google Antigravity (Antigravity 2.0 App, Antigravity IDE, and the `agy` CLI) use
+OpenAI's Codex CLI as an independent second model for two workflows:
+
+- **A second perspective:** a model from another vendor writes an independent blind plan, reviews a
+  change, challenges a design, or researches a question so the user can compare views.
+- **Sharing the work:** Antigravity delegates a scoped edit to Codex, or hands an entire task and
+  conversation transcript over to an interactive Codex thread.
+
+Three engineering principles govern the design:
+
+1. **Public interfaces only:** build strictly on Antigravity's native plugin primitives
+   (`plugin.json`, `mcp_config.json`, root `hooks.json`, `skills/`) and Codex's public `app-server`
+   v2 JSON-RPC protocol - never on Codex's private rollout/SQLite storage or interactive TUI.
+2. **Single source of truth for permissions:** both the hermetic per-job Codex enforcement
+   configuration and the prompt's `SESSION POLICY` derive from one level definition.
+3. **Explicit ownership boundaries:** the plugin owns **jobs**; Codex owns **threads**. Nothing
+   mutates `~/.codex/config.toml`, nothing kills processes by stored PID, and terminal job states
+   are strictly write-once.
+
+## 2. Host Architecture and Process Topology
+
+### Why Antigravity Uses an MCP Server + Local IPC Wait Bridge
+
+Unlike hosts where tool commands run directly on the user's machine without sandboxing, Antigravity
+introduces three platform constraints:
+
+1. **Terminal sandbox wall:** `run_command` runs inside an OS terminal sandbox by default (Windows
+   AppContainer, macOS Seatbelt, Linux namespaces) with no outbound network, no access to
+   `~/.codex/`, and no nested OS sandboxing. Launching `codex` inside `run_command` fails immediately.
+2. **Host-side plugin MCP hosting:** Antigravity's Language Server launches stdio MCP servers
+   declared in `mcp_config.json` on the host, expanding `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` and
+   supporting `"timeoutSeconds": -1`.
+3. **Zero-extra-quota async wakeup:** MCP `tools/call` is synchronous request-response and cannot
+   wake an idle conversation asynchronously, while spawning a waiter subagent burns subagent quota.
+   Pairing the host MCP server with an authenticated OS-native local IPC endpoint (Windows Named
+   Pipe `\\.\pipe\agy-codex-wait-...` or POSIX `0600` Unix Domain Socket; zero TCP ports) lets a
+   single-purpose wait client (`bin/agy-codex-wait`) run as a native Antigravity Background Task
+   (`BypassSandbox: true`, `WaitMsBeforeAsync: 5000`): zero subagent quota, kernel-guaranteed
+   disconnect detection (killing the task closes the pipe/socket and triggers `turn/interrupt` even
+   under Windows `TerminateProcess`), live progress streaming, and reactive wakeup on completion.
+
+### Process Topology
+
+```text
+Google Antigravity Host (App 2.0 / IDE / agy CLI)
+  |
+  |-- (SessionStart hook) --------> scripts/session-hook.mjs
+  |                                   writes ${PLUGIN_DATA}/sessions/<conversationId>.json
+  |
+  |-- (Background Task, default) -> bin/agy-codex-wait -> scripts/wait-client.mjs
+  |                                   |  (Named Pipe / 0600 Unix Socket + 256-bit Bearer token)
+  |                                   v
+  |-- (Stdio MCP 2025-06-18) -----> scripts/mcp-server.mjs
+                                      |-- WaitServer (lib/wait-server.mjs)
+                                      |-- ControlPlane (lazy, idle-reaped codex app-server --stdio)
+                                      |     account/read, config/read, model/list, thread/list,
+                                      |     thread/read, thread/delete, windowsSandbox/readiness,
+                                      |     command/exec (read-only sandbox probe)
+                                      |
+                                      +-- spawns per-job owner worker:
+                                            scripts/job-worker.mjs (--attached | detached)
+                                              +-- hermetic codex app-server --stdio (-c overrides)
+                                                    config/read -> thread/start|resume|fork ->
+                                                    thread/name/set -> turn/start|review/start
+```
+
+- **Control Plane (`ControlPlane`):** One lazy-started, idle-reaped (60s) `codex app-server --stdio`
+  managed with per-generation lifecycle tracking and an in-flight refcount. Retiring generations are
+  tracked and closed cleanly on shutdown.
+- **Execution Plane (`job-worker.mjs`):** One dedicated worker and hermetic `codex app-server` per
+  job. This guarantees config isolation across concurrent jobs, clean `turn/interrupt` cancellation,
+  and survival of `--detach` jobs across MCP reloads or IDE restarts.
+
+## 3. Codebase Map (For Maintainers)
+
+| Path | Role |
+|---|---|
+| `plugins/codex/plugin.json` | Antigravity plugin manifest (`name: "agy-codex"`, starter prompts, logo). |
+| `plugins/codex/mcp_config.json` | Declares the host stdio MCP server (`timeoutSeconds: -1`, `AGY_CODEX_DATA_DIR`, `AGY_CODEX_PLUGIN_ROOT`). |
+| `plugins/codex/hooks.json` | Registers the silent `SessionStart` hook (`agy-codex-session-context`). |
+| `plugins/codex/skills/codex/SKILL.md` | Single cohesive `/codex` skill (command matrix, execution protocol, guardrails) plus `references/access-levels.md` and `references/prompting.md`. |
+| `plugins/codex/bin/agy-codex-wait(.cmd)` | Narrow-prefix shell shim invoking `scripts/wait-client.mjs` for Background Tasks. |
+| `plugins/codex/scripts/mcp-server.mjs` | Stdio MCP `2025-06-18` server, strict JSON Schema argument validation, request cancellation (`AbortController`), WaitServer & ControlPlane host. |
+| `plugins/codex/scripts/job-worker.mjs` | Per-job worker entrypoint; handles `--attached` stdin-EOF parent binding, progress streaming, and failure fallback. |
+| `plugins/codex/scripts/wait-client.mjs` | Authenticated IPC NDJSON stream client; validates runtime metadata strictly from `--runtime` (or errors on multiple active servers). |
+| `plugins/codex/scripts/codex-companion.mjs` | Thin standalone CLI adapter sharing 100% of `lib/service.mjs` for terminal use, debugging, and smoke tests. |
+| `plugins/codex/scripts/session-hook.mjs` | Silent `SessionStart` recorder writing `0600` session records and returning `{}`. |
+| `plugins/codex/scripts/lib/service.mjs` | Domain service layer: `prepareRun`, `executeJob`, `getJobResult`, `exportJobResult`, `statusCommand`, `cancelCommand`, `conversationsCommand`, `cleanupCommand`, `modelsCommand`, `modelCommand`, `setupCommand`. |
+| `plugins/codex/scripts/lib/access.mjs` | Access-level config builder (`buildCodexConfig`), programmatic `ServerRequest` approval engine (`evaluateApproval`), and `SESSION POLICY` generator (`buildPolicy`). |
+| `plugins/codex/scripts/lib/codex-rpc.mjs` | JSON-RPC 2.0 stdio client for `codex app-server`, safe Windows `.cmd` shim resolution (no `cmd.exe /c`), and process-tree teardown. |
+| `plugins/codex/scripts/lib/codex-runtime.mjs` | Binary discovery, sandbox readiness, `ControlPlane`, and `runCodexTurn` (deadline, stop/interrupt separation, `-32001` overload retry, fail-closed checks). |
+| `plugins/codex/scripts/lib/jobs.mjs` | Job storage, conservative token file locks, monotonic heartbeat reconciliation, write-once `finishJob`, and `cancel --force`. |
+| `plugins/codex/scripts/lib/process-identity.mjs` | Cross-platform `bootId` and process start-identity probes (Linux `/proc/<pid>/stat`, macOS `ps` + `sysctl`, Windows PowerShell UTC `FILETIME`). |
+| `plugins/codex/scripts/lib/ledger.mjs` | Global thread ledger (`conversations.json`), `ledger.ack` replay, `released`/`deletedThreads` tombstones, and 30-minute confirmation tokens. |
+| `plugins/codex/scripts/lib/wait-server.mjs` | Loopback-only HTTP-over-IPC server, attached worker spawning, drain-safe shutdown, and `waitForJob`. |
+| `plugins/codex/scripts/lib/args.mjs` | Per-command flag specs, tokenizer, and strict combination validators (`validateRunFlags`, `validateCancelArgs`). |
+| `plugins/codex/scripts/lib/models.mjs` | Live `model/list` normalization, 24h binary-fingerprinted cache, alias resolution, and effort validation. |
+| `plugins/codex/scripts/lib/prompts.mjs` | Prompt assembly (`SESSION POLICY` -> `## Role` -> `## Material` -> `## Request`) and `[agy-codex <kind>]` thread naming. |
+| `plugins/codex/scripts/lib/render.mjs` | Structured review Markdown renderer, 3-part model receipt formatter, `[codex]` footer, and compact wait receipt. |
+| `plugins/codex/scripts/lib/paths.mjs` | Canonical physical paths, trusted absolute `PATH` lookups, `probeProcessLiveness`, atomic `0600` file writes, and safe read-only `git` wrapper. |
+| `plugins/codex/scripts/lib/sensitive.mjs` | Case-insensitive sensitive file/directory matcher with `config.json` customization. |
+| `plugins/codex/scripts/lib/transcript.mjs` | Host session resolution and strict `conversationId`-matched transcript lookup/copy for `transfer`. |
+| `plugins/codex/scripts/lib/workspace.mjs` | Workspace change snapshots (`git status` + content signature), `snapshotHead` (ref + commit), and filtered review material collection. |
+| `tests/fixtures/fake-codex.mjs` | Protocol-accurate mock `codex app-server` v2 driving all zero-quota unit and E2E tests. |
+
+## 4. End-to-End Job Lifecycle
+
+1. **Preparation (`codex_start` -> `prepareRun`):**
+   - Validates flags and text (`validateRunFlags`), checks Codex version, queries `config/read` and
+     `windowsSandbox/readiness` via `ControlPlane`, and fails closed if OS sandbox is unavailable
+     or if `config/read` fails at `read`/`write` level.
+   - Resolves model/effort, optional `--resume`/`--fork` target, builds `codexConfig` and
+     `SESSION POLICY`, writes `spec.json`, and atomically creates `meta.json` (`queued`). For
+     `--resume`/`--fork`, thread selection, tombstone checks, occupancy checks, and `queued` record
+     creation run serially inside `conversations.lock`.
+   - Returns `jobId`, `startLine` (`[codex] starting <kind> · requested ...`), and literal
+     `waitCommand`.
+2. **Dispatch (Attached / Sync / Detached):**
+   - **Attached (default):** `WaitServer.spawnAttachedWorker` spawns `job-worker.mjs --attached`
+     with `detached: true` + piped `stdin` (no `unref`), and the main agent runs `waitCommand` as a
+     Background Task.
+   - **Sync (`--sync`):** launches the attached worker and blocks on MCP
+     `codex_wait(jobId, cancelOnAbort=true)`.
+   - **Detached (`--detach`):** `spawnDetachedWorker` spawns an unref'd `job-worker.mjs` and
+     returns immediately.
+3. **Execution (`job-worker.mjs` -> `executeJob`):**
+   - Loads `bootId`, claims `queued -> running` under `meta.lock` with a unique owner nonce, starts
+     the 5s monotonic heartbeat, samples owner `startId` off the hot path, and snapshots workspace
+     status and Git `HEAD`.
+   - Runs `runCodexTurn`: launches hermetic `codex app-server --stdio` with `-c` overrides, verifies
+     `config/read` (no enabled external MCP servers in `read`/`write`), calls
+     `thread/start|resume|fork`, verifies returned `sandbox.type === expectedSandboxType`, sets
+     thread name, submits `turn/start` or `review/start`, and intercepts `ServerRequest` approvals.
+   - Stages immutable output `output.<nonce>.md` (`O_EXCL`), commits terminal `meta.json` (status,
+     `outputFile`, optional `cancelNotice`, `modelReceipt`, `gitHead`, `ledgerOp`) in one atomic
+     lock section, and triggers best-effort ledger sync.
+4. **Decoupled Consumption:**
+   - `agy-codex-wait` or `codex_wait` returns only a compact **completion receipt** (~8-12 lines).
+   - The main agent chooses `codex_result` (`full`, `summary`, or sequential streaming `slice`) or
+     `codex_export_result` (symlink-safe, kernel-atomic export into the workspace or conversation
+     artifact directory).
+
+## 5. Access Levels, Sandbox, and Policy Enforcement
+
+### Level Matrix and Decoupling
+
+Every run executes at `read`, `write`, or `auto`. `review`, `adversarial-review`, and `transfer`
+lock to `read` only.
+
+Access level is **strictly decoupled from command kind**: `buildCodexConfig()` and
+`resolveWebSearch(level, explicit)` depend only on `level` plus explicit overrides. Command kind
+only picks the default level (`rescue` -> `write`, all others -> `read`) and enforces the read-only
+lock. When `/codex research` wants live search, `SKILL.md` passes `webSearch: "live"` explicitly.
+
+| Level | Default for | Runtime Boundary |
+|---|---|---|
+| `read` | `ask`, `plan`, `research`, `review`, `adversarial-review`, first turn of `transfer` | `sandbox: "read-only"`, `sandboxPolicy: { type: "readOnly", networkAccess: false }`, `approvalPolicy: "on-request"` + `approvalsReviewer: "user"`, all `ServerRequest` approvals declined, external `mcp_servers` disabled, default `web_search: "cached"`, soft sensitive-file policy |
+| `write` | `rescue` and delegated edits | `sandbox: "workspace-write"`, `sandboxPolicy: { type: "workspaceWrite", writableRoots: [root], networkAccess: false }` (top-level `.git` protected natively by Codex), `approvalPolicy: "untrusted"` + `approvalsReviewer: "user"`, local git rewrites, push/publish, out-of-workspace paths, `.git` writes, and permission/network escalations declined, external `mcp_servers` disabled, default `web_search: "cached"` |
+| `auto` | Explicit autonomous runs (local Git included) | `sandbox: "workspace-write"`, `sandboxPolicy: { type: "workspaceWrite", writableRoots: [root], networkAccess: false }`, `approvalPolicy: "on-request"` + `approvalsReviewer: "auto_review"`, external `mcp_servers` inherited, default `web_search: "live"`; push/publish, unconditional permission escalations, MCP elicitations, and user-input prompts declined if routed to client |
+
+Blocked command families (checked both directly and inside shell wrappers such as `bash -lc`,
+`zsh -ilc`, `powershell -NoProfile -Command`, and `cmd /d /s /c`):
+
+- **Local Git rewrites (`write` only):** `git add`, `commit`, `pull`, `fetch`, `reset`, `checkout`,
+  `switch`, `rebase`, `merge`, `cherry-pick`, `revert`, `stash`, `tag`, `clean`, `branch`.
+- **Remote push and publish (`write` and `auto`):** `git push`, `gh`, `npm publish`,
+  `pnpm publish`, `yarn publish`, `cargo publish`, `twine upload`, `docker push`.
+
+### Standard Protocol Mapping (Zero `permissions.*` Profiles)
+
+1. **No custom permission profiles or experimental flags:** each worker passes only process-scoped
+   `-c` overrides (`web_search=...`, and `mcp_servers={"<name>"={enabled=false},...}` as a single
+   RHS TOML 1.0 inline table so server names containing `.` or `=` are never dot-split) and standard
+   `sandbox`, `sandboxPolicy`, `approvalPolicy`, and `approvalsReviewer` fields. Custom
+   `[permissions.*]` profiles and `experimentalApi` are never used because Codex persists
+   `activePermissionProfile` into session rollouts, breaking reopening in Codex Desktop App when an
+   ephemeral profile is absent from `~/.codex/config.toml`. Persisted threads always carry
+   `activePermissionProfile = null`.
+2. **In-worker fail-closed verification:** before opening a thread in `read`/`write`, `config/read`
+   inside the worker's own `app-server` verifies zero external MCP servers remain enabled; right
+   after `thread/start|resume|fork`, the worker verifies `threadRes.sandbox.type` matches
+   `expectedSandboxType`.
+3. **Soft-denial approval interception:** forbidden `ServerRequest` approvals receive
+   `{"decision": "decline"}` (letting Codex continue the turn with allowed tools instead of
+   aborting), while safe in-workspace build/test commands receive `{"decision": "accept"}`. Once
+   `stopRequested` is set, every approval is declined unconditionally.
+4. **Git `HEAD` observation:** runs snapshot `HEAD` (symbolic ref and object ID) before and after
+   execution and surface any change in the `[codex]` footer independently of working-tree status.
+
+### Mandatory OS Sandbox and Zero-Model Probe
+
+All levels require a working Codex OS sandbox. Precedence in `sandboxStatus()`:
+
+1. Live Windows failure (`windowsSandbox/readiness` omitting `params` returning `notConfigured` or
+   `updateRequired`) immediately overrides any cached pass.
+2. Saved `/codex setup --probe` result keyed to the Codex binary fingerprint (`size|mtimeMs`).
+3. Explicit `AGY_CODEX_SANDBOX=0|1` override.
+4. Live Windows `ready` status, else OS heuristics (Windows build >= 26100, macOS `sandbox-exec`,
+   non-container Linux).
+
+`/codex setup --probe` runs a zero-model-call `command/exec` RPC in an explicit
+`{ type: "readOnly", networkAccess: false }` sandbox using the trusted system shell
+(`%SystemRoot%\System32\cmd.exe` on Windows, `/bin/sh` on POSIX) to print a random 24-hex token and
+verifies both `exitCode === 0` and exact `stdout`. `outputBytesCap` is intentionally omitted because
+Codex's Windows sandbox rejects custom `outputBytesCap` values on `command/exec`.
+
+### Sensitive Files (Soft Policy)
+
+Patterns (`.env`, `.env.*` excluding examples/templates, certificates/private keys excluding
+`*.pub`, and secret directories; customizable in `<dataDir>/config.json`) are enforced via
+`SESSION POLICY` and omitted from review file overviews. OS-level `deny-read` profiles are avoided
+deliberately so threads remain portable and unelevated Windows sandboxes stay compatible.
+
+## 6. Prompts, Reviews, Continuity, and Handoff
+
+- **Prompt layout:** `SESSION POLICY` -> `## Role` -> `## Material` (optional) -> `## Request`, plus
+  native `thread/name/set` (`[agy-codex <kind>] <preview>`).
+- **Reviews:** default `review` and `adversarial-review` pass `schemas/review.schema.json` to
+  `turn/start.outputSchema` and render findings sorted by severity (`critical > major > minor > nit`).
+  `--native-review` requires a fresh `review` with a standard target (rejecting focus text, explicit
+  `--effort`, `--resume`, and `--fork`) and consumes `item/completed` `exitedReviewMode.review`.
+- **Multi-turn `--resume` and `--fork`:**
+  - MCP bare `--resume` requires a bound `conversationId` and selects only that conversation's
+    newest non-transfer thread (including active ones so an active thread is rejected rather than
+    silently falling back to an older finished job). Standalone CLI bare `--resume` may pick the
+    newest workspace thread and prints the chosen thread ID.
+  - Explicit `--resume <ref>` and `--fork <ref>` accept a full UUID, job ID, or unambiguous 6+
+    character thread prefix.
+  - `SESSION POLICY` is sent on every turn (declaring replacement when the level changes);
+    `## Role` is re-sent on command switches or external threads.
+- **Handoff (`transfer`):** strictly matches `SessionStart` metadata by active `conversationId` (or
+  validates `--source` inside Antigravity app data, refusing symlinks), copies `transcript.jsonl`
+  to a private `0600` job subdirectory, runs the first turn in standard `read-only` mode, excludes
+  the thread from the cleanup ledger, and ends with `codex resume <id>`.
+
+## 7. State Machine, Concurrency, Cancellation, and Thread Ledger
+
+### Locking and Lock-Ordering Invariants
+
+- **Conservative token file locks (`withLock` in `lib/jobs.mjs`):** every lock file is created with
+  `O_CREAT | O_EXCL | O_NOFOLLOW` containing `{ pid, token, at }`. Auto-reclamation happens ONLY
+  when the primary lock parses cleanly, is past `staleMs`, `probeProcessLiveness(pid) === "dead"`
+  (`ESRCH` only), and a second read inside an exclusive `<lock>.reclaim` guard still matches the
+  exact `token` and `pid`. Empty, corrupt, unreadable, legacy directory locks, or leftover
+  `.reclaim` files remain occupied and report the exact blocking file path on timeout.
+- **Strict lock discipline (no deadlocks):**
+  - Never nest `meta.lock` inside `conversations.lock` or vice versa.
+  - Never hold any lock across Codex RPC calls or network/process waits.
+  - Fresh `running` jobs stay completely lock-free during `reconcile()`.
+
+### Job State Machine and Process Identity
+
+```text
+queued -> running <-> stalled -> done | failed | cancelled
+queued -> cancelled | failed
+```
+
+- **Write-once terminal states:** once `done`, `failed`, or `cancelled` is committed, no late worker
+  or cancel call can mutate `meta.json` or overwrite output.
+- **Monotonic heartbeat and `startId` verification:** heartbeats store
+  `{ version: 1, ownerNonce, uptimeSec, bootId, at }`. `os.uptime()` measures freshness only; clock
+  regressions, corrupt files, or legacy empty heartbeats trigger identity checks instead of
+  auto-closing the job. A job auto-terminalizes only on verified exit evidence: `bootId` mismatch,
+  `probeProcessLiveness === "dead"`, explicit `startId` mismatch (sampled off the hot path after
+  `claimJob` and deduplicated across concurrent wait polls on cold `stalled` candidates), or an
+  attached `ChildProcess` exit. Queued jobs fall back to `createdAt` if `queuedUptimeSec` is
+  missing or regressed (e.g., Windows reboot).
+- **Local force-close (`cancel <id> --force`):** requires one explicit job ID, rejects `--all`,
+  re-verifies `stalled` and stale heartbeat inside `meta.lock`, never signals the old PID, writes
+  `cancel.request` for any surviving worker to observe, commits `status: "cancelled"` with
+  `forcedClose: true` and `treeKillUnconfirmed: true`, and appends an audit log line.
+
+### Atomic Output Publishing and Ledger Acknowledgement
+
+- Workers write to an immutable owner-scoped file `output.<nonce>.md` (`O_EXCL`) and publish
+  `outputFile`, terminal `status`, optional `cancelNotice` (when a late cancel coerces `done` to
+  `cancelled`), and a globally unique `ledgerOp.opId` (`job:<workspaceKey>:<id>:<nonce>`) inside
+  one atomic `meta.json` replacement. Legacy `output.md` remains readable.
+- `ledger.syncJobOps` replays unacknowledged ops in `conversations.lock`, applying `track` before
+  `touch`, persisting `conversations.json` with `appliedOps[opId]`, writing per-job `ledger.ack`,
+  and then draining `appliedOps[opId]`. `pruneJobs` never deletes active or unacknowledged jobs.
+- `codex_result(mode="summary"|"slice")` reads output sequentially via readline streams without
+  loading the full file; out-of-range slices return an empty string and `range: null`.
+
+### Cancellation, Retry Boundary, and MCP `2025-06-18` Transport
+
+- **Attached worker lifetime:** attached workers spawn with `detached: true` + piped `stdin` (no
+  `unref`) so even if the MCP server is force-killed (including Windows `TerminateProcess`), the
+  worker stays alive long enough to observe `stdin` EOF, send `turn/interrupt`, tear down Codex, and
+  commit `cancelled`.
+- **Shutdown isolation and shared budget:** `CodexMcpServer.shutdown()` aborts in-flight requests
+  with reason `"server_shutdown"`, preventing `codex_wait(cancelOnAbort=true)` on a watched detached
+  job from cancelling that detached job. `WaitServer.close()` drains HTTP wait streams and shuts
+  down attached workers under one unified `workerGraceMs` budget (12s).
+- **Honest process exit reporting:** `CodexRpcClient.close()` checks POSIX `-pid` process-group
+  existence after stdio close and reports Windows tree teardown strictly from `taskkill /T /F` exit
+  status 0, surfacing exact exit certainty (`main process`, `POSIX process group`, or unconfirmed
+  descendants).
+- **Single-layer overload retry:** outer `runCodexTurn` retries at most once ONLY when
+  `!last.sideEffectSubmitted` (pre-side-effect startup transients). `turn/start` and `review/start`
+  own their single explicit `-32001` overload retry on the same thread without creating duplicate
+  threads. Interrupted backoff preserves `cancelled` or `timed_out` status.
+- **MCP `2025-06-18`:** declares only `2025-06-18`, rejects tool calls prior to
+  `notifications/initialized`, returns `-32700` on invalid JSON and `-32600` on invalid requests or
+  batches, propagates `AbortSignal` into control-plane and wait tools, and omits any JSON-RPC
+  response when a request was cancelled via `notifications/cancelled`.
+- **POSIX IPC path hygiene:** when a workspace data directory exceeds the POSIX `sockaddr_un` byte
+  limit, socket fallback uses deterministic user-private `/tmp/agy-codex-<uid>` (verified non-symlink,
+  owner-only `0700`, never env `TMPDIR`). `wait-client.mjs` errors instead of guessing if multiple
+  active wait servers exist and `--runtime` was omitted.
+
+### Thread Ledger and Two-Step Cleanup
+
+- **Strict ledger loading:** corrupted `conversations.json` throws rather than silently wiping
+  state. `released` and `deletedThreads` tombstones prevent late replay from resurrecting removed
+  threads, and `lastUsedAt` advances monotonically.
+- **Dual-partition listing and `thread/read` verification:** listing queries both `archived: false`
+  and `archived: true` with `modelProviders: []` and all 10 `sourceKinds` (falling back cleanly if
+  an older Codex rejects `sourceKinds`). Entries absent from `thread/list` are individually verified
+  via `thread/read` before being marked `missing`.
+- **Check-at-issue-time deletion:** preview lists candidates, active/stalled flags, and a subagent
+  cascade notice. On confirmation, `deleteConfirmedBatch` checks local global active occupancy
+  (`scanActiveJobsStrict`, failing closed on corrupt `meta.json`) for the root thread and known
+  descendants right before each `thread/delete` RPC (never holding locks across RPCs). Codex
+  arbitrates conflicts after submission and cascades to spawned subagents. On success or
+  `not_found`, the plugin removes the ledger entry and records a tombstone; on failure or uncertain
+  outcome, the ledger entry is kept and Codex's error is returned.
+
+## 8. Models
+
+`ControlPlane.listModels` paginates live `model/list`, caches it for 24 hours keyed by Codex binary
+fingerprint, and exposes `supportedReasoningEfforts`, `defaultReasoningEffort`, and `isDefault`.
+`--model` resolves exact slugs, display names, or dynamic family aliases (`codex`, `gpt`, `mini`,
+`spark`, `o3`, `o4`) and passes unrecognized slugs through for Codex backend validation.
+
+Run receipts and footers report model/effort in three explicit parts: thread-confirmed values from
+`thread/start|resume|fork`, requested values (omitting effort for `--native-review`), and any
+`model/rerouted` target observed during the turn.
+
+## 9. Testing and Maintenance Guide
+
+- **Zero-quota test suite (`npm test`):** runs `tests/*.test.mjs` via Node's built-in test runner
+  against `tests/fixtures/fake-codex.mjs`, covering access-level configs, approval matching, args,
+  RPC/runtime retries, jobs/locks/ledger/transcript, MCP `2025-06-18` + WaitServer E2E, P1
+  parent-kill and cleanup races, and closing contracts.
+- **Live smoke test (`CODEX_SMOKE=1 npm run smoke`):** runs against the real local `codex` binary
+  in an isolated temp git repo and cleans up its created Codex threads on exit. Default mode checks
+  the zero-model `setup --probe` and one read-only turn (verifying disk content and `HEAD`
+  unchanged); setting `CODEX_SMOKE_WRITE=1` adds a `rescue` edit, `git commit` approval interception
+  in `meta.json`, and `HEAD` invariance.
+- **When changing protocol or lifecycle code:**
+  1. Keep all wire framing and `codex app-server` quirks isolated in `lib/codex-rpc.mjs` and
+     `lib/codex-runtime.mjs`.
+  2. Never introduce `.unref()` on timers that teardown or retry backoff awaits (prevents premature
+     Node event-loop exit).
+  3. Update `tests/fixtures/fake-codex.mjs` to enforce any new protocol constraint (such as omitted
+     `params` on `windowsSandbox/readiness` or rejecting `outputBytesCap` on Windows `command/exec`).
+
+## 10. Known Limitations
+
+- **Sensitive file protection is soft-policy only:** `.env`, private keys, and similar files are
+  restrained by `SESSION POLICY` and omitted from review overviews, not blocked by OS `deny-read`
+  rules or DLP scanning. Do not run Codex in workspaces containing secrets you cannot share with
+  OpenAI.
+- **Indirect execution and repository layout:** approval rules inspect direct and shell-wrapped
+  command invocations; indirect commands inside scripts or outside the approval callback depend on
+  Codex's OS sandbox and the user's `exec-policy`. Nested repositories and linked worktree metadata
+  can have different effective sandbox boundaries.
+- **Attached Background Task requires one-time `BypassSandbox: true`:** Antigravity's terminal
+  sandbox blocks reading `${PLUGIN_DATA}/runtime/wait-server-*.json` and connecting to host IPC.
+  `bin/agy-codex-wait` narrows approval strictly to waiting on local Codex jobs; restricted
+  environments fall back cleanly to `--sync` or `--detach`.
+- **Platform sandbox setup:** all levels require Codex's OS-native sandbox (`windows.sandbox`,
+  Seatbelt, or Landlock). Run `/codex setup --probe` to verify host execution.
+
+## 11. Glossary
+
+- **Workspace:** Git repository root containing cwd, or canonical cwd outside a Git repo.
+- **Access level:** `read`, `write`, or `auto`.
+- **Session policy:** The `SESSION POLICY` block prepended to every Codex turn.
+- **Start line:** `[codex] starting <kind> · requested model ... · effort ... · level ...` printed
+  before waiting.
+- **Completion receipt:** Compact ~8-12 line summary returned by `agy-codex-wait` or `codex_wait`
+  without loading the full answer body into main-agent context.
+- **Info lines:** `[codex]` lines appended to the saved Markdown result with model/effort receipt,
+  level, thread/job IDs, declined actions, Git change and `HEAD` checks, and run notes.
+- **Control plane / Execution plane:** Warm lazy `codex app-server` for metadata/admin RPCs vs
+  hermetic per-job `codex app-server` for isolated runs.
+- **Attached / Detached / Sync job:** Attached uses Background Task `agy-codex-wait` (default,
+  zero subagent quota, reactive wakeup); Detached (`--detach`) runs in an unref'd OS worker; Sync
+  (`--sync`) blocks directly on MCP `codex_wait`.
+- **Thread ledger:** Plugin record (`conversations.json`) of plugin-created Codex threads eligible
+  for listing and two-step cleanup.

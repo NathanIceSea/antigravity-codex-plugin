@@ -1,0 +1,12 @@
+{
+  "name": "agy-codex",
+  "displayName": "agy-codex",
+  "version": "1.0.0",
+  "description": "Use OpenAI Codex as a second model inside Google Antigravity for independent plans, code reviews, sourced research, scoped edits, and session handoffs.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/codex plan - get an independent second plan from Codex and compare it with yours",
+    "/codex review - review uncommitted changes with Codex",
+    "/codex setup - check Codex CLI health, auth, models, and sandbox readiness"
+  ]
+}

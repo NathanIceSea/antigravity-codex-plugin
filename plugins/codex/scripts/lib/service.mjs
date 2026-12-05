@@ -1,0 +1,1576 @@
+// Core domain service layer shared identically by the MCP Server and the CLI Companion.
+// Owns run preparation, job execution, decoupled result reading/exporting, thread ledger
+// management, model resolution, and environment health checks.
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  closeSync, constants as fsConstants, createReadStream, existsSync, lstatSync, mkdirSync,
+  openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync,
+} from "node:fs";
+import { constants as osConstants } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildCodexConfig, buildPolicy, resolveLevel, resolveWebSearch } from "./access.mjs";
+import { ArgError, MAX_TIMEOUT_SEC, parseDuration, parseSeconds, validateCancelArgs, validateRunFlags } from "./args.mjs";
+import {
+  ControlPlane, MIN_ATTEMPT_SEC, MIN_CODEX_VERSION, codexDoctorJson, codexVersion,
+  compareSemver, findCodex, runCodexTurn, sandboxStatus, saveSandboxProbe,
+} from "./codex-runtime.mjs";
+import {
+  HEARTBEAT_MS, JOB_ID_RE, KEEP_JOBS, appendLog, assertJobId, beat, cancelRequested, claimJob,
+  createJob, failQueuedJob, findJobById, finishJob, heartbeatAge, isActive, isTerminal, jobKey, jobOutputPath, jobPaths,
+  latestThreadJob, listAllJobs, listJobs, markThreadsDeleted, pruneJobs, readJob, reconcile,
+  recordJobThread, recordOwnerStartId, reconcileJobAsync, requestCancel, reserveJobId, scanActiveJobsStrict,
+} from "./jobs.mjs";
+import * as ledger from "./ledger.mjs";
+import { aliasesFor, clearModelCache, modelEffortLabel, needsModelList, resolveModel } from "./models.mjs";
+import {
+  IS_WIN, canonicalPath, dataDir, ensureDir, isFullyAbsolute, isLexicallyInside, normalizeThreadId,
+  readConfig, readJson, waitShimPath, workspaceRoot, writeConfig, writeJson,
+} from "./paths.mjs";
+import { ROLES, composeFollowUp, composePrompt, threadTitle } from "./prompts.mjs";
+import { formatElapsed, renderFooter, renderModelLabel, renderReview, renderWaitReceipt, structuredFrom } from "./render.mjs";
+import { makePathMatcher, patternsText } from "./sensitive.mjs";
+import { copyTranscript, pickTranscript, readHostSession, resolveHostSession } from "./transcript.mjs";
+import { loadBootId } from "./process-identity.mjs";
+import { changeSummary, diffSnapshots, isSecretEntry, snapshot, snapshotHead } from "./workspace.mjs";
+
+const LIB_DIR = dirname(fileURLToPath(import.meta.url));
+const SCRIPTS_DIR = resolve(LIB_DIR, "..");
+export const WORKER_SCRIPT = join(SCRIPTS_DIR, "job-worker.mjs");
+export const REVIEW_SCHEMA_PATH = join(SCRIPTS_DIR, "schemas", "review.schema.json");
+
+export const RUN_KINDS = ["ask", "plan", "research", "review", "adversarial-review", "rescue", "transfer"];
+export const DEFAULT_LEVEL = {
+  ask: "read",
+  plan: "read",
+  research: "read",
+  review: "read",
+  "adversarial-review": "read",
+  rescue: "write",
+  transfer: "read",
+};
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLEANUP_NUDGE_COUNT = 50;
+const STATUS_WAIT_SEC = 540;
+
+export class UserError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "UserError";
+  }
+}
+
+export function requireCodex() {
+  const exe = findCodex();
+  if (!exe) {
+    throw new UserError("Codex CLI is not installed or not on PATH. Install with `npm install -g @openai/codex` and run `codex login`, or set CODEX_BIN.");
+  }
+  return exe;
+}
+
+export function resolveWorkspaceRoot(cwd, opts) {
+  try { return workspaceRoot(cwd || process.cwd(), opts); } catch (e) { throw new UserError(e.message); }
+}
+
+function timeoutFor(timeoutVal) {
+  if (timeoutVal == null || timeoutVal === "") return null;
+  const s = typeof timeoutVal === "number" ? Math.floor(timeoutVal) : parseSeconds(String(timeoutVal));
+  if (!Number.isFinite(s) || s < MIN_ATTEMPT_SEC || s > MAX_TIMEOUT_SEC) {
+    throw new UserError(`--timeout must be between ${MIN_ATTEMPT_SEC} and ${MAX_TIMEOUT_SEC} s.`);
+  }
+  return s;
+}
+
+/**
+ * Format the narrow-prefix wait command for the target shell without allowing variable
+ * expansion or shell metacharacter injection. Safe ASCII paths remain unquoted for
+ * cross-shell compatibility and Antigravity prefix auto-approval; any other path uses
+ * strict single-quoted literals (PowerShell `& '...'` on Windows, POSIX `'...'` elsewhere).
+ */
+export function formatWaitCommand(shim, runtimeFile, id, { workspace = null, win = IS_WIN } = {}) {
+  for (const [label, val] of [["wait shim", shim], ["runtime file", runtimeFile], ["workspace", workspace], ["job id", id]]) {
+    if (val != null && /[\r\n\0]/.test(String(val))) {
+      throw new UserError(`Unsafe control character in ${label}.`);
+    }
+  }
+  const quoteWin = (s) => (/^[A-Za-z0-9_:\\/.-]+$/.test(s) ? s : `'${s.replace(/'/g, "''")}'`);
+  const quotePosix = (s) => (/^[A-Za-z0-9_/@:.-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+  if (win) {
+    const exeQuoted = quoteWin(String(shim));
+    const exePart = exeQuoted.startsWith("'") ? `& ${exeQuoted}` : exeQuoted;
+    const rtPart = runtimeFile ? ` --runtime ${quoteWin(String(runtimeFile))}` : "";
+    const wsPart = workspace ? ` --workspace ${quoteWin(String(workspace))}` : "";
+    return `${exePart}${rtPart}${wsPart} ${id}`;
+  }
+  const exePart = quotePosix(String(shim));
+  const rtPart = runtimeFile ? ` --runtime ${quotePosix(String(runtimeFile))}` : "";
+  const wsPart = workspace ? ` --workspace ${quotePosix(String(workspace))}` : "";
+  return `${exePart}${rtPart}${wsPart} ${id}`;
+}
+
+/**
+ * Resolve `--resume [id]` or `--fork <id>` against jobs, tracked ledger, and (if needed)
+ * unambiguous short prefixes. Never confuses a short prefix from `/codex conversations`
+ * with request text, and keeps bare `--resume` scoped to the current Antigravity conversation.
+ */
+function resolveTargetThread(root, { resume = null, fork = null, hostSession = null }) {
+  if (!resume && !fork) return { threadId: null, forkFromThreadId: null, previous: null };
+  const isFork = Boolean(fork);
+  const raw = isFork ? fork : resume;
+
+  const lookupByRef = (ref) => {
+    const s = String(ref).trim();
+    if (UUID_RE.test(s)) {
+      const id = s.toLowerCase();
+      const prev = listJobs(root).find((j) => j.threadId && j.threadId.toLowerCase() === id) || null;
+      return { id: prev?.threadId || s, previous: prev };
+    }
+    if (JOB_ID_RE.test(s)) {
+      const job = findJobById(s, { workspace: root });
+      if (!job || !job.threadId) throw new UserError(`Job ${s} has no Codex thread to ${isFork ? "fork" : "resume"}.`);
+      if (job.threadDeleted) throw new UserError(`The Codex thread of job ${s} was deleted.`);
+      return { id: job.threadId, previous: job };
+    }
+    // Short prefix lookup across tracked ledger + workspace jobs.
+    const low = s.toLowerCase();
+    if (low.length < 6) {
+      throw new UserError(`"${s}" is too short; pass a job id, full thread id, or at least 6 characters of a thread id.`);
+    }
+    const candidates = new Map();
+    for (const c of ledger.list()) {
+      if (c.id.toLowerCase().startsWith(low)) candidates.set(c.id, null);
+    }
+    for (const j of listJobs(root)) {
+      if (j.threadId && !j.threadDeleted && j.threadId.toLowerCase().startsWith(low)) {
+        if (!candidates.has(j.threadId)) candidates.set(j.threadId, j);
+        else if (!candidates.get(j.threadId)) candidates.set(j.threadId, j);
+      }
+    }
+    if (candidates.size === 1) {
+      const [id, job] = [...candidates.entries()][0];
+      return { id, previous: job || listJobs(root).find((j) => j.threadId === id) || null };
+    }
+    if (candidates.size > 1) {
+      throw new UserError(`"${s}" matches ${candidates.size} Codex threads; pass more characters of the thread id.`);
+    }
+    throw new UserError(`No Codex thread or job matches "${s}". Run /codex conversations --workspace to list available threads.`);
+  };
+
+  if (isFork) {
+    const hit = lookupByRef(raw);
+    return { threadId: null, forkFromThreadId: normalizeThreadId(hit.id), previous: hit.previous };
+  }
+  if (typeof raw === "string") {
+    const hit = lookupByRef(raw);
+    return { threadId: normalizeThreadId(hit.id), forkFromThreadId: null, previous: hit.previous };
+  }
+
+  // Bare --resume: stay inside the current Antigravity conversation when known; never pick handoffs.
+  const job = latestThreadJob(root, { hostSession, exclude: (j) => j.kind === "transfer" });
+  if (!job && hostSession) {
+    throw new UserError("This Antigravity conversation has no earlier Codex thread to resume. Run without --resume, or find a thread from another conversation with `/codex conversations --workspace` and pass `--resume <id>`.");
+  }
+  if (!job) throw new UserError("There is no earlier Codex thread in this workspace to resume. Run without --resume.");
+  return { threadId: normalizeThreadId(job.threadId), forkFromThreadId: null, previous: job };
+}
+
+function reviewMaterial(root, { base = null, commit = null }, cfgSensitive) {
+  let summary;
+  try { summary = changeSummary(root, { base, commit }); } catch (e) { throw new UserError(e.message); }
+  if (!summary.files.length) {
+    const emptyMsg = commit
+      ? `Nothing to review: commit ${commit} has no file changes.`
+      : base
+        ? `Nothing to review: no committed changes since ${base}.`
+        : "Nothing to review: no uncommitted changes. Use --base <ref> or --commit <sha> to review committed changes.";
+    throw new UserError(emptyMsg);
+  }
+  const isSecret = makePathMatcher(cfgSensitive);
+  const visible = summary.files.filter((f) => !isSecretEntry(f, isSecret));
+  const omittedSecrets = summary.files.length - visible.length;
+  const list = visible.slice(0, 200).map((f) => `  ${f.status.padEnd(2)} ${f.path}`).join("\n") +
+    (visible.length > 200 ? `\n  … and ${visible.length - 200} more` : "");
+  const head = `Scope: ${summary.label}\nChanged files (git status codes):\n${list || "  (none outside filtered sensitive paths)"}`;
+  const how = summary.commit
+    ? `Inspect the commit yourself with read-only git commands, e.g. \`git show --stat ${summary.commit}\` and \`git show ${summary.commit} -- <file>\`, and read surrounding code as needed.`
+    : summary.range
+      ? `Inspect the change yourself with read-only git commands, e.g. \`git diff --stat ${summary.range}\` and \`git diff ${summary.range} -- <file>\`, and read surrounding code as needed.`
+      : "Inspect the change yourself with read-only git commands: `git diff --cached` (staged) and `git diff` (unstaged); read untracked (??) files directly. Read surrounding code as needed.";
+  return { material: [{ title: "Change under review", body: `${head}\n\n${how}` }], label: summary.label, omittedSecrets, summary };
+}
+
+/**
+ * Prepare everything a run needs and persist a `queued` job record.
+ * Returns `{ root, id, detach, sync, startLine, level, modelEffort, workspace, waitCommand, waitArgv }`.
+ */
+export async function prepareRun(kind, opts = {}, { controlPlane = null, runtimeFile = null, signal = null, requireHostSession = false } = {}) {
+  if (!RUN_KINDS.includes(kind)) throw new ArgError(`Unknown run kind: ${kind}`);
+  const flags = opts.flags || {};
+  const text = String(opts.text ?? "").trim();
+  validateRunFlags(kind, flags, text);
+  throwIfAborted(signal);
+
+  const exe = requireCodex();
+  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+  const ownCp = !controlPlane;
+
+  const cwd = opts.cwd || process.cwd();
+  const hostSession = resolveHostSession(opts.conversationId || null).id;
+  const notes = [];
+
+  try {
+    if (requireHostSession && flags.resume === true && !hostSession) {
+      throw new UserError("Bare --resume requires an Antigravity conversation; specify a thread ID.");
+    }
+    await loadBootId();
+    throwIfAborted(signal);
+    const level = resolveLevel(flags, DEFAULT_LEVEL[kind]);
+    if (["review", "adversarial-review", "transfer"].includes(kind) && level !== "read") {
+      throw new ArgError(`Access level --${level} is not allowed for ${kind} (read-only).`);
+    }
+    const detach = Boolean(flags.detach);
+    const sync = Boolean(flags.sync);
+    const timeoutSec = timeoutFor(flags.timeout);
+    const root = resolveWorkspaceRoot(cwd, { timeout: 15000 });
+
+    const ver = codexVersion(exe, { timeoutMs: 15000 });
+    if (ver && compareSemver(ver, MIN_CODEX_VERSION) < 0) {
+      notes.push(`Codex CLI ${ver} is older than ${MIN_CODEX_VERSION}; consider running \`codex update\``);
+    }
+
+    // Read live Codex config (default model, effort, user's external mcp_servers) and Windows sandbox readiness.
+    const [cfgRes, winSandbox] = await Promise.all([
+      cp.readConfig(exe, root, { timeoutMs: 15000, signal }),
+      cp.windowsSandboxReadiness(exe, { timeoutMs: 10000, signal }),
+    ]);
+    throwIfAborted(signal);
+    const sandbox = sandboxStatus(exe, { windowsReadiness: winSandbox.status });
+    if (!sandbox.available) {
+      throw new UserError(
+        `Codex OS sandbox is unavailable (${sandbox.method}: ${sandbox.detail}). ` +
+        `This plugin requires Codex's OS sandbox across all access levels (read, write, auto). ` +
+        `Enable Codex's sandbox on this machine and verify with \`/codex setup --probe\`.`,
+      );
+    }
+
+    if (!cfgRes.ok) {
+      if (level !== "auto") {
+        throw new UserError(
+          `Cannot read Codex configuration to verify and disable external MCP servers (${cfgRes.error || "config/read failed"}). ` +
+          `Refusing to start ${level} run without verified MCP isolation.`,
+        );
+      }
+      notes.push(`could not read Codex configuration (${cfgRes.error || "config/read failed"}); default model metadata may be omitted`);
+    }
+    const codexUserCfg = cfgRes.ok && cfgRes.config && typeof cfgRes.config === "object" ? cfgRes.config : {};
+    const disabledMcpServers = Object.keys(codexUserCfg.mcp_servers || {});
+
+    const pluginCfg = readConfig();
+    const sensitivePatterns = patternsText(pluginCfg.sensitive || {});
+    try { syncPendingLedger(); } catch {}
+
+    const targetArgs = { resume: flags.resume || null, fork: flags.fork || null, hostSession };
+    if (targetArgs.resume || targetArgs.fork) await reconcileAllActiveJobs(signal);
+    const { threadId, forkFromThreadId, previous } = resolveTargetThread(root, targetArgs);
+
+    // Resolve model & effort (live catalog fetched only when aliases or effort validation need it).
+    const modelInput = flags.model || pluginCfg.defaultModel || null;
+    const effortInput = flags.effort || (!flags.model ? pluginCfg.defaultEffort : null) || null;
+    let models = [];
+    let modelList = null;
+    if (needsModelList(modelInput, effortInput)) {
+      modelList = await cp.listModels(exe, { timeoutMs: 25000, signal });
+      models = modelList.models;
+      if (modelList.stale) notes.push(`Codex model list could not be refreshed (${modelList.error}); cached list was used`);
+    }
+    throwIfAborted(signal);
+    let resolvedModel;
+    try {
+      resolvedModel = resolveModel(modelInput, models, effortInput);
+    } catch (e) {
+      throw new UserError(modelList && !modelList.models.length ? `${e.message}\nCodex model list could not be read (${modelList.error}).` : e.message);
+    }
+
+    const modelEffort = modelEffortLabel({
+      model: resolvedModel.model,
+      effort: resolvedModel.effort,
+      defaultModel: resolvedModel.model ? null : (codexUserCfg.model || null),
+      defaultEffort: resolvedModel.effort ? null : (codexUserCfg.model_reasoning_effort || null),
+    });
+
+    let id = null;
+    let paths = null;
+    let reservedDir = null;
+    const ensureReserved = () => {
+      if (!id) {
+        id = reserveJobId(root);
+        paths = jobPaths(root, id);
+        reservedDir = paths.dir;
+      }
+      return paths;
+    };
+
+    let material = [];
+    let request = text;
+    let outputSchema = null;
+    let nativeReview = null;
+    let preview = text;
+
+    try {
+      if (kind === "review" || kind === "adversarial-review") {
+        const r = reviewMaterial(root, { base: flags.base || null, commit: flags.commit || null }, pluginCfg.sensitive || {});
+        material = r.material;
+        request = text ? `Review the change above. Focus on: ${text}` : "Review the change above.";
+        preview = `${r.label}${text ? `: ${text}` : ""}`;
+        if (r.omittedSecrets) {
+          notes.push(`${r.omittedSecrets} sensitive path(s) in the review scope were omitted from the overview`);
+        }
+        if (flags["native-review"] && kind === "review" && !threadId && !forkFromThreadId) {
+          nativeReview = flags.commit
+            ? { type: "commit", sha: r.summary.commit, title: null }
+            : flags.base
+              ? { type: "baseBranch", branch: flags.base }
+              : { type: "uncommittedChanges" };
+        } else {
+          outputSchema = readJson(REVIEW_SCHEMA_PATH, null);
+        }
+      } else if (kind === "plan") {
+        if (!text && !threadId && !forkFromThreadId) throw new UserError("plan needs a problem brief.");
+        material = text ? [{ title: "Problem brief", body: text }] : [];
+        request = threadId || forkFromThreadId
+          ? (text || "Revise your plan based on our discussion.")
+          : "Write your independent plan for the task in the brief.";
+      } else if (kind === "transfer") {
+        if (!text) throw new UserError("transfer needs a handoff brief.");
+        let pick;
+        try { pick = pickTranscript({ source: flags.source || null, conversationId: hostSession }); } catch (e) { throw new UserError(e.message); }
+        material = [{ title: "Handoff brief", body: text }];
+        if (pick.path) {
+          ensureReserved();
+          const dest = copyTranscript(pick.path, paths.transcriptDir);
+          material.push({ title: "Session transcript", body: `Full Antigravity session transcript (private read-only copy of ${pick.how}, JSONL): ${dest}` });
+          request = "Read the brief (and the transcript where you need details). Reply with the goal, the current state, the decisions already made and the next steps you propose. Do not start the work yet.";
+        } else {
+          notes.push(`no session transcript was available (${pick.why}); the handoff relies on the brief alone`);
+          request = "Read the brief. Reply with the goal, the current state, the decisions already made and the next steps you propose. Do not start the work yet.";
+        }
+      } else if (!text) {
+        throw new UserError(`${kind} needs a request.`);
+      }
+
+      const webSearch = resolveWebSearch(level, flags["web-search"] || null);
+      const codexConfig = buildCodexConfig({
+        level,
+        root,
+        sandbox: true,
+        disabledMcpServers,
+        webSearch,
+      });
+
+      const policy = buildPolicy({
+        level,
+        root,
+        sensitivePatterns,
+        replaces: Boolean(previous && previous.level && previous.level !== level),
+        webSearch,
+      });
+
+      let prompt;
+      if (threadId || forkFromThreadId) {
+        const isReview = kind === "review" || kind === "adversarial-review";
+        if (!isReview && !text) throw new UserError(`${forkFromThreadId ? "--fork" : "--resume"} needs a follow-up message.`);
+        const role = (!previous || previous.kind !== kind) ? ROLES[kind] : null;
+        prompt = composeFollowUp({ policy, role, material: isReview ? material : [], request: isReview ? request : text });
+      } else {
+        prompt = composePrompt({ policy, role: ROLES[kind], material, request });
+      }
+
+      throwIfAborted(signal);
+      const title = threadTitle(kind, preview);
+      ensureReserved();
+      writeJson(paths.spec, {
+        exe,
+        kind,
+        level,
+        root,
+        prompt,
+        policy,
+        codexConfig,
+        model: resolvedModel.model,
+        effort: resolvedModel.effort,
+        modelEffort,
+        threadId,
+        forkFromThreadId,
+        threadName: title,
+        timeoutSec,
+        outputSchema,
+        nativeReview,
+        notes,
+        hostSession,
+        preview: String(preview).replace(/\s+/g, " ").slice(0, 120),
+      });
+
+      const createQueued = (externalThread = false) => createJob(root, {
+        externalThread,
+        id,
+        kind,
+        level,
+        detach,
+        sync,
+        hostSession,
+        requestedModel: flags.model || null,
+        model: resolvedModel.model,
+        effort: resolvedModel.effort,
+        modelEffort,
+        resumedFrom: previous ? previous.id : null,
+        forkedFromThreadId: forkFromThreadId,
+        threadId: threadId || null,
+        preview: String(preview).replace(/\s+/g, " ").slice(0, 120),
+      });
+      throwIfAborted(signal);
+      if (threadId || forkFromThreadId) {
+        ledger.withLedgerLock(() => {
+          throwIfAborted(signal);
+          const selected = resolveTargetThread(root, targetArgs);
+          const target = selected.threadId || selected.forkFromThreadId;
+          if (target !== (threadId || forkFromThreadId)) throw new UserError("The latest thread changed; retry with the thread ID.");
+          if (ledger.wasDeleted(target)) throw new UserError("Codex thread " + target + " was deleted.");
+          const occupied = collectOccupiedThreadsReadOnly().get(target);
+          if (occupied && threadId) throw new UserError(occupancyMessage(occupied));
+          const managed = ledger.isTracked(target) || listAllJobs().some((job) =>
+            normalizeThreadId(job.threadId) === target &&
+            (job.ledgerOp?.type === "track" || (isActive(job) && !job.resumedFrom && !job.externalThread && job.kind !== "transfer")));
+          createQueued(!managed);
+        });
+      } else {
+        createQueued();
+      }
+      reservedDir = null;
+      try { pruneJobs(root, KEEP_JOBS); } catch {}
+
+      const startLine = "[codex] starting " + kind + " · requested " + modelEffort + " · level " + level +
+        (threadId ? " · thread " + threadId : "");
+      const shim = waitShimPath();
+      const waitArgv = [shim, ...(runtimeFile ? ["--runtime", runtimeFile] : []), "--workspace", root, id];
+      const waitCommand = formatWaitCommand(shim, runtimeFile, id, { workspace: root });
+
+      return { root, id, detach, sync, startLine, level, modelEffort, workspace: root, runtimeFile, waitCommand, waitArgv };
+    } catch (e) {
+      if (reservedDir) { try { rmSync(reservedDir, { recursive: true, force: true }); } catch {} }
+      throw e;
+    }
+  } finally {
+    if (ownCp) await cp.close();
+  }
+}
+
+function answerFrom(kind, r) {
+  if (r.cancelled) {
+    const why = r.signal
+      ? `The run was stopped: the worker received ${r.signal}.`
+      : "The run was cancelled.";
+    const partial = String(r.text || "").trim();
+    return partial ? `${why}\n\nPartial answer:\n\n${partial}` : why;
+  }
+  if (r.status === "not_started") return "Codex was not started: no time was left before the deadline.";
+  if (r.status === "timed_out") {
+    const partial = String(r.text || "").trim();
+    return partial
+      ? `${partial}\n\n(Codex hit its time limit; the answer above may be incomplete)`
+      : "Codex hit its time limit before producing an answer.";
+  }
+  if (r.status !== "completed") {
+    const partial = String(r.text || "").trim();
+    const detail = r.error || r.stderr?.trim().split(/\r?\n/).slice(-6).join("\n") || r.status;
+    return `Codex failed (${r.status}): ${detail}${partial ? `\n\nPartial answer:\n\n${partial}` : ""}`;
+  }
+  if (kind === "review" || kind === "adversarial-review") {
+    const md = renderReview(structuredFrom(r.text));
+    if (md) return md;
+  }
+  const text = String(r.text || "").trim();
+  if (text) return text;
+  return "Codex returned no answer.";
+}
+
+const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", ...(IS_WIN ? ["SIGBREAK"] : [])];
+
+/**
+ * Execute a prepared job as its owning process (used by `job-worker.mjs` and sync runs).
+ * Commits owner-staged output + terminal metadata atomically inside one `meta.lock`
+ * critical section and applies idempotent ledger updates afterwards.
+ */
+export async function executeJob(root, id, { onProgress = null, externalStop = null, registerStopTrigger = null } = {}) {
+  const paths = jobPaths(root, id);
+  const spec = readJson(paths.spec, null);
+  if (!spec) throw new UserError(`Job ${id} has no run spec.`);
+  await loadBootId();
+  const nonce = process.pid + "-" + randomBytes(12).toString("hex");
+  if (!claimJob(root, id, { pid: process.pid, nonce })) {
+    const cur = readJob(root, id);
+    return { ok: false, job: cur, receipt: `Job ${id} was not started (status: ${cur ? cur.status : "missing"}).`, signal: null };
+  }
+
+  const log = (line) => {
+    appendLog(root, id, line);
+    if (onProgress) try { onProgress(line); } catch {}
+  };
+
+  recordOwnerStartId(root, id, { pid: process.pid, nonce }).catch(() => {});
+  const heartbeat = setInterval(() => { if (existsSync(paths.meta)) beat(root, id, nonce); }, HEARTBEAT_MS);
+  if (heartbeat.unref) heartbeat.unref();
+  let signal = null;
+  const localStopTriggers = new Set();
+  const fireStopTriggers = () => {
+    for (const fn of localStopTriggers) {
+      try { fn(); } catch {}
+    }
+  };
+  let unregisterExt = null;
+  if (registerStopTrigger) {
+    unregisterExt = registerStopTrigger(() => fireStopTriggers());
+  }
+
+  const onSignal = (sig) => {
+    if (signal) process.exit(128 + (osConstants.signals[sig] || 0));
+    signal = sig;
+    log(`received ${sig}; interrupting Codex`);
+    fireStopTriggers();
+    try { requestCancel(root, id, { liveOwner: true }); } catch {}
+  };
+  for (const s of STOP_SIGNALS) process.on(s, onSignal);
+
+  // A force-closed task may have been pruned while its original worker was asleep.
+  const isStopped = () => Boolean(signal) || Boolean(externalStop?.()) || cancelRequested(root, id) || !existsSync(paths.meta);
+
+  try {
+    log(`start ${spec.kind} · ${spec.modelEffort} · level ${spec.level}`);
+    const deadline = spec.timeoutSec ? performance.now() + spec.timeoutSec * 1000 : null;
+    const gitDeadline = () => deadline == null ? null : Date.now() + Math.max(0, deadline - performance.now());
+    const safeSnapshot = () => {
+      if (isStopped()) return null;
+      if (deadline != null && deadline - performance.now() <= 1000) return null;
+      try {
+        return snapshot(root, { timeout: 15000, deadline: gitDeadline() });
+      } catch {
+        return null;
+      }
+    };
+    const readHead = () => isStopped() ? null : snapshotHead(root, { deadline: Math.min(gitDeadline() ?? Infinity, Date.now() + 3000), timeout: 3000 });
+    const beforeHead = readHead();
+    const before = safeSnapshot();
+
+    const r = await runCodexTurn(spec.exe, {
+      cwd: root,
+      codexConfig: spec.codexConfig,
+      model: spec.model,
+      effort: spec.effort,
+      threadId: spec.threadId,
+      forkFromThreadId: spec.forkFromThreadId,
+      threadName: spec.threadName,
+      prompt: spec.prompt,
+      outputSchema: spec.outputSchema,
+      nativeReview: spec.nativeReview,
+      ephemeral: false,
+      timeoutSec: spec.timeoutSec,
+      deadline,
+    }, {
+      onEvent: (e) => {
+        if (e.kind === "thread") {
+          log(`thread ${e.threadId}${e.model ? ` (${e.model})` : ""}`);
+          try { recordJobThread(root, id, nonce, e.threadId); } catch {}
+        }
+        else if (e.kind === "turn_started") log("turn started");
+        else if (e.kind === "item") log(`${e.type} ${e.state}: ${e.detail}`);
+        else if (e.kind === "denied") log(`declined ${e.display_name}: ${e.reason}`);
+        else if (e.kind === "retry") log(`retry ${e.attempt}: ${e.reason}`);
+        else if (e.kind === "turn_completed") log(`turn ${e.status}`);
+        else if (e.kind === "error") log(`error: ${e.message}`);
+      },
+      shouldStop: isStopped,
+      registerStopTrigger: (fn) => {
+        localStopTriggers.add(fn);
+        if (isStopped()) { try { fn(); } catch {} }
+        return () => localStopTriggers.delete(fn);
+      },
+    });
+
+    const treeKillUnconfirmed = !r.treeConfirmed;
+    if (treeKillUnconfirmed) log("warning: child process tree exit could not be confirmed");
+
+    const cancelled = r.cancelled || isStopped();
+    const changes = cancelled ? undefined : diffSnapshots(before, safeSnapshot());
+    const afterHead = readHead();
+    const gitHead = beforeHead && afterHead ? { before: beforeHead, after: afterHead } : null;
+    const tid = normalizeThreadId(r.threadId || spec.threadId);
+    const endedAt = new Date().toISOString();
+
+    const ok = !cancelled && !r.timedOut && r.status === "completed";
+    const notes = [...(spec.notes || [])];
+    if (r.processExit) notes.push("Codex process exit: " + r.processExit);
+    try {
+      const stale = ledger.list().filter((c) => Date.now() - Date.parse(c.lastUsedAt) > 7 * 86400000).length;
+      if (stale >= CLEANUP_NUDGE_COUNT) {
+        notes.push(`${stale} Codex threads created by this plugin are older than a week; run \`/codex cleanup\` to review and remove them`);
+      }
+    } catch {}
+
+    let body = answerFrom(spec.kind, { ...r, cancelled, signal });
+    if (spec.kind === "transfer" && ok && tid) {
+      body += `\n\n---\nContinue with Codex in a terminal, from ${root}:\n\n    codex resume ${tid}\n\n` +
+        "This first turn was recorded in `read-only` mode (with no custom permission profile, so it opens cleanly in Codex Desktop App or CLI without config.toml conflicts). " +
+        "You can switch back to write permissions anytime in the Codex UI, via `/permissions`, or by running `codex resume " + tid + " -s workspace-write`. " +
+        "The plugin does not track or clean up this thread.";
+    }
+
+    const modelReceipt = {
+      threadModel: r.threadModel, threadEffort: r.threadEffort,
+      requestedModel: spec.model, requestedEffort: spec.nativeReview ? null : spec.effort,
+      reroutedModel: r.reroutedModel,
+    };
+
+    const footer = renderFooter({
+      modelReceipt,
+      gitHead,
+      level: spec.level,
+      threadId: tid,
+      jobId: id,
+      denied: r.denied,
+      changes,
+      timedOut: r.timedOut,
+      status: r.status,
+      notes,
+    });
+
+    const fullText = `${body}\n\n${footer}`.trim() + "\n";
+    const bytes = Buffer.byteLength(fullText, "utf8");
+    const lines = fullText.split(/\r?\n/).length - 1;
+    const summary = body.split(/\r?\n/).find((l) => l.trim())?.slice(0, 160) || "";
+
+    // Build idempotent ledger op to persist inside the atomic terminal meta.json commit.
+    const ledgerOp = (tid && spec.kind !== "transfer")
+      ? {
+          opId: "job:" + jobKey(root, id) + ":" + nonce,
+          external: Boolean(readJob(root, id)?.externalThread),
+          type: (!spec.threadId || spec.forkFromThreadId) ? "track" : "touch",
+          threadId: tid,
+          workspace: root,
+          hostSession: spec.hostSession || null,
+          kind: spec.kind,
+          preview: spec.preview,
+          jobId: id,
+          forkedFrom: normalizeThreadId(spec.forkFromThreadId),
+          at: endedAt,
+        }
+      : null;
+
+    // Stage output under owner nonce; finishJob verifies ownership & non-terminal state
+    // inside meta.lock before atomically publishing the result reference and terminal state.
+    const stagedOut = paths.stagedOut(nonce);
+    writeFileSync(stagedOut, fullText, { encoding: "utf8", mode: 0o600, flag: "wx" });
+
+    const finalJob = finishJob(root, id, nonce, {
+      status: cancelled ? "cancelled" : (ok ? "done" : "failed"),
+      endedAt,
+      threadId: tid,
+      actualModel: r.actualModel || null,
+      modelReceipt,
+      gitHead,
+      turnStatus: r.status,
+      timedOut: Boolean(r.timedOut),
+      treeKillUnconfirmed,
+      processExit: r.processExit,
+      denied: r.denied,
+      changesCount: changes === undefined ? undefined : (changes === null ? null : changes.length),
+      changedFiles: Array.isArray(changes) ? changes : null,
+      outputBytes: bytes,
+      outputLines: lines,
+      summary,
+      ledgerOp,
+    }, { stagedOutputPath: stagedOut });
+
+    if (finalJob?.ledgerOp) {
+      try { syncPendingLedger(); } catch (e) { log(`ledger sync deferred: ${e.message}`); }
+    }
+    log(`end ${finalJob ? finalJob.status : "unrecorded"}`);
+    const receipt = renderWaitReceipt(finalJob || readJob(root, id), { bytes, lines });
+    return { ok: Boolean(finalJob && finalJob.status === "done"), job: finalJob, receipt, fullText: (finalJob?.cancelNotice || "") + fullText, signal };
+  } finally {
+    clearInterval(heartbeat);
+    if (unregisterExt) try { unregisterExt(); } catch {}
+    for (const s of STOP_SIGNALS) process.off(s, onSignal);
+  }
+}
+
+/** Spawn a detached OS worker process for `--detach` jobs (survives MCP server reload/restart). */
+export function spawnDetachedWorker(root, id) {
+  const canonRoot = canonicalPath(root);
+  const child = spawn(process.execPath, [WORKER_SCRIPT, "--cwd", canonRoot, "--job", id], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  child.on("error", (err) => {
+    try { failQueuedJob(canonRoot, id, `failed to spawn detached worker: ${err.message}`); } catch {}
+  });
+  child.unref();
+  return child;
+}
+
+/** Resolve a job record by explicit ID (or latest finished job in workspace). */
+export function resolveJobRecord(cwd, id = null, { finishedOnly = false, activeOnly = false } = {}) {
+  const root = cwd ? resolveWorkspaceRoot(cwd) : null;
+  if (id) {
+    assertJobId(id);
+    let job = findJobById(id, { workspace: root });
+    if (!job) {
+      throw new UserError(root ? `No job ${id} found in workspace ${root}.` : `No job ${id} found.`);
+    }
+    job = reconcile(job.workspace, job);
+    return { root: job.workspace, job };
+  }
+  const ws = root || resolveWorkspaceRoot(process.cwd());
+  const jobs = listJobs(ws).map((j) => reconcile(ws, j));
+  const hit = finishedOnly
+    ? jobs.find((j) => isTerminal(j))
+    : activeOnly
+      ? jobs.find((j) => isActive(j))
+      : jobs[0];
+  if (!hit) {
+    throw new UserError(finishedOnly ? "No finished Codex jobs in this workspace yet." : activeOnly ? "No active Codex jobs in this workspace." : "No Codex jobs in this workspace yet.");
+  }
+  return { root: ws, job: hit };
+}
+
+export function getJobReceipt(root, id) {
+  const job = readJob(root, id);
+  if (!job) throw new UserError("No job " + id + " in " + root + ".");
+  const path = jobOutputPath(root, job);
+  const notice = job.cancelNotice || "";
+  const bytes = (job.outputBytes ?? (existsSync(path) ? lstatSync(path).size : 0)) + Buffer.byteLength(notice);
+  const extraLines = notice ? notice.replace(/\n$/, "").split("\n").length : 0;
+  return { job, receipt: renderWaitReceipt(job, { bytes, lines: (job.outputLines || 0) + extraLines }) };
+}
+
+function noOutput(job) {
+  return "(no output recorded; status: " + job.status + (job.summary ? " - " + job.summary : "") + ")\n";
+}
+
+async function outputPage(path, job, start, limit) {
+  const notice = job.cancelNotice || "";
+  const prefix = notice ? notice.replace(/\n$/, "").split("\n") : [];
+  const present = existsSync(path);
+  const totalBytes = (present ? job.outputBytes ?? lstatSync(path).size : Buffer.byteLength(noOutput(job))) + Buffer.byteLength(notice);
+  const total = present && Number.isSafeInteger(job.outputLines) ? job.outputLines + prefix.length : null;
+  if (total != null && start > total) return { lines: [], totalLines: total, totalBytes };
+  const lines = [];
+  let number = 0;
+  const add = (line) => {
+    number++;
+    if (number >= start && number - start < limit) lines.push(line);
+  };
+  prefix.forEach(add);
+  if (present && (total == null || lines.length < limit)) {
+    const stream = createReadStream(path, { encoding: "utf8" });
+    const reader = createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const line of reader) {
+        add(line);
+        if (total != null && lines.length >= limit) break;
+      }
+    } finally {
+      reader.close();
+      stream.destroy();
+    }
+  } else if (!present) add(noOutput(job).trimEnd());
+  return { lines, totalLines: total ?? number, totalBytes };
+}
+
+export async function getJobResult({ cwd = null, id = null, mode = "full", startLine = 1, maxLines = 200 } = {}) {
+  if (!["full", "summary", "slice"].includes(mode)) throw new ArgError("Invalid result mode.");
+  if (!Number.isSafeInteger(startLine) || startLine < 1 ||
+      !Number.isSafeInteger(maxLines) || maxLines < 1 || maxLines > 2000) {
+    throw new ArgError("Result range requires positive integers and maxLines <= 2000.");
+  }
+  const { root, job } = resolveJobRecord(cwd, id, { finishedOnly: !id });
+  if (isActive(job)) return { ready: false, job, text: "Job " + job.id + " is still " + job.status + "." };
+  const path = jobOutputPath(root, job);
+  if (mode === "full") {
+    const raw = (job.cancelNotice || "") + (existsSync(path) ? readFileSync(path, "utf8") : noOutput(job));
+    return { ready: true, job, totalLines: raw.replace(/\r?\n$/, "").split(/\r?\n/).length,
+      totalBytes: Buffer.byteLength(raw), text: raw.trimEnd() };
+  }
+  const start = mode === "summary" ? 1 : startLine;
+  const { lines, totalLines, totalBytes } = await outputPage(path, job, start, mode === "summary" ? 20 : maxLines);
+  const result = { ready: true, job, totalLines, totalBytes };
+  if (mode === "summary") {
+    const more = totalLines > lines.length ? "\n… (" + (totalLines - lines.length) + " more lines)" : "";
+    return { ...result, text: getJobReceipt(root, job.id).receipt + "\n\n---\n" + lines.join("\n") + more };
+  }
+  return { ...result, range: lines.length ? { startLine: start, endLine: start + lines.length - 1 } : null, text: lines.join("\n") };
+}
+
+function writeBufferAll(fd, buf) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = writeSync(fd, buf, offset, buf.length - offset);
+    if (written <= 0) throw new Error("Short write while exporting Codex output.");
+    offset += written;
+  }
+}
+
+function samePhysicalPath(a, b) {
+  return IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Walk every directory segment beneath `baseReal`, creating missing directories and
+ * rejecting any symbolic link, Windows NTFS junction, or non-directory component.
+ */
+function ensureRealSubdirChain(baseReal, segments) {
+  let cur = baseReal;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new UserError(`Unsafe path segment "${seg}" in export destination.`);
+    }
+    cur = join(cur, seg);
+    let st = null;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    if (!st) {
+      try {
+        mkdirSync(cur, { mode: 0o700 });
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+      }
+      st = lstatSync(cur);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new UserError(`Refusing to export through symlink or non-directory path: ${cur}`);
+    }
+  }
+  const actual = canonicalPath(cur);
+  if (!samePhysicalPath(actual, cur) || !isLexicallyInside(baseReal, actual)) {
+    throw new UserError(`Refusing to export through redirected parent directory: ${cur}`);
+  }
+  return cur;
+}
+
+function ensureAllowedRootReal(rootSpec) {
+  if (existsSync(rootSpec.real)) {
+    const st = lstatSync(rootSpec.real);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new UserError(`Export root is not a real directory: ${rootSpec.real}`);
+    }
+    return rootSpec.real;
+  }
+  // Artifact directory may not exist yet; create missing tail from nearest existing physical ancestor.
+  let anc = rootSpec.real;
+  const missing = [];
+  while (!existsSync(anc)) {
+    const parent = dirname(anc);
+    if (parent === anc) throw new UserError(`Export root ancestor does not exist: ${rootSpec.real}`);
+    missing.unshift(relative(parent, anc));
+    anc = parent;
+  }
+  const ancReal = canonicalPath(anc);
+  return ensureRealSubdirChain(ancReal, missing);
+}
+
+/**
+ * Decoupled result export API (`codex_export_result`): writes verbatim `output.md` to
+ * a workspace file or the conversation's artifact directory without loading the body
+ * into the main agent's LLM context. Validates every path segment below the allowed root
+ * against symlinks/reparse points and enforces kernel-atomic no-overwrite when `overwrite=false`.
+ */
+export function exportJobResult({ cwd = null, id = null, destPath, overwrite = false, conversationId = null } = {}) {
+  if (typeof destPath !== "string" || !destPath.trim()) throw new UserError("destPath is required.");
+  if (/\0/.test(destPath)) throw new UserError("destPath contains an invalid NUL byte.");
+  const { root, job } = resolveJobRecord(cwd, id, { finishedOnly: !id });
+  if (isActive(job)) throw new UserError(`Job ${job.id} is still ${job.status}; wait for it to finish before exporting.`);
+
+  const allowedRoots = [{ raw: resolve(root), real: canonicalPath(root) }];
+  if (cwd && !samePhysicalPath(resolve(cwd), resolve(root))) {
+    const rawCwd = resolve(cwd);
+    if (samePhysicalPath(canonicalPath(rawCwd), canonicalPath(root))) {
+      allowedRoots.push({ raw: rawCwd, real: canonicalPath(root) });
+    }
+  }
+  const hostId = resolveHostSession(conversationId).id || job.hostSession;
+  const hostRec = hostId ? readHostSession(hostId) : null;
+  if (hostRec?.artifactDirectoryPath) {
+    allowedRoots.push({
+      raw: resolve(hostRec.artifactDirectoryPath),
+      real: canonicalPath(hostRec.artifactDirectoryPath),
+    });
+  }
+
+  const rawTarget = isAbsolute(destPath) ? resolve(destPath) : resolve(allowedRoots[0].real, destPath);
+  let matched = null;
+  let rel = null;
+  for (const ar of allowedRoots) {
+    if (isLexicallyInside(ar.real, rawTarget)) {
+      matched = ar;
+      rel = relative(ar.real, rawTarget);
+      break;
+    }
+    if (isLexicallyInside(ar.raw, rawTarget)) {
+      matched = ar;
+      rel = relative(ar.raw, rawTarget);
+      break;
+    }
+  }
+  if (!matched) {
+    throw new UserError(`Refusing to export outside the workspace or conversation artifact directory: ${rawTarget}`);
+  }
+  if (!rel) {
+    throw new UserError(`Refusing to overwrite directory: ${matched.real}`);
+  }
+
+  const segs = rel.split(/[\\/]/).filter(Boolean);
+  if (!segs.length || segs.some((s) => s === "." || s === "..")) {
+    throw new UserError(`Refusing to export to unsafe path: ${rawTarget}`);
+  }
+
+  const outputPath = jobOutputPath(root, job);
+  if (!existsSync(outputPath)) throw new UserError(`Job ${job.id} has no saved output file.`);
+  const raw = (job.cancelNotice || "") + readFileSync(outputPath, "utf8");
+  const buf = Buffer.from(raw, "utf8");
+
+  const baseReal = ensureAllowedRootReal(matched);
+  const parentDir = ensureRealSubdirChain(baseReal, segs.slice(0, -1));
+  const leaf = segs[segs.length - 1];
+  const target = join(parentDir, leaf);
+
+  const inspectLeaf = () => {
+    try {
+      return lstatSync(target);
+    } catch (e) {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    }
+  };
+  const existing = inspectLeaf();
+  if (existing) {
+    if (existing.isSymbolicLink() || existing.isDirectory() || !existing.isFile()) {
+      throw new UserError(`Refusing to overwrite symlink or non-regular file: ${target}`);
+    }
+    if (!overwrite) {
+      throw new UserError(`Destination already exists: ${target}. Pass overwrite=true to replace it.`);
+    }
+  }
+
+  const noFollow = fsConstants.O_NOFOLLOW || 0;
+  if (!overwrite) {
+    // Kernel-atomic exclusive creation prevents TOCTOU overwrite races on both POSIX and Windows.
+    let fd;
+    try {
+      fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow, 0o600);
+    } catch (e) {
+      if (e.code === "EEXIST") {
+        const cur = inspectLeaf();
+        if (cur && (cur.isSymbolicLink() || cur.isDirectory() || !cur.isFile())) {
+          throw new UserError(`Refusing to overwrite symlink or non-regular file: ${target}`);
+        }
+        throw new UserError(`Destination already exists: ${target}. Pass overwrite=true to replace it.`);
+      }
+      if (e.code === "ELOOP") {
+        throw new UserError(`Refusing to overwrite symlink or non-regular file: ${target}`);
+      }
+      throw e;
+    }
+    try {
+      writeBufferAll(fd, buf);
+    } catch (e) {
+      try { closeSync(fd); } catch {}
+      try { unlinkSync(target); } catch {}
+      throw e;
+    }
+    closeSync(fd);
+  } else {
+    const tmp = join(parentDir, `.${leaf}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+    let fd;
+    try {
+      fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow, 0o600);
+      writeBufferAll(fd, buf);
+      closeSync(fd);
+      fd = null;
+      // Re-verify parent containment and target leaf identity right before atomic replace.
+      if (!samePhysicalPath(canonicalPath(parentDir), parentDir)) {
+        throw new UserError(`Refusing to export through redirected parent directory: ${parentDir}`);
+      }
+      const cur = inspectLeaf();
+      if (cur && (cur.isSymbolicLink() || cur.isDirectory() || !cur.isFile())) {
+        throw new UserError(`Refusing to overwrite symlink or non-regular file: ${target}`);
+      }
+      renameSync(tmp, target);
+    } catch (e) {
+      if (fd != null) { try { closeSync(fd); } catch {} }
+      try { unlinkSync(tmp); } catch {}
+      throw e;
+    }
+  }
+
+  return {
+    jobId: job.id,
+    savedTo: target,
+    bytes: buf.length,
+    lines: raw.replace(/\r?\n$/, "").split(/\r?\n/).length,
+  };
+}
+
+function lastLogLine(root, id) {
+  try {
+    const lines = readFileSync(jobPaths(root, id).log, "utf8").trim().split(/\r?\n/);
+    return lines[lines.length - 1].replace(/^\[[^\]]+\]\s*/, "");
+  } catch { return ""; }
+}
+
+export function throwIfAborted(signal) {
+  if (signal?.aborted) throw Object.assign(new Error("Tool call cancelled."), { code: "ABORT_ERR" });
+}
+
+export async function statusCommand({ cwd = null, id = null, wait = false, lines = 10, maxWaitSec = STATUS_WAIT_SEC, signal = null } = {}) {
+  throwIfAborted(signal);
+  const root = cwd ? resolveWorkspaceRoot(cwd) : null;
+  if (id) {
+    const record = resolveJobRecord(root, id);
+    let job = await reconcileJobAsync(record.root, record.job);
+    if (wait) {
+      const deadline = performance.now() + maxWaitSec * 1000;
+      while (isActive(job) && performance.now() < deadline) {
+        await sleep(Math.max(1, Math.min(1000, deadline - performance.now())), undefined, { signal });
+        job = await reconcileJobAsync(record.root, readJob(record.root, id));
+      }
+    }
+    throwIfAborted(signal);
+    if (!job) throw new UserError("No job " + id + " found.");
+    let note = "";
+    if (job.status === "stalled") {
+      const staleSec = Math.round(heartbeatAge(job.workspace, job.id) / 1000);
+      note = job.cancelRequested
+        ? " (cancel requested, stop unconfirmed; worker state unconfirmed)"
+        : ` (no recent heartbeat (${Number.isFinite(staleSec) ? `${staleSec}s` : "age unknown"}); verify the worker before force-closing)`;
+    } else if (job.cancelRequested && isActive(job)) {
+      note = " (cancelling)";
+    } else if (job.treeKillUnconfirmed) {
+      note = " (child tree exit not confirmed)";
+    }
+    const out = [`${job.id}  ${job.kind}  level ${job.level}  ${job.status}${note}  ${formatElapsed(job)}`];
+    if (job.preview) out.push(`request: ${job.preview}`);
+    const model = renderModelLabel(job.modelReceipt, job.actualModelEffort || job.modelEffort);
+    if (model) out.push(model);
+    if (job.threadId) out.push(`thread: ${job.threadId}`);
+    if (isActive(job)) out.push(`latest: ${lastLogLine(job.workspace, id)}${wait ? " (still running; check again later)" : ""}`);
+    else out.push(`result: call codex_result (jobId="${job.id}") or codex_export_result`);
+    return { job, text: out.join("\n") };
+  }
+  const n = Math.max(1, Number(lines) || 10);
+  const ws = root || resolveWorkspaceRoot(process.cwd());
+  const jobs = (await Promise.all(listJobs(ws).slice(0, n).map((j) => reconcileJobAsync(ws, j)))).filter(Boolean);
+  if (!jobs.length) return { jobs: [], text: "No Codex jobs in this workspace yet." };
+  const rows = [];
+  for (const j of jobs) {
+    const note = j.status === "stalled"
+      ? (j.cancelRequested ? " [stalled: cancel unconfirmed]" : " [stalled: no recent heartbeat]")
+      : j.treeKillUnconfirmed ? " [exit unconfirmed]" : "";
+    rows.push(`${j.id}  ${j.kind.padEnd(18)} ${j.level.padEnd(5)} ${j.status.padEnd(9)} ${formatElapsed(j).padStart(7)}  ${j.preview || ""}${note}`);
+    if (isActive(j)) rows.push(`    latest: ${lastLogLine(ws, j.id)}`);
+  }
+  return { jobs, text: rows.join("\n") };
+}
+
+export async function cancelCommand({ cwd = null, id = null, all = false, force = false } = {}) {
+  validateCancelArgs({ id, all, force });
+  if (all) {
+    const root = resolveWorkspaceRoot(cwd || process.cwd());
+    const active = (await Promise.all(listJobs(root).map((job) => reconcileJobAsync(root, job)))).filter(isActive);
+    const cancelled = [];
+    for (const job of active) if (requestCancel(root, job.id)) cancelled.push(job.id);
+    return { cancelled, text: "Cancel requested for " + cancelled.length + " job(s)." };
+  }
+  const record = resolveJobRecord(cwd, id, { activeOnly: !id });
+  const job = await reconcileJobAsync(record.root, record.job);
+  if (force && job?.status !== "stalled") throw new UserError("Force requires a stalled job whose heartbeat has not recovered.");
+  if (!isActive(job)) return { cancelled: [], text: "Job " + record.job.id + " is already " + (job?.status || "gone") + "." };
+  const result = requestCancel(record.root, job.id, { force });
+  if (!result) return { cancelled: [], text: "Job " + job.id + " has already ended." };
+  return { cancelled: [job.id], text: force
+    ? "Force-closed job " + job.id + " locally; Codex process cleanup unconfirmed."
+    : result.status === "cancelled" ? "Cancelled job " + job.id + "." : "Cancel requested for job " + job.id + "." };
+}
+
+export async function modelsCommand({ refresh = false } = {}, { controlPlane = null, signal = null } = {}) {
+  throwIfAborted(signal);
+  const exe = requireCodex();
+  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+  const ownCp = !controlPlane;
+  try {
+    const [list, cfgRes] = await Promise.all([
+      cp.listModels(exe, { force: refresh, signal }),
+      cp.readConfig(exe, process.cwd(), { signal }),
+    ]);
+    throwIfAborted(signal);
+    if (!list.models.length) {
+      throw new UserError(`Could not read Codex models (${list.error || list.state}). Check \`/codex setup\`.`);
+    }
+    const pluginCfg = readConfig();
+    const lines = [];
+    lines.push(`Available Codex models (${list.models.length}${list.cached ? (list.stale ? ", stale cache" : ", cached") : ", live"}):`);
+    for (const m of list.models) {
+      const aliases = aliasesFor(m.slug, list.models);
+      const effs = m.supportedEfforts?.length ? `efforts: ${m.supportedEfforts.join("/")}` : "";
+      const tags = [
+        m.isDefault ? "account default" : null,
+        aliases.length ? `aliases: ${aliases.join(", ")}` : null,
+        effs || null,
+      ].filter(Boolean).join(" · ");
+      lines.push(`  ${m.slug.padEnd(28)} ${m.label}${tags ? `  [${tags}]` : ""}`);
+    }
+    const defLabel = pluginCfg.defaultModel
+      ? `${pluginCfg.defaultModel}${pluginCfg.defaultEffort ? ` (effort ${pluginCfg.defaultEffort})` : ""}`
+      : `Codex's current model${cfgRes.ok && cfgRes.config?.model ? ` (${cfgRes.config.model})` : ""}`;
+    lines.push("", `Plugin default: ${defLabel}`);
+    if (list.stale) lines.push(`Note: live refresh failed (${list.error}); showing cached list.`);
+    return { models: list.models, text: lines.join("\n") };
+  } finally {
+    if (ownCp) await cp.close();
+  }
+}
+
+export async function modelCommand({ model = null, effort = null } = {}, { controlPlane = null, signal = null } = {}) {
+  throwIfAborted(signal);
+  const cfg = readConfig();
+  const exe = findCodex();
+  if (!model && !effort) {
+    let codexModel = null;
+    let codexEffort = null;
+    if (exe) {
+      const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+      try {
+        const c = await cp.readConfig(exe, process.cwd(), { signal });
+        throwIfAborted(signal);
+        if (c.ok) { codexModel = c.config?.model || null; codexEffort = c.config?.model_reasoning_effort || null; }
+      } finally { if (!controlPlane) await cp.close(); }
+    }
+    const label = modelEffortLabel({
+      model: cfg.defaultModel || null,
+      effort: cfg.defaultEffort || null,
+      defaultModel: cfg.defaultModel ? null : codexModel,
+      defaultEffort: cfg.defaultEffort ? null : codexEffort,
+    });
+    return { config: cfg, text: `Default for Codex runs: ${label}` };
+  }
+
+  if (model && ["default", "reset", "none"].includes(String(model).toLowerCase())) {
+    delete cfg.defaultModel;
+    if (!effort) delete cfg.defaultEffort;
+    else cfg.defaultEffort = String(effort).toLowerCase();
+    writeConfig(cfg);
+    return { config: cfg, text: `Reset plugin default model to Codex's current model${cfg.defaultEffort ? ` (effort ${cfg.defaultEffort})` : ""}.` };
+  }
+
+  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+  const ownCp = !controlPlane;
+  try {
+    const models = exe ? (await cp.listModels(exe, { signal })).models : [];
+    throwIfAborted(signal);
+    const targetModel = model || cfg.defaultModel || null;
+    const targetEffort = effort || (!model ? cfg.defaultEffort : null) || null;
+    const resolved = resolveModel(targetModel, models, targetEffort);
+    if (resolved.model) cfg.defaultModel = resolved.model;
+    if (effort) cfg.defaultEffort = resolved.effort;
+    writeConfig(cfg);
+    const label = modelEffortLabel({ model: cfg.defaultModel || null, effort: cfg.defaultEffort || null });
+    return { config: cfg, text: `Saved default for Codex runs: ${label}` };
+  } finally {
+    if (ownCp) await cp.close();
+  }
+}
+
+
+function formatAge(ms) {
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+function syncPendingLedger() { ledger.syncJobOps(listAllJobs().filter((job) => job.ledgerOp)); }
+
+async function reconcileAllActiveJobs(signal = null, strict = false) {
+  for (const job of strict ? scanActiveJobsStrict() : listAllJobs().filter(isActive)) {
+    throwIfAborted(signal);
+    try { await reconcileJobAsync(job.workspace, job); } catch {}
+  }
+  throwIfAborted(signal);
+}
+
+function collectOccupiedThreadsReadOnly(strict = true) {
+  const occupied = new Map();
+  for (const job of strict ? scanActiveJobsStrict() : listAllJobs().filter(isActive)) {
+    for (const id of [job.threadId, job.forkedFromThreadId].map(normalizeThreadId).filter(Boolean)) {
+      if (!occupied.has(id) || job.status === "stalled") occupied.set(id, job);
+    }
+  }
+  return occupied;
+}
+
+function occupancyMessage(job) {
+  return "Job " + job.id + " is " + job.status + "; " + (job.status === "stalled"
+    ? "verify its worker, then run /codex cancel " + job.id + " --force to close it locally."
+    : "wait for it or cancel it before reusing or deleting the thread.");
+}
+
+/** Build recursive `parentThreadId -> descendantIds[]` map from live Codex threads. */
+function buildCascadeMap(threads = []) {
+  const direct = new Map();
+  for (const t of threads) {
+    const id = normalizeThreadId(t?.id);
+    const parent = normalizeThreadId(t?.parentThreadId);
+    if (!id || !parent || id === parent) continue;
+    if (!direct.has(parent)) direct.set(parent, []);
+    direct.get(parent).push(id);
+  }
+  const cascade = new Map();
+  for (const rootId of direct.keys()) {
+    const seen = new Set();
+    const stack = [...(direct.get(rootId) || [])];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (seen.has(cur) || cur === rootId) continue;
+      seen.add(cur);
+      for (const child of direct.get(cur) || []) stack.push(child);
+    }
+    cascade.set(rootId, [...seen]);
+  }
+  return cascade;
+}
+
+/**
+ * Individually verify entries absent from `codexList.map` via `thread/read`.
+ * Only unambiguous `not_found` results go into `verifiedMissingIds`; threads found by
+ * `thread/read` (e.g. unarchived between partitions) are merged back into `codexList.map`,
+ * and `unknown` errors keep the entry safely in the ledger.
+ */
+async function verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal) {
+  const verifiedMissingIds = new Set();
+  if (!exe || !codexList?.ok || !codexList?.complete) return verifiedMissingIds;
+  for (const c of entries) {
+    const id = normalizeThreadId(c.id);
+    if (!id || codexList.map.has(id)) continue;
+    const createdAt = Date.parse(c.createdAt);
+    if (Number.isFinite(createdAt) && createdAt >= queriedAt - 5000) continue;
+    throwIfAborted(signal);
+    const check = await cp.readThread(exe, id, { signal });
+    throwIfAborted(signal);
+    if (check.state === "not_found") {
+      verifiedMissingIds.add(id);
+    } else if (check.state === "exists" && check.thread) {
+      codexList.map.set(id, check.thread);
+      codexList.threads.push(check.thread);
+    }
+  }
+  return verifiedMissingIds;
+}
+
+async function deleteConfirmedBatch(exe, cp, token, codexList, signal) {
+  const cascade = buildCascadeMap(codexList.threads);
+  const pending = ledger.withLedgerLock(() => {
+    throwIfAborted(signal);
+    scanActiveJobsStrict();
+    return ledger.takePendingUnlocked(token);
+  });
+  const deleted = [];
+  const failed = [];
+  const skipped = [];
+  for (const { id } of pending.items) {
+    const reason = ledger.withLedgerLock(() => {
+      throwIfAborted(signal);
+      if (!ledger.isTracked(id)) return id.slice(0, 8) + " (released or already deleted)";
+      const occupied = collectOccupiedThreadsReadOnly();
+      const job = [id, ...(cascade.get(id) || [])].map((tid) => occupied.get(tid)).find(Boolean);
+      return job ? id.slice(0, 8) + " (" + occupancyMessage(job) + ")" : null;
+    });
+    if (reason) { skipped.push(reason); continue; }
+    // The local gate is a point-in-time check. Codex arbitrates the delete itself.
+    const result = await cp.deleteThread(exe, id);
+    if (result.ok || result.outcome === "not_found") {
+      ledger.remove([id], { recordDeleted: true });
+      markThreadsDeleted([id]);
+      deleted.push(id);
+    } else {
+      failed.push({ id, error: result.error });
+    }
+  }
+  throwIfAborted(signal);
+  const lines = ["Deleted or already absent: " + deleted.length + " Codex thread(s)."];
+  if (skipped.length) lines.push("Skipped: " + skipped.join(", "));
+  if (failed.length) lines.push("Failed: " + failed.map((entry) => entry.id.slice(0, 8) + " (" + entry.error + ")").join(", "));
+  return { deleted, failed, skipped, text: lines.join("\n") };
+}
+
+function threadRow(thread, occupied) {
+  const job = occupied.get(thread.id);
+  const flags = [job?.status === "stalled" ? "stalled" : job?.status,
+    thread.archived ? "archived" : null, thread.continuedOutside ? "continued outside plugin" : null].filter(Boolean);
+  const age = Number.isFinite(thread.lastActiveAt) ? formatAge(thread.lastActiveAt) : "activity unknown";
+  return "  " + thread.id.slice(0, 8) + "  " + thread.kind + "  " + age + "  " + thread.title +
+    (flags.length ? " [" + flags.join(", ") + "]" : "");
+}
+
+function deletionPreview(entries, codexList, { scope, confirmCommand, select = () => true, signal }) {
+  const occupied = ledger.withLedgerLock(() => collectOccupiedThreadsReadOnly());
+  const cascade = buildCascadeMap(codexList.threads);
+  const candidates = [];
+  const rows = [];
+  for (const entry of entries) {
+    if (entry.missing) continue;
+    const job = [entry.id, ...(cascade.get(entry.id) || [])].map((id) => occupied.get(id)).find(Boolean);
+    if (!job && select(entry)) candidates.push(entry);
+    rows.push(threadRow(entry, occupied) + (job ? " - skipped. " + occupancyMessage(job) : ""));
+  }
+  throwIfAborted(signal);
+  const token = candidates.length ? ledger.savePending(candidates, scope) : null;
+  const text = ["Preview: " + candidates.length + " Codex thread(s) eligible for hard deletion.", ...rows];
+  if (!codexList.sourceCoverageComplete) text.push("Codex did not accept the full source filter; some descendants may be unlisted.");
+  text.push("Codex also deletes spawned subagent descendants. Local occupancy is checked again before each delete.");
+  if (token) text.push("Confirm within 30 minutes with: " + confirmCommand + " " + token);
+  return { token, candidates, text: text.join("\n") };
+}
+
+export async function conversationsCommand(
+  { cwd = process.cwd(), action = "list", scope = "session", session = null, conversationId = null, ids = [], confirm = null } = {},
+  { controlPlane = null, signal = null } = {},
+) {
+  throwIfAborted(signal);
+  const exe = findCodex();
+  const root = resolveWorkspaceRoot(cwd);
+  const activeHostSession = session || resolveHostSession(conversationId).id;
+  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+  const ownCp = !controlPlane;
+
+  try {
+    syncPendingLedger();
+
+    if (action === "show") {
+      if (!ids.length) throw new UserError("Specify a thread id (or 6+ char prefix) to inspect.");
+      const { ids: matched, errors } = ledger.resolveIds([ids[0]]);
+      if (errors.length) throw new UserError(errors[0]);
+      const entry = ledger.get(matched[0]);
+      const lines = [
+        `Thread: ${entry.id}`,
+        `Kind: ${entry.kind}${entry.forkedFrom ? ` (forked from ${entry.forkedFrom})` : ""}`,
+        `Workspace: ${entry.workspace}`,
+        `Host conversation: ${entry.hostSession || "(unknown)"}`,
+        `Created: ${entry.createdAt}`,
+        `Last used by plugin: ${entry.lastUsedAt}`,
+        `Jobs: ${entry.jobIds.join(", ") || "(none)"}`,
+        `Preview: ${entry.preview || "(none)"}`,
+      ];
+      return { entry, text: lines.join("\n") };
+    }
+
+    if (action === "release") {
+      if (!ids.length) throw new UserError("Specify one or more thread ids to release from plugin management.");
+      const { ids: matched, errors } = ledger.resolveIds(ids);
+      if (errors.length) throw new UserError(errors.join("\n"));
+      const n = ledger.remove(matched, { recordRelease: true });
+      return { released: matched, text: `Released ${n} thread(s) from the plugin ledger (they remain saved in Codex): ${matched.join(", ")}` };
+    }
+
+    await reconcileAllActiveJobs(signal, action === "clean");
+    const queriedAt = Date.now();
+    const codexList = exe ? await cp.listThreads(exe, { archived: "all", signal }) : null;
+    throwIfAborted(signal);
+
+    if (action === "clean") {
+      if (!codexList?.ok || !codexList.complete) {
+        throw new UserError("Could not list Codex threads: " + (codexList?.detail || "Codex unavailable or incomplete listing"));
+      }
+      if (confirm) return await deleteConfirmedBatch(exe, cp, confirm, codexList, signal);
+      if (!ids.length) throw new UserError("Specify the tracked thread IDs to clean.");
+      const { ids: matched, errors } = ledger.resolveIds(ids);
+      if (errors.length) throw new UserError(errors.join("\n"));
+      const entries = matched.map((id) => ledger.get(id)).filter(Boolean);
+      const missing = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
+      const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds: missing });
+      ledger.reconcileMissing(annotated, { queriedAt });
+      return deletionPreview(annotated, codexList, {
+        scope: "conversations clean", confirmCommand: "/codex conversations clean --confirm", signal,
+      });
+    }
+
+    const filter = scope === "all"
+      ? {}
+      : scope === "workspace" || !activeHostSession
+        ? { workspace: root }
+        : { workspace: root, hostSession: activeHostSession };
+    const entries = ledger.list(filter);
+    const verifiedMissingIds = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
+    const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds });
+    if (verifiedMissingIds.size) ledger.reconcileMissing(annotated, { queriedAt });
+    const liveEntries = annotated.filter((c) => !c.missing);
+
+    if (!liveEntries.length) {
+      const hint = scope === "session" && activeHostSession ? " Try `--workspace` or `--all` to widen the view." : "";
+      return { entries: [], text: `No tracked Codex threads in this ${scope}.${hint}` };
+    }
+    const occupied = collectOccupiedThreadsReadOnly(false);
+    const lines = ["Tracked Codex threads (" + scope + ", " + liveEntries.length + "):",
+      ...liveEntries.map((entry) => threadRow(entry, occupied))];
+    if (codexList && (!codexList.ok || !codexList.complete)) {
+      lines.push("", `Note: live Codex thread list was unavailable (${codexList.detail || "incomplete"}); showing plugin ledger timestamps.`);
+    }
+    return { entries: liveEntries, text: lines.join("\n") };
+  } finally {
+    if (ownCp) await cp.close();
+  }
+}
+
+export async function cleanupCommand(
+  { cwd = process.cwd(), olderThan = "7d", all = false, confirm = null } = {},
+  { controlPlane = null, signal = null } = {},
+) {
+  throwIfAborted(signal);
+  const exe = requireCodex();
+  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+  try {
+    if (confirm) return await conversationsCommand({ cwd, action: "clean", confirm }, { controlPlane: cp, signal });
+    syncPendingLedger();
+    await reconcileAllActiveJobs(signal, true);
+    const maxAgeMs = all ? 0 : parseDuration(olderThan);
+    if (!all && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + olderThan);
+    const queriedAt = Date.now();
+    const codexList = await cp.listThreads(exe, { archived: "all", signal });
+    throwIfAborted(signal);
+    if (!codexList.ok || !codexList.complete) {
+      throw new UserError("Could not list Codex threads: " + (codexList.detail || "incomplete listing"));
+    }
+    const entries = ledger.list();
+    const missing = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
+    const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds: missing });
+    ledger.reconcileMissing(annotated, { queriedAt });
+    return deletionPreview(annotated, codexList, {
+      scope: all ? "cleanup --all" : "cleanup --older-than " + olderThan,
+      confirmCommand: "/codex cleanup --confirm",
+      select: (entry) => all || (entry.activityKnown && queriedAt - entry.lastActiveAt >= maxAgeMs),
+      signal,
+    });
+  } finally {
+    if (!controlPlane) await cp.close();
+  }
+}
+
+export async function setupCommand(
+  { cwd = process.cwd(), probe = false, doctor = false, conversationId = null } = {},
+  { controlPlane = null, signal = null } = {},
+) {
+  throwIfAborted(signal);
+  const lines = ["agy-codex - health check"];
+  lines.push(`- Node.js: ${process.version}`);
+  const exe = findCodex();
+  if (!exe) {
+    lines.push("- Codex CLI: NOT FOUND");
+    lines.push("  Fix: run `npm install -g @openai/codex`, then `codex login`, or set CODEX_BIN.");
+    return { ready: false, text: lines.join("\n") };
+  }
+  const ver = codexVersion(exe);
+  lines.push(`- Codex CLI: ${ver || "unknown version"} (${exe})`);
+  if (ver && compareSemver(ver, MIN_CODEX_VERSION) < 0) {
+    lines.push(`  Note: older than recommended ${MIN_CODEX_VERSION}; run \`codex update\`.`);
+  }
+
+  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+  const ownCp = !controlPlane;
+  let ready = false;
+  try {
+    const [acct, cfg, models, winSb] = await Promise.all([
+      cp.readAccount(exe, { signal }),
+      cp.readConfig(exe, cwd, { signal }),
+      cp.listModels(exe, { force: true, signal }),
+      cp.windowsSandboxReadiness(exe, { signal }),
+    ]);
+    throwIfAborted(signal);
+
+    if (acct.ok && acct.account) {
+      const desc = acct.account.type === "chatgpt"
+        ? `ChatGPT (${acct.account.planType || "unknown plan"}${acct.account.email ? `, ${acct.account.email}` : ""})`
+        : acct.account.type;
+      lines.push(`- Auth: OK (${desc})`);
+    } else if (acct.ok && !acct.requiresOpenaiAuth) {
+      lines.push("- Auth: OK (external / no OpenAI auth required)");
+    } else {
+      lines.push(`- Auth: NOT SIGNED IN (${acct.error || "run `codex login` in a terminal"})`);
+    }
+
+    if (models.live && models.models.length) {
+      lines.push(`- Model list: OK (${models.models.length} models, live)`);
+    } else {
+      lines.push(`- Model list: ${models.state} (${models.error || "unavailable"})`);
+    }
+
+    const pluginCfg = readConfig();
+    const defaultLabel = modelEffortLabel({
+      model: pluginCfg.defaultModel || null,
+      effort: pluginCfg.defaultEffort || null,
+      defaultModel: cfg.ok ? cfg.config?.model || null : null,
+      defaultEffort: cfg.ok ? cfg.config?.model_reasoning_effort || null : null,
+    });
+    lines.push(`- Default run model: ${defaultLabel}`);
+
+    let sb = sandboxStatus(exe, { windowsReadiness: winSb.status });
+    let probeResult = null;
+    if (probe) {
+      const root = process.env.SystemRoot;
+      const shell = IS_WIN ? (isFullyAbsolute(root) ? join(root, "System32", "cmd.exe") : null) : "/bin/sh";
+      if (!shell || !existsSync(shell)) {
+        probeResult = { ok: false, exitCode: null, error: "probe cannot run: system shell unavailable" };
+      } else {
+        const token = randomBytes(12).toString("hex");
+        const command = IS_WIN ? [shell, "/d", "/c", "echo " + token]
+          : [shell, "-c", 'printf "%s\\n" "$1"', "_", token];
+        const result = await cp.probeSandbox(exe, resolveWorkspaceRoot(cwd), command, { signal });
+        throwIfAborted(signal);
+        probeResult = { ok: result.exitCode === 0 && result.stdout?.trim() === token,
+          exitCode: result.exitCode ?? null, error: result.error || null };
+      }
+      saveSandboxProbe(probeResult.ok, probeResult.ok ? "read-only command execution verified" :
+        (probeResult.error || "probe command or output verification failed"), exe);
+      sb = sandboxStatus(exe, { windowsReadiness: winSb.status });
+      lines.push("- Read-only command probe: " + (probeResult.ok ? "PASS" : "FAILED") +
+        " (exit " + (probeResult.exitCode ?? "unavailable") + ")");
+    }
+    lines.push(`- Sandbox: ${sb.available ? "available" : "UNAVAILABLE"} (${sb.method}: ${sb.detail})`);
+    if (!sb.available) {
+      lines.push("  Fix: enable Codex's OS sandbox on this machine (required by all levels) and re-check with `/codex setup --probe`.");
+    }
+
+    const host = resolveHostSession(conversationId);
+    const hostRec = host.id ? readHostSession(host.id) : null;
+    lines.push(`- Host session: ${host.id ? `${host.id} (${host.source}${hostRec?.transcriptPath ? ", transcript recorded" : ""})` : "not bound (SessionStart hook not detected)"}`);
+    lines.push(`- Plugin data dir: ${dataDir()}`);
+
+    if (doctor) {
+      const doc = codexDoctorJson(exe);
+      lines.push(`- codex doctor --json: ${doc.ok ? "OK" : `failed (${doc.error})`}`);
+    }
+
+    ready = Boolean((acct.ok && (acct.account || !acct.requiresOpenaiAuth)) && models.models.length && sb.available);
+    lines.push(`- Ready: ${ready ? "YES" : "NO"}`);
+    return { ready, probe: probeResult, text: lines.join("\n") };
+  } finally {
+    if (ownCp) await cp.close();
+  }
+}
+
+export function clearCaches() {
+  clearModelCache();
+}
