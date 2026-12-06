@@ -74,14 +74,29 @@ describe("CLI companion end-to-end", () => {
       assert.match(duplicate.stderr, /--prompt was given more than once/);
       assert.equal(existsSync(dupPath), false);
 
-      // 6. CLI `result --save-to` matches MCP: refuses overwrite by default, succeeds with --overwrite
-      const save1 = runCompanion(["result", "--save-to", "docs/cli-out.md"], env, repo);
+      const jobId = /\bjob (\d{8}-\d{6}-[a-z0-9]{4})\b/.exec(exact.stdout)?.[1];
+      assert.ok(jobId);
+      const threadId = /\bthread ([0-9a-f-]{36})\b/i.exec(exact.stdout)?.[1];
+      assert.ok(threadId);
+      assert.notEqual(runCompanion(["result"], env, repo).status, 0);
+      assert.notEqual(runCompanion(["result", "--save-to", "docs/missing.md"], env, repo).status, 0);
+      const status = runCompanion(["status", jobId], env, repo);
+      assert.equal(status.status, 0, status.stderr);
+      assert.match(status.stdout, /finished: done/);
+      assert.doesNotMatch(status.stdout, /Fake Codex reply/);
+
+      // CLI `result --save-to` matches MCP: refuses overwrite by default, succeeds with --overwrite
+      const save1 = runCompanion(["result", jobId, "--save-to", "docs/cli-out.md"], env, repo);
       assert.equal(save1.status, 0, save1.stderr);
-      const save2 = runCompanion(["result", "--save-to", "docs/cli-out.md"], env, repo);
+      const save2 = runCompanion(["result", jobId, "--save-to", "docs/cli-out.md"], env, repo);
       assert.notEqual(save2.status, 0);
       assert.match(save2.stderr, /Destination already exists/);
-      const save3 = runCompanion(["result", "--save-to", "docs/cli-out.md", "--overwrite"], env, repo);
+      const save3 = runCompanion(["result", jobId, "--save-to", "docs/cli-out.md", "--overwrite"], env, repo);
       assert.equal(save3.status, 0, save3.stderr);
+      const deleted = runCompanion(["conversations", "delete", threadId.toUpperCase()], env, repo);
+      assert.equal(deleted.status, 0, deleted.stderr);
+      assert.ok(deleted.stdout.includes("Deleted: " + threadId));
+      assert.equal(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads[threadId], undefined);
     } finally {
       cleanDir(tmp);
     }

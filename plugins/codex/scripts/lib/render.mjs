@@ -9,17 +9,22 @@ export function renderReview(data) {
   if (!data || typeof data !== "object" || !Array.isArray(data.findings)) return null;
   const lines = [];
   if (data.verdict) lines.push(`**Verdict:** ${data.verdict}`);
-  if (data.summary) lines.push("", data.summary.trim());
-  const findings = [...data.findings].sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9));
+  if (typeof data.summary === "string" && data.summary.trim()) lines.push("", data.summary.trim());
+  const findings = data.findings.filter((finding) => finding && typeof finding === "object");
+  const severityRank = (value) => typeof value === "string" ? SEVERITY_ORDER[value] ?? 9 : 9;
+  findings.sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
   if (!findings.length) {
     lines.push("", "No findings.");
     return lines.join("\n");
   }
   lines.push("", "### Findings");
   for (const f of findings) {
-    const where = f.file ? ` (\`${f.file}${f.line ? `:${f.line}` : ""}\`)` : "";
-    lines.push("", `- **[${f.severity || "?"} · ${f.category || "?"}] ${f.title || "(untitled)"}**${where}`);
-    if (f.detail) lines.push(`  ${String(f.detail).trim().replace(/\n/g, "\n  ")}`);
+    const severity = typeof f.severity === "string" ? f.severity : "?";
+    const category = typeof f.category === "string" ? f.category : "?";
+    const title = typeof f.title === "string" && f.title ? f.title : "(untitled)";
+    const where = typeof f.file === "string" && f.file ? ` (\`${f.file}${Number.isInteger(f.line) ? `:${f.line}` : ""}\`)` : "";
+    lines.push("", `- **[${severity} · ${category}] ${title}**${where}`);
+    if (typeof f.detail === "string" && f.detail.trim()) lines.push(`  ${f.detail.trim().replace(/\n/g, "\n  ")}`);
     if (f.suggestion) lines.push(`  *Fix:* ${String(f.suggestion).trim().replace(/\n/g, "\n  ")}`);
   }
   return lines.join("\n");
@@ -112,12 +117,13 @@ export function renderFooter(r) {
     const names = [...new Set(r.denied.map((d) => d.display_name || d.action))];
     lines.push(`[codex] blocked by policy: ${names.join(", ")}`);
   }
-  if (r.changes === null) {
+  if (r.changesStatus === "skipped_cancelled") {
+    lines.push("[codex] changes: unchecked (run cancelled)");
+  } else if (r.changes === null) {
     lines.push("[codex] could not check the workspace for changes (not a git repository, or git failed)");
   } else if (r.changes && r.changes.length) {
     const warn = r.level === "read" ? " (UNEXPECTED for a read-only run)" : "";
-    const shown = r.changes.slice(0, 20).join(", ");
-    lines.push(`[codex] files changed during the run${warn}: ${shown}${r.changes.length > 20 ? ` (+${r.changes.length - 20} more)` : ""}`);
+    lines.push(`[codex] files changed during the run${warn}: ${r.changes.join(", ")}`);
   }
   if (r.gitHead === null) lines.push("[codex] git HEAD unchecked");
   if (r.gitHead) {
@@ -131,38 +137,57 @@ export function renderFooter(r) {
   return lines.join("\n");
 }
 
-/**
- * Compact completion receipt emitted by `agy-codex-wait` and `codex_wait`.
- * Intentionally omits the full answer body so the main agent decides whether to read
- * it into context (`codex_result`) or export it to a file (`codex_export_result`).
- */
-export function renderWaitReceipt(job, { bytes = 0, lines = 0 } = {}) {
+/** Render the shared completion facts without reading or exposing answer text. */
+export function renderWaitReceipt(job, data) {
   const out = [];
-  const dur = formatElapsed(job);
-  out.push(`[codex] job ${job.id} finished: ${job.status}${dur ? ` (${dur})` : ""}`);
-  out.push(`[codex] ${job.kind} · ${renderModelLabel(job.modelReceipt, job.actualModelEffort || job.modelEffort || "default")} · ${job.level}`);
-  if (job.threadId) out.push(`[codex] thread ${job.threadId}`);
-  if (bytes || lines) out.push(`[codex] output: ${lines} lines · ${bytes} bytes`);
-  if (job.cancelNotice) out.push("[codex] " + job.cancelNotice.split("\n")[0]);
-  if (job.summary) out.push(`[codex] preview: ${job.summary}`);
-  if (job.denied && job.denied.length) {
-    const names = [...new Set(job.denied.map((d) => d.display_name || d.action))];
-    out.push(`[codex] blocked by policy: ${names.join(", ")}`);
+  out.push("[codex] job " + data.jobId + " finished: " + data.status + (data.elapsed ? " (" + data.elapsed + ")" : ""));
+  out.push("[codex] " + [data.kind || "job", data.model, data.level].filter(Boolean).join(" · "));
+  if (data.threadId) out.push("[codex] thread " + data.threadId);
+  if (data.outputPresent) {
+    out.push("[codex] output: " + (data.outputLines ?? "unknown") + " lines · " + data.outputBytes + " bytes");
   }
-  if (job.changesCount === null) out.push("[codex] changes: unchecked (not a git repo or git failed)");
-  else if (typeof job.changesCount === "number") {
-    const warn = job.level === "read" && job.changesCount > 0 ? " (UNEXPECTED for read-only!)" : "";
-    out.push(`[codex] changes: ${job.changesCount} file(s)${warn}`);
+  if (data.cancelNotice) out.push("[codex] " + data.cancelNotice.split("\n")[0]);
+  if (data.terminationNote) out.push("[codex] note: " + data.terminationNote);
+  if (data.blockedActions.length) out.push("[codex] blocked by policy: " + data.blockedActions.join(", "));
+  if (data.changesStatus === "checked") {
+    if (!data.changesCount) {
+      out.push("[codex] changes: 0 files");
+    } else {
+      const warn = job.level === "read" ? " (UNEXPECTED for read-only!)" : "";
+      const listed = data.changedFiles || [];
+      const more = listed.length > 10 ? " (+" + (listed.length - 10) + " more; see full result)" : "";
+      out.push("[codex] changes (" + data.changesCount + " files)" + warn + ": " + listed.slice(0, 10).join(", ") + more);
+    }
+  } else if (data.changesStatus === "skipped_cancelled") {
+    out.push("[codex] changes: unchecked (run cancelled)");
+  } else if (data.changesStatus === "unchecked") {
+    out.push("[codex] changes: unchecked (not a git repo or git failed)");
+  } else {
+    out.push("[codex] changes: unknown");
   }
-  if (job.status === "stalled") {
-    const why = job.cancelRequested
-      ? "cancel requested, stop unconfirmed (worker process still present)"
-      : "no recent heartbeat; worker process still present - wait for recovery or run /codex cancel";
-    out.push(`[codex] stalled: ${why}`);
+  if (data.gitHead === null) out.push("[codex] git HEAD: unchecked");
+  else if (data.gitHead?.before && data.gitHead?.after) {
+    const { before, after } = data.gitHead;
+    if (before.ref !== after.ref || before.commit !== after.commit) {
+      out.push("[codex] git HEAD changed: " + before.ref + " " + before.commit.slice(0, 12) +
+        " -> " + after.ref + " " + after.commit.slice(0, 12));
+    }
   }
-  if (job.timedOut) out.push("[codex] note: hit --timeout limit; partial output saved");
-  if (job.processExit) out.push("[codex] Codex process exit: " + job.processExit);
-  if (job.treeKillUnconfirmed) out.push("[codex] warning: child process tree exit could not be confirmed");
-  out.push("[codex] next: call codex_result to read into context, or codex_export_result to save to a file");
+  if (data.reviewSummary?.valid === false) {
+    out.push("[codex] review: structured summary unavailable");
+  } else if (data.reviewSummary?.valid) {
+    const { verdict, total, counts } = data.reviewSummary;
+    const breakdown = total ? " (" + Object.entries(counts).map(([severity, n]) => severity + " " + n).join(", ") + ")" : "";
+    out.push("[codex] review: verdict " + verdict + " · " + total + " findings" + breakdown);
+  }
+  for (const retry of data.retries) {
+    out.push("[codex] retried " + retry.method + " once after Codex overload (" + retry.code + ")");
+  }
+  if (data.timedOut) out.push("[codex] note: hit --timeout limit; " +
+    (data.partialOutputSaved ? "partial output saved" : "no output saved"));
+  if (data.processExit) out.push("[codex] Codex process exit: " + data.processExit);
+  if (data.treeKillUnconfirmed) out.push("[codex] warning: child process tree exit could not be confirmed");
+  out.push('[codex] next: call codex_result(jobId="' + data.jobId + '") to read into context, or ' +
+    'codex_export_result(jobId="' + data.jobId + '", destPath=...) to save to a file');
   return out.join("\n");
 }

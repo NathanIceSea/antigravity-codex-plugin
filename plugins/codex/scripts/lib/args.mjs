@@ -37,14 +37,14 @@ export const SPECS = {
   "adversarial-review": { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, "read"], value: [...RUN_FORKABLE.value, "base", "commit"], levels: ["read"] },
   // transfer never resumes or forks an earlier Codex thread.
   transfer: { bool: ["read", "detach", "sync"], value: ["model", "effort", "timeout", "web-search", "source"], optional: [], levels: ["read"] },
-  status: { bool: ["wait"], value: ["lines"], positionals: 1 },
+  status: { bool: ["wait"], value: ["lines", "state", "max-wait-sec"], positionals: 1 },
   result: { bool: ["overwrite"], value: ["mode", "start-line", "max-lines", "save-to"], positionals: 1 },
   cancel: { bool: ["all", "force"], value: [], positionals: 1 },
   models: { bool: ["refresh"], value: [], positionals: 0 },
   model: { bool: [], value: ["effort"], positionals: Infinity },
   setup: { bool: ["probe", "doctor"], value: [], positionals: 0 },
-  cleanup: { bool: ["all"], value: ["older-than", "confirm"], positionals: 0 },
-  conversations: { bool: ["all", "workspace"], value: ["session", "confirm"], positionals: Infinity },
+  cleanup: { bool: ["all"], value: ["older-than"], positionals: 0 },
+  conversations: { bool: ["all", "workspace"], value: ["session"], positionals: Infinity },
   "new-input": { bool: [], value: [], positionals: 0 },
   help: { bool: [], value: [], positionals: Infinity },
 };

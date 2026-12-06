@@ -49,8 +49,10 @@ function printHelp() {
     "agy-codex companion CLI",
     "",
     "Run commands:   ask | plan | research | review | adversarial-review | rescue | transfer",
-    "Job commands:   status | result | cancel",
-    "Threads:        conversations [list|show|release|clean] | cleanup",
+    "Job commands:   status [jobId] | result <jobId> | cancel",
+    "Status list:    --state <all|active|finished> --lines <count>",
+    "Single status:  --wait [--max-wait-sec <seconds>]",
+    "Threads:        conversations [list|show|release|clean|delete] | cleanup",
     "Models & setup: models | model | setup | new-input | help",
     "",
     "Common run options: --read | --write | --auto | --model <m> | --effort <e> |",
@@ -97,7 +99,9 @@ async function main() {
 
     if (sub === "status") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
-      const res = await statusCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] || null, wait: Boolean(flags.wait), lines: flags.lines ? Number(flags.lines) : 10 });
+      const res = await statusCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] ?? null, wait: Boolean(flags.wait),
+        lines: flags.lines === undefined ? undefined : Number(flags.lines), state: flags.state,
+        maxWaitSec: flags["max-wait-sec"] === undefined ? undefined : Number(flags["max-wait-sec"]) });
       out(res.text);
       return 0;
     }
@@ -150,12 +154,12 @@ async function main() {
     if (sub === "conversations") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
       const first = positionals[0];
-      const knownActions = new Set(["list", "show", "release", "clean"]);
+      const knownActions = new Set(["list", "show", "release", "clean", "delete"]);
       const action = knownActions.has(first) ? first : "list";
       const ids = knownActions.has(first) ? positionals.slice(1) : positionals;
       const scope = flags.all ? "all" : flags.workspace ? "workspace" : "session";
       const res = await conversationsCommand({
-        cwd, action, scope, session: flags.session || null, conversationId, ids, confirm: flags.confirm || null,
+        cwd, action, scope, session: flags.session || null, conversationId, ids,
       }, { controlPlane: cp });
       out(res.text);
       return 0;
@@ -164,7 +168,7 @@ async function main() {
     if (sub === "cleanup") {
       const { flags } = readAdminInput(sub, transport, tokens);
       const res = await cleanupCommand({
-        cwd, olderThan: flags["older-than"] || "7d", all: Boolean(flags.all), confirm: flags.confirm || null,
+        cwd, olderThan: flags["older-than"] || "7d", all: Boolean(flags.all),
       }, { controlPlane: cp });
       out(res.text);
       return 0;

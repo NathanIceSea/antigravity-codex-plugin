@@ -132,8 +132,8 @@ A review without focus can omit `--prompt`.
 ```
 
 2. **Completion receipt** (returned when the Background Task finishes): status, elapsed time,
-   model/effort details, thread ID, output size, first-line preview, any blocked actions, and
-   changed file count.
+   model and effort, thread ID, output size, workspace changes, review verdict and finding counts,
+   blocked actions, retries, and exit diagnostics. The receipt contains no answer text.
 3. **Info lines** (appended to the saved Markdown output, prefixed with `[codex]`): thread-confirmed
    model and effort, requested values, any observed model rerouting, access level, thread and job
    IDs, blocked actions, workspace file changes, observed Git `HEAD` changes, and run warnings.
@@ -150,7 +150,7 @@ A review without focus can omit `--prompt`.
 | `/codex rescue` | Delegate a scoped edit inside the workspace and verify it | `write` |
 | `/codex transfer` | Hand current work + transcript copy over to `codex resume <id>` | `read` first turn (locked) |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | Inspect jobs, read output into chat, export to a file, or stop jobs | - |
-| `/codex conversations` `/codex cleanup` | List, inspect, release, or two-step delete plugin-created Codex threads | - |
+| `/codex conversations` `/codex cleanup` | List, inspect, release, or preview plugin-created Codex threads for deletion | - |
 | `/codex models` `/codex model` | List live account models & reasoning efforts; view or set plugin default | - |
 | `/codex setup` | Health check (`--probe` read-only sandbox check, `--doctor` for `codex doctor`) | - |
 
@@ -268,15 +268,25 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
   - Copy the **full thread UUID** from `/codex conversations` for `--resume`, `--fork`, or
     `conversations show / release / clean`. External threads can be resumed or forked by full UUID.
   - Concurrent `--resume` calls targeting the same active or stalled thread are rejected safely.
-- **Two-step cleanup:**
-  - Only threads created by normal plugin runs are tracked in the plugin ledger (`transfer`
-    handoffs and external threads continued by ID are never tracked or deleted).
-  - `/codex conversations clean <ids...>` and `/codex cleanup --older-than 7d` always show a
-    preview first and issue a one-time 30-minute confirmation token. Pass the token alone to
-    `--confirm`, without thread IDs.
-  - On confirmation, the plugin checks each selected thread and its known spawned subagents for
-    active local jobs right before issuing each delete; Codex handles the actual deletion and
-    subagent cascades.
+- **Interactive thread deletion:**
+  - `/codex conversations clean <uuid...>` and `/codex cleanup --older-than 7d` list candidates.
+    Previews perform normal ledger reconciliation and make no Codex deletions or confirmation records.
+  - Antigravity asks which threads to delete and shows the spawned subagent cascade before
+    submitting the selected full UUIDs. The plugin supports interactive Antigravity sessions. Headless mode is unsupported.
+  - For manual terminal use, `codex-companion.mjs conversations delete <uuid...>` acts on the
+    supplied full UUIDs directly. Use the preview to review candidates before running it.
+  - Deletion requires complete thread coverage. The plugin checks local occupancy immediately
+    before each request, then Codex arbitrates the deletion and any cascade.
+
+## Finding and reading job results
+
+Use `/codex status --state finished` to find a recent job ID. Use `/codex status <jobId>`
+for live progress or its completion receipt. The list also accepts `--state active` or
+`--state all` and `--lines <count>`. Wait on a specific job with `--wait`.
+
+Use `/codex result <jobId>` to read the answer or `/codex export <jobId> <path>` to save it.
+In the standalone CLI the export form is `result <jobId> --save-to <path>`. The receipt
+omits answer excerpts so export can be used without loading the answer into context.
 
 ## Local data
 
@@ -286,8 +296,7 @@ it defaults to `~/.agy-codex` (overridable via `AGY_CODEX_HOME`):
 - `jobs/<workspace-key>/<job-id>/` - `meta.json`, `spec.json`, `progress.log`, immutable
   `output.<nonce>.md`, `ledger.ack`, and private `transcript/` copies for handoffs (retains the
   newest 50 acknowledged finished jobs per workspace).
-- `conversations.json` & `pending-clean.json` - tracked thread ledger and 30-minute confirmation
-  tokens.
+- `conversations.json` - tracked thread ledger.
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` metadata (`0600`).
 - `config.json`, `models.json`, `state.json`, and `runtime/wait-server-<pid>-<nonce>.json`.
 

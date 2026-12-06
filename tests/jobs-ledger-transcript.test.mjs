@@ -71,7 +71,7 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
     }
   });
 
-  it("never drops ledger entries from an incomplete upstream list and enforces one-time cleanup tokens", () => {
+  it("never drops ledger entries from an incomplete upstream list", () => {
     const tmp = makeTempDir();
     const prevHome = process.env.AGY_CODEX_HOME;
     process.env.AGY_CODEX_HOME = join(tmp, "data");
@@ -100,11 +100,6 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
       assert.equal(ledger.reconcileMissing(annFull, { queriedAt: Date.now() }), 1);
       assert.equal(ledger.list().length, 1);
 
-      // One-time confirmation token can only be consumed once
-      const token = ledger.savePending(annFull.filter((c) => !c.missing), "cleanup");
-      const taken = ledger.takePending(token);
-      assert.deepEqual(taken.ids, ["aaaaaaaa-1111-1111-1111-111111111111"]);
-      assert.throws(() => ledger.takePending(token), /Unknown or outdated confirmation token/);
 
       const uuid = "deadbeef-1111-4111-8111-111111111111";
       const external = "cccccccc-3333-4333-8333-333333333333";

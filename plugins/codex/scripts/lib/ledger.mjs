@@ -5,19 +5,16 @@
 //   - Idempotent job op replay (`appliedOps`) with `released` / `deletedThreads` tombstones
 //     and monotonic `lastUsedAt`;
 //   - Short ledger transactions and durable acknowledgement of applied job operations.
-import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { isThreadId } from "./args.mjs";
 import { jobLedgerAcknowledged, jobPaths, readJob, withLock } from "./jobs.mjs";
-import { dataDir, ensureDir, normalizeThreadId, readJson, readJsonStrict, writeJson } from "./paths.mjs";
+import { dataDir, ensureDir, normalizeThreadId, readJsonStrict, writeJson } from "./paths.mjs";
 
 const VERSION = 1;
 export const OUTSIDE_MARGIN_MS = 3 * 60 * 1000;
-const PENDING_TTL_MS = 30 * 60 * 1000;
 
 function file() { return join(dataDir(), "conversations.json"); }
 function lockFile() { return join(dataDir(), "conversations.lock"); }
-function pendingFile() { return join(dataDir(), "pending-clean.json"); }
 
 function emptyLedger() {
   return {
@@ -325,26 +322,4 @@ export function reconcileMissing(annotated, { queriedAt = null } = {}) {
     }
     return n;
   });
-}
-
-export function savePending(items, scope) {
-  const normalized = items.map((item) => ({ id: normalizeThreadId(item.id) }));
-  return withLedgerLock(() => {
-    const token = randomBytes(4).toString("hex");
-    writeJson(pendingFile(), { token, items: normalized, scope, createdAt: new Date().toISOString() });
-    return token;
-  });
-}
-
-export function takePendingUnlocked(token, now = Date.now()) {
-    const p = readJson(pendingFile(), null);
-    if (!p || p.token !== token) throw new Error("Unknown or outdated confirmation token. Run the preview again.");
-    if (now - Date.parse(p.createdAt) > PENDING_TTL_MS) throw new Error("The confirmation token has expired. Run the preview again.");
-    writeJson(pendingFile(), { token: null, items: [], scope: null, createdAt: p.createdAt });
-    const items = Array.isArray(p.items) ? p.items : [];
-    return { ...p, items, ids: items.map((x) => x.id) };
-}
-
-export function takePending(token, now) {
-  return withLedgerLock(() => takePendingUnlocked(token, now));
 }

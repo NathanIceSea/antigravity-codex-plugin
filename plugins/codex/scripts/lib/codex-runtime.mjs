@@ -513,12 +513,19 @@ export class ControlPlane {
     }
   }
 
-  async deleteThread(exe, threadId, { timeoutMs = 20000 } = {}) {
+  async deleteThread(exe, threadId, { timeoutMs = 20000, signal, beforeDispatch } = {}) {
     const tid = normalizeThreadId(threadId);
     try {
-      await this._withClient(exe, (client) => client.request("thread/delete", { threadId: tid }, { timeoutMs }));
-      return { ok: true, outcome: "deleted" };
+      return await this._withClient(exe, async (client) => {
+        ensureRequestActive(signal);
+        const reason = beforeDispatch?.();
+        if (reason) return { ok: false, outcome: "skipped", reason };
+        ensureRequestActive(signal);
+        await client.request("thread/delete", { threadId: tid }, { timeoutMs });
+        return { ok: true, outcome: "deleted" };
+      }, signal);
     } catch (error) {
+      if (error?.code === "ABORT_ERR") throw error;
       return { ok: false, outcome: isNotFoundThreadError(error, tid) ? "not_found" : "unknown", error: error.message };
     }
   }

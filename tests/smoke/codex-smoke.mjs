@@ -66,8 +66,8 @@ try {
     console.log("Smoke data: " + scratch);
   } else {
     const preview = run("cleanup", "--all");
-    const token = /--confirm\s+([a-z0-9]+)/i.exec(preview.stdout || "")?.[1];
-    if (token) run("cleanup", "--confirm", token);
+    const ids = [...(preview.stdout || "").matchAll(/^  ([0-9a-f-]{36})  (?!.* - skipped\.)/gm)].map((match) => match[1]);
+    if (ids.length) run("conversations", "delete", ...ids);
     cleanDir(scratch);
   }
 }

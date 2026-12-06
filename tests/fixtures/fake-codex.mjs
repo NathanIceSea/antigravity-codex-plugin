@@ -381,8 +381,14 @@ async function runTurn({ threadId, turnId: fixedTurnId = null, prompt, cwd, mode
       writeFileSync(join(cwd, "codex-edited.txt"), "edited by fake codex\n", "utf8");
     }
 
+    if (prompt.includes("TRIGGER_MANY_CHANGES")) {
+      for (let i = 0; i < 24; i++) writeFileSync(join(cwd, "change-" + String(i).padStart(2, "0") + ".txt"), "changed\n", "utf8");
+    }
+
     let answer;
-    if (outputSchema) {
+    if (outputSchema && prompt.includes("TRIGGER_INVALID_REVIEW")) {
+      answer = JSON.stringify({ verdict: "", findings: [] });
+    } else if (outputSchema) {
       answer = JSON.stringify({
         summary: "Found two issues in the change.",
         verdict: "needs-changes",

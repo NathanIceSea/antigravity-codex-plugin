@@ -31,7 +31,7 @@ always attribute Codex's output clearly to Codex and apply your own judgment.
 | `rescue` | Delegate a scoped code edit; verifies and reports changes | `write` | `read`, `write`, `auto` |
 | `transfer` | Hand current work + Antigravity transcript copy to interactive Codex (`codex resume`) | `read` (first turn) | **`read` only** (user can switch permissions in Codex afterwards) |
 | `status` / `result` / `export` / `cancel` | Inspect, read/save output, or stop active/detached jobs | - | - |
-| `conversations` / `cleanup` | List, inspect, release, or two-step delete plugin-tracked Codex threads | - | - |
+| `conversations` / `cleanup` | List, inspect, release, or preview plugin-tracked Codex threads for deletion | - | - |
 | `models` / `model` | List live Codex models & reasoning efforts; get/set default model | - | - |
 | `setup` | Check Node, Codex CLI, auth, live models, sandbox readiness (`--probe`, `--doctor`) | - | - |
 
@@ -135,9 +135,37 @@ Admin commands (`status`, `result`, `export`, `cancel`, `conversations`, `cleanu
   - If a job is `stalled`, ask the user to verify its worker process before calling `codex_cancel`
     with an explicit `jobId` and `force: true`. Force-closing settles only the local job record and
     reports unconfirmed process cleanup.
-  - Thread cleanup (`codex_conversations(action="clean")` / `codex_cleanup`) always requires user
-    confirmation via the preview token; before each delete, the plugin checks local occupancy for
-    the root thread and known subagent descendants.
+  - Pass an explicit `jobId` to `codex_cancel` when the target is known. Bare cancel targets the
+    newest active job in the workspace and `--all` targets all active jobs there.
+
+## Interactive Thread Deletion
+
+The plugin workflow supports interactive Antigravity sessions only. For a deletion request:
+
+- Preview with `codex_conversations(action="clean", ids=[...])` or `codex_cleanup`. If source
+  coverage is incomplete or there are no candidates, stop and report the result.
+- For 1 to 4 candidates, use `ask_question(is_multi_select: true)` with one option per thread
+  and an explicit Cancel option. Leave every option unselected and omit `(Recommended)`.
+  Include the UUID, title, `[archived]` and `[continued outside plugin]` when applicable,
+  and explain that Codex also deletes spawned subagent descendants.
+- For more than 4 candidates, first list every thread in the conversation with the same IDs,
+  titles and markers. Use `ask_question(is_multi_select: false)` with Cancel and "Delete all
+  N threads". Allow Other to specify full UUIDs to keep from that list. Never guess the user's
+  meaning. A cancelled, empty, out-of-scope or ambiguous selection stops deletion or requires
+  a new question.
+- Inspect each candidate's `descendants`. If a selected ancestor would delete a descendant the
+  user wants to keep, exclude that ancestor. Show any adjusted selection and confirm the final
+  set before proceeding. If no threads remain, stop.
+- Submit only the final confirmed full UUIDs via `codex_conversations(action="delete", ids=[...])`.
+  Summarize the reported outcomes, including skipped entries and confirmed remote changes that
+  could not be recorded locally. The CLI's explicit delete command is available for manual use.
+
+## Job Lookup and Output
+
+- Use `codex_status(state="finished")` to find recent completed jobs in the workspace. A specific
+  `jobId` returns live progress or the completion receipt. Use `wait=true` only with a specific job.
+- Always supply `jobId` for `codex_result` and `codex_export_result`. The receipt contains no answer
+  excerpt. For save-first requests, call only `codex_export_result` to keep the answer out of context.
 
 For prompt-shaping templates and GPT/Codex phrasing best practices, read
 [references/prompting.md](./references/prompting.md).

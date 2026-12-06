@@ -9,7 +9,7 @@ import { claimJob, createJob, finishJob, jobPaths, listAllJobs, pruneJobs,
   readJob, reconcile, reconcileJobAsync, requestCancel, reserveJobId, withLock } from "../plugins/codex/scripts/lib/jobs.mjs";
 import { syncJobOps, get } from "../plugins/codex/scripts/lib/ledger.mjs";
 import { linuxStartTime, readProcessStartId } from "../plugins/codex/scripts/lib/process-identity.mjs";
-import { executeJob, getJobResult, modelCommand, prepareRun } from "../plugins/codex/scripts/lib/service.mjs";
+import { executeJob, exportJobResult, getJobReceipt, getJobResult, modelCommand, prepareRun, statusCommand } from "../plugins/codex/scripts/lib/service.mjs";
 import { readConfig, writeConfig } from "../plugins/codex/scripts/lib/paths.mjs";
 import { writeModelCache } from "../plugins/codex/scripts/lib/models.mjs";
 import { CodexMcpServer } from "../plugins/codex/scripts/mcp-server.mjs";
@@ -78,7 +78,7 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     const jobs = [];
     for (const type of ["touch", "track"]) {
       const id = reserveJobId(repo);
-      createJob(repo, { id, threadId });
+      createJob(repo, { id, threadId, createdAt: "2020-01-01T00:00:00.000Z" });
       claimJob(repo, id, { pid: process.pid, nonce: type });
       const path = jobPaths(repo, id).stagedOut(type);
       writeFileSync(path, "first\nsecond\n", { flag: "wx" });
@@ -99,11 +99,35 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     requestCancel(repo, id, { liveOwner: true });
     const cancelled = finishJob(repo, id, "late-cancel", {
       status: "failed", turnStatus: "timed_out", turnStopReason: "timeout", timedOut: true,
+      changesStatus: "checked", changedFiles: ["existing.txt"], changesCount: 1,
     });
     assert.equal(cancelled.status, "cancelled");
     assert.equal(cancelled.turnStopReason, "timeout");
     assert.equal(cancelled.timedOut, true);
     assert.match(cancelled.cancelNotice, /cancelled after the Codex turn timed out/);
+    const receipt = getJobReceipt(repo, id);
+    assert.match(receipt.receipt, /hit --timeout limit; no output saved/);
+    assert.match(receipt.receipt, /changes \(1 files\).*existing.txt/);
+    assert.deepEqual(receipt.data.changedFiles, ["existing.txt"]);
+    const active = reserveJobId(repo);
+    createJob(repo, { id: active, kind: "ask", level: "read", preview: "request only" });
+    const finished = await statusCommand({ cwd: repo, state: "finished", lines: 1 });
+    assert.equal(finished.data.jobs[0].jobId, id);
+    const timedWait = await statusCommand({ cwd: repo, id: active, wait: true, maxWaitSec: 1 });
+    assert.equal(timedWait.data.waitTimedOut, true);
+    assert.equal(timedWait.data.timedOut, false);
+    assert.equal(timedWait.data.terminal, false);
+    const cancelTimer = setTimeout(() => requestCancel(repo, active), 10);
+    try {
+      const finalStatus = await statusCommand({ cwd: repo, id: active, wait: true, maxWaitSec: 3 });
+      assert.equal(finalStatus.data.terminal, true);
+      assert.equal(finalStatus.data.waitTimedOut, false);
+      assert.equal(finalStatus.text, getJobReceipt(repo, active).receipt);
+    } finally {
+      clearTimeout(cancelTimer);
+    }
+    await assert.rejects(() => getJobResult({ cwd: repo }), /jobId is required/);
+    assert.throws(() => exportJobResult({ cwd: repo, destPath: "out.md" }), /jobId is required/);
   } finally {
     if (previous == null) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = previous;
     cleanDir(tmp);
@@ -279,6 +303,38 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     assert.match(readFileSync(jobPaths(prep.root, prep.id).log, "utf8"), /retry 1:.*-32001/);
     assert.match(execRes.fullText, /\[codex\] retried turn\/start once after Codex overload \(-32001\)/);
     assert.match(execRes.fullText, /\[codex\] thread confirmed · gpt-5\.4-codex-medium \(plugin default\)/);
+    assert.match(execRes.receipt, /retried turn\/start once after Codex overload/);
+    assert.doesNotMatch(execRes.receipt, /Fake Codex reply/);
+    assert.equal(execRes.job.summary, undefined);
+
+    async function run(kind, text, flags = {}) {
+      const prep = await prepareRun(kind, { cwd: repo, text, flags });
+      return executeJob(prep.root, prep.id);
+    }
+    const changes = await run("ask", "TRIGGER_MANY_CHANGES", { write: true });
+    assert.equal(changes.job.changesStatus, "checked");
+    assert.equal(changes.job.changedFiles.length, 24);
+    assert.match(changes.receipt, /\(\+14 more; see full result\)/);
+    assert.doesNotMatch(changes.receipt, /change-11.txt/);
+    assert.match(changes.fullText, /change-23.txt/);
+    const review = await run("review", "");
+    assert.deepEqual(review.job.reviewSummary, {
+      valid: true, verdict: "needs-changes", total: 2, counts: { critical: 1, major: 0, minor: 1, nit: 0 },
+    });
+    assert.match(review.receipt, /needs-changes · 2 findings/);
+    assert.doesNotMatch(review.receipt, /Found two issues|Subtraction instead/);
+    const malformed = await run("review", "TRIGGER_INVALID_REVIEW");
+    assert.deepEqual(malformed.job.reviewSummary, { valid: false });
+    assert.match(malformed.receipt, /structured summary unavailable/);
+    const native = await run("review", "", { "native-review": true });
+    assert.equal(native.job.reviewSummary, null);
+    assert.doesNotMatch(native.receipt, /Native Codex review/);
+    const waiting = await prepareRun("ask", { cwd: repo, text: "TRIGGER_SLOW_TURN" });
+    const stopped = await executeJob(waiting.root, waiting.id, { onProgress: (line) => {
+      if (line.startsWith("thread ")) requestCancel(waiting.root, waiting.id, { liveOwner: true });
+    } });
+    assert.equal(stopped.job.changesStatus, "skipped_cancelled");
+    assert.match(stopped.receipt, /unchecked \(run cancelled\)/);
     writeConfig({});
     const oldThread = execRes.job.threadId;
     const rejected = await prepareRun("ask", { cwd: repo, flags: { resume: oldThread, effort: "xhigh" }, text: "continue" });

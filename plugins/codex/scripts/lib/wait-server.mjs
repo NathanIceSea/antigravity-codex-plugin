@@ -18,7 +18,7 @@ import {
   markWorkerExited, readJob, reconcileJobAsync, requestCancel,
 } from "./jobs.mjs";
 import { IS_WIN, canonicalPath, dataDir, ensureDir, probeProcessLiveness, writeJson } from "./paths.mjs";
-import { WORKER_SCRIPT, getJobReceipt } from "./service.mjs";
+import { WORKER_SCRIPT, buildJobReceiptData, getJobReceipt } from "./service.mjs";
 
 export const RUNTIME_DIRNAME = "runtime";
 export const RUNTIME_FILE_RE = /^wait-server-(\d+)-([0-9a-f]{16})\.json$/;
@@ -417,11 +417,16 @@ export class WaitServer {
         checking = true;
         try {
           const cur = await reconcileJobAsync(root, readJob(root, id), { liveOwner: isLiveOwner(), ownerExited: entry?.exited === true });
-          if (!cur || isTerminal(cur)) finish(() => resolve(getJobReceipt(root, id)));
-          else if (maxWait !== null) finish(() => resolve({
-            job: cur, timedOutWait: true,
-            receipt: "[codex] job " + id + " is still " + cur.status + " after waiting " + maxWait + "s",
-          }));
+          if (!cur || isTerminal(cur)) {
+            const result = getJobReceipt(root, id, cur);
+            finish(() => resolve(result));
+          } else if (maxWait !== null) {
+            const data = buildJobReceiptData(root, cur, { waitTimedOut: true });
+            finish(() => resolve({
+              job: cur, data,
+              receipt: "[codex] job " + id + " is still " + cur.status + " after waiting " + maxWait + "s",
+            }));
+          }
         } catch (error) {
           if (!settled) finish(() => reject(error));
         } finally {
@@ -598,7 +603,7 @@ export class WaitServer {
           status: result.job?.status || "unknown",
           exitCode: result.job?.status === "done" ? 0 : 1,
           receipt: result.receipt,
-          timedOutWait: Boolean(result.timedOutWait),
+          waitTimedOut: result.data.waitTimedOut,
         }, { critical: true });
         res.end();
       } catch (err) {

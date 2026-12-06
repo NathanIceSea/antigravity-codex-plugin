@@ -234,7 +234,7 @@ export function recordJobThread(root, id, ownerNonce, threadId) {
 export function failQueuedJob(root, id, summary, { cancelled = false } = {}) {
   return updateJob(root, id, (cur) => {
     const status = cancelled || cur.cancelRequested || cancelRequested(root, id) ? "cancelled" : "failed";
-    return { status, endedAt: new Date().toISOString(), summary };
+    return { status, endedAt: new Date().toISOString(), summary, terminationNote: summary };
   }, { from: ["queued"] });
 }
 
@@ -252,6 +252,7 @@ export function markWorkerExited(root, id, { code = null, signal = null, reason 
       status: isCancelled ? "cancelled" : "failed",
       endedAt: new Date().toISOString(),
       treeKillUnconfirmed: wasStarted ? true : Boolean(cur.treeKillUnconfirmed),
+      terminationNote: "Worker exited before publishing a result.",
       summary: isCancelled
         ? `cancelled; ${detail}`
         : `the worker process running this job ended without recording a result (${detail})`,
@@ -359,6 +360,7 @@ function exitedPatch(root, cur, summary) {
     stalledAt: null,
     treeKillUnconfirmed: cur.status !== "queued",
     summary,
+    terminationNote: summary,
   };
 }
 
@@ -373,9 +375,9 @@ export function requestCancel(root, id, { liveOwner = false, force = false } = {
     writeFileSync(paths.cancel, now, { encoding: "utf8", mode: 0o600 });
     if (force) {
       const summary = "Manually force-closed locally; Codex process cleanup unconfirmed.";
-      return { status: "cancelled", endedAt: now, forcedClose: true, treeKillUnconfirmed: true, summary };
+      return { status: "cancelled", endedAt: now, forcedClose: true, treeKillUnconfirmed: true, summary, terminationNote: summary };
     }
-    if (cur.status === "queued") return { status: "cancelled", endedAt: now, summary: "cancelled before it started" };
+    if (cur.status === "queued") return { status: "cancelled", endedAt: now, summary: "cancelled before it started", terminationNote: "Cancelled before it started." };
     if (!liveOwner && probeProcessLiveness(cur.owner?.pid) === "dead") {
       return exitedPatch(root, cur, "Cancelled after worker exit; Codex process cleanup unconfirmed.");
     }
@@ -541,11 +543,13 @@ export function latestThreadJob(root, { hostSession = null, exclude = null } = {
 
 export function markThreadsDeleted(ids) {
   const set = new Set(ids.map(normalizeThreadId).filter(Boolean));
-  if (!set.size) return;
-  for (const j of listAllJobs()) {
+  if (!set.size) return [];
+  const errors = [];
+  for (const j of listAllJobs({ strict: true })) {
     const tid = normalizeThreadId(j.threadId);
-    if (tid && set.has(tid) && j.workspace) {
-      try { updateJob(j.workspace, j.id, { threadDeleted: true }); } catch {}
-    }
+    if (!set.has(tid) || j.threadDeleted) continue;
+    try { updateJob(j.workspace, j.id, { threadDeleted: true }); }
+    catch (error) { errors.push(j.id + ": " + error.message); }
   }
+  return errors;
 }

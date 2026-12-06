@@ -80,12 +80,13 @@ const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Job ID (defaults to latest finished job in workspace)." },
+        jobId: { type: "string", description: "Explicit job ID." },
         workspace: { type: "string", description: "Optional workspace path." },
         mode: { type: "string", enum: ["full", "summary", "slice"], description: "Retrieval mode (default: full)." },
         startLine: { type: "integer", minimum: 1, description: "1-based start line when mode='slice'." },
         maxLines: { type: "integer", minimum: 1, maximum: 2000, description: "Max lines to return when mode='slice' (default 200)." },
       },
+      required: ["jobId"],
     },
   },
   {
@@ -96,18 +97,18 @@ const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Job ID (defaults to latest finished job in workspace)." },
+        jobId: { type: "string", description: "Explicit job ID." },
         workspace: { type: "string", description: "Optional workspace path." },
         conversationId: { type: "string", description: "Current Antigravity conversation ID (permits exporting into its artifact directory)." },
         destPath: { type: "string", description: "Destination path (absolute, or relative to workspace root)." },
         overwrite: { type: "boolean", description: "Replace an existing regular file if true (default false)." },
       },
-      required: ["destPath"],
+      required: ["jobId", "destPath"],
     },
   },
   {
     name: "codex_status",
-    description: "Show status for one Codex job (optionally blocking with wait=true) or list recent jobs in the workspace.",
+    description: "Inspect one job, return its completion receipt when terminal, or list recent jobs by state.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -115,7 +116,9 @@ const TOOLS = [
         jobId: { type: "string", description: "Specific job ID to inspect." },
         workspace: { type: "string", description: "Workspace path." },
         wait: { type: "boolean", description: "Wait up to 9 minutes for jobId to finish (does not cancel job on abort)." },
-        lines: { type: "integer", minimum: 1, description: "Number of recent jobs to list when jobId is omitted (default 10)." },
+        lines: { type: "integer", minimum: 1, description: "Number of matching jobs when jobId is omitted (default 10)." },
+        state: { type: "string", enum: ["all", "active", "finished"], description: "Filter the list when jobId is omitted (default all)." },
+        maxWaitSec: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: "Optional wait limit for a specific job with wait=true (default 540 seconds)." },
       },
     },
   },
@@ -135,24 +138,23 @@ const TOOLS = [
   },
   {
     name: "codex_conversations",
-    description: "List, inspect, release, or preview/delete plugin-tracked Codex threads (handoff and external threads are never tracked).",
+    description: "List, inspect, release, or preview plugin-tracked Codex threads. Use action=delete with confirmed full UUIDs after the user selects them.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        action: { type: "string", enum: ["list", "show", "release", "clean"], description: "Operation (default: list)." },
+        action: { type: "string", enum: ["list", "show", "release", "clean", "delete"], description: "Operation (default: list)." },
         scope: { type: "string", enum: ["session", "workspace", "all"], description: "List filter scope (default: session)." },
         workspace: { type: "string", description: "Workspace path." },
         conversationId: { type: "string", description: "Current Antigravity conversation ID." },
         session: { type: "string", description: "Specific Antigravity conversation ID to filter by." },
-        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, release, or clean." },
-        confirm: { type: "string", description: "One-time confirmation token returned by a clean preview." },
+        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, release, clean, or delete." },
       },
     },
   },
   {
     name: "codex_cleanup",
-    description: "Age-based cleanup of plugin-tracked Codex threads. Always previews first and returns a one-time 30-minute confirmation token; never deletes without confirm.",
+    description: "Preview plugin-tracked Codex threads eligible for age-based cleanup. The preview does not delete threads.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -160,7 +162,6 @@ const TOOLS = [
         workspace: { type: "string", description: "Workspace path." },
         olderThan: { type: "string", description: "Minimum inactivity duration such as '7d', '24h', '2w' (default '7d')." },
         all: { type: "boolean", description: "Select all tracked threads regardless of age." },
-        confirm: { type: "string", description: "One-time confirmation token from a prior preview." },
       },
     },
   },
@@ -297,6 +298,7 @@ export class CodexMcpServer {
     this.output = output;
     this.controlPlane = new ControlPlane();
     this.waitServer = startWaitServer ? new WaitServer() : null;
+    this.deletionBatches = new Set();
     this.inFlight = new Map(); // requestId -> AbortController
     this.buf = "";
     this.started = false;
@@ -344,7 +346,7 @@ export class CodexMcpServer {
     }
     this.inFlight.clear();
     await Promise.allSettled([
-      this.controlPlane.close(),
+      Promise.allSettled(this.deletionBatches).then(() => this.controlPlane.close()),
       this.waitServer ? this.waitServer.close() : Promise.resolve(),
     ]);
   }
@@ -494,12 +496,7 @@ export class CodexMcpServer {
         maxWaitSec: args.maxWaitSec || null,
         signal,
       });
-      return textResult(res.receipt, {
-        jobId: args.jobId,
-        status: res.job?.status || "unknown",
-        threadId: res.job?.threadId || null,
-        timedOutWait: Boolean(res.timedOutWait),
-      });
+      return textResult(res.receipt, res.data);
     }
 
     if (name === "codex_result") {
@@ -538,11 +535,13 @@ export class CodexMcpServer {
       const res = await statusCommand({
         cwd: args.workspace || null,
         signal,
-        id: args.jobId || null,
+        id: args.jobId ?? null,
         wait: Boolean(args.wait),
-        lines: args.lines || 10,
+        lines: args.lines,
+        state: args.state,
+        maxWaitSec: args.maxWaitSec,
       });
-      return textResult(res.text);
+      return textResult(res.text, res.data);
     }
 
     if (name === "codex_cancel") {
@@ -556,26 +555,30 @@ export class CodexMcpServer {
     }
 
     if (name === "codex_conversations") {
-      const res = await conversationsCommand({
+      const batch = conversationsCommand({
         cwd: args.workspace || process.cwd(),
         action: args.action || "list",
         scope: args.scope || "session",
         session: args.session || null,
         conversationId: args.conversationId || null,
         ids: Array.isArray(args.ids) ? args.ids : [],
-        confirm: args.confirm || null,
       }, { controlPlane: this.controlPlane, signal });
-      return textResult(res.text);
+      if (args.action === "delete") this.deletionBatches.add(batch);
+      try {
+        const { text, ...data } = await batch;
+        return textResult(text, args.action === "clean" || args.action === "delete" ? data : undefined);
+      } finally {
+        this.deletionBatches.delete(batch);
+      }
     }
 
     if (name === "codex_cleanup") {
-      const res = await cleanupCommand({
+      const { text, ...data } = await cleanupCommand({
         cwd: args.workspace || process.cwd(),
         olderThan: args.olderThan || "7d",
         all: Boolean(args.all),
-        confirm: args.confirm || null,
       }, { controlPlane: this.controlPlane, signal });
-      return textResult(res.text, res.token ? { token: res.token, count: res.candidates?.length || 0 } : undefined);
+      return textResult(text, data);
     }
 
     if (name === "codex_models") {

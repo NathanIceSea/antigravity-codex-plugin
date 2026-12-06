@@ -93,7 +93,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 [codex] starting ask · gpt-5.4-high (Codex default) · read
 ```
 
-2. **完成回执**（后台任务结束时返回）：展示任务状态、耗时、模型与思考强度、线程 ID、输出大小、首行预览、被拦下的操作和变更文件数。
+2. **完成回执**（后台任务结束时返回）：展示任务状态、耗时、模型与思考强度、线程 ID、输出大小、变更文件、审查结论和分级计数、被拦操作、重试和退出诊断。回执不含回答正文。
 3. **说明行**（附加在落盘 Markdown 结尾，以 `[codex]` 开头）：依次记录线程确认的模型与思考强度、本次请求值、已观测的模型重路由、权限级别、线程与任务 ID、被拦操作、工作区文件改动、Git `HEAD` 变更观测结果与注意事项。
 
 ## 命令一览与常用参数
@@ -108,7 +108,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | `/codex rescue` | 委托 Codex 在工作区内局部改码并验证 | 写入（`write`） |
 | `/codex transfer` | 将当前任务与会话记录副本交接给 `codex resume <id>` | 首轮只读，不能提升 |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | 查询任务、按需读入上下文、导出到文件或取消任务 | - |
-| `/codex conversations` `/codex cleanup` | 查看、释放或两步确认清理插件创建的 Codex 线程 | - |
+| `/codex conversations` `/codex cleanup` | 查看、释放或预览要删除的插件线程 | - |
 | `/codex models` `/codex model` | 查看账号实时可用模型与思考强度；查看或设置默认模型 | - |
 | `/codex setup` | 健康检查（`--probe` 零模型沙盒探针，`--doctor` 调 `codex doctor`） | - |
 
@@ -186,17 +186,26 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
   - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接线程并打印所选线程 ID；
   - 续聊、分叉和线程管理（`show` / `release` / `clean`）的显式线程 ID 统一使用完整 UUID。列表和预览直接展示完整 UUID。外部线程可按完整 UUID 续聊或分叉。
   - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
-- **两步确认清理**：
-  - 只有普通插件任务创建的线程会记入台账（`transfer` 交接线程与按 ID 续聊的外部线程绝不纳管、绝不删除）；
-  - `/codex conversations clean <ids...>` 与 `/codex cleanup --older-than 7d` 都会先输出预览并生成 30 分钟有效的一次性确认令牌。确认时只传 `--confirm <token>`，无需再传线程 ID；
-  - 确认删除时，插件在逐条发出删除前会即时核查目标线程及已知子代理的本地占用，再交由 Codex 执行删除并处理子代理级联。
+- **交互删除**：
+  - `/codex conversations clean <uuid...>` 和 `/codex cleanup --older-than 7d` 提供候选预览。预览会正常对账，不写确认状态，也不向 Codex 发出删除请求。
+  - Antigravity 会列明子代理级联影响并让用户选择，再提交确认过的完整 UUID。插件工作流面向交互式 Antigravity 会话，不支持无头模式。
+  - 手工使用独立 CLI 时，可先预览，再运行 `codex-companion.mjs conversations delete <uuid...>`。该命令直接使用给定的完整 UUID。
+  - 删除要求线程来源覆盖完整。插件在每条请求发出前核查当时的本地占用，之后由 Codex 仲裁删除并处理级联。
+
+## 查找任务与读取结果
+
+用 `/codex status --state finished` 查找近期已完成任务的 `jobId`，也可指定 `active` 或 `all`，
+并用 `--lines` 限制条数。用 `/codex status <jobId>` 查看实时状态或完成回执，单任务可加 `--wait`。
+
+用 `/codex result <jobId>` 读取回答，或用 `/codex export <jobId> <path>` 直接导出。
+独立 CLI 的导出形式为 `result <jobId> --save-to <path>`。回执不含回答摘录，直接导出时正文无需进入主代理上下文。
 
 ## 本地数据
 
 在 Antigravity 内运行时数据保存在宿主分配的 `${PLUGIN_DATA}` 目录；独立 CLI 运行时默认保存在 `~/.agy-codex`（可用 `AGY_CODEX_HOME` 覆盖）：
 
 - `jobs/<workspace-key>/<job-id>/` - `meta.json`、`spec.json`、`progress.log`、不可变输出 `output.<nonce>.md`、`ledger.ack` 及交接私有 `transcript/` 副本（每个工作区保留最近 50 条已确认落账的结束任务）。
-- `conversations.json` 与 `pending-clean.json` - 插件线程台账与 30 分钟一次性确认令牌。
+- `conversations.json` - 插件线程台账。
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` 钩子静默记录的宿主会话信息（权限 `0600`）。
 - `config.json`、`models.json`、`state.json` 与 `runtime/wait-server-<pid>-<nonce>.json`。
 

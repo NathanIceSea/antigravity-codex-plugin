@@ -88,7 +88,7 @@ async function main() {
         writeFileSync(staged, "The worker job failed: " + e.message + "\n", { encoding: "utf8", flag: "wx", mode: 0o600 });
         stagedOutputPath = staged;
       } catch {}
-      finishJob(root, id, cur.owner.nonce, { status: "failed", summary: e.message, treeKillUnconfirmed: true }, { stagedOutputPath });
+      finishJob(root, id, cur.owner.nonce, { status: "failed", summary: e.message, terminationNote: "Worker failed before publishing a result.", treeKillUnconfirmed: true }, { stagedOutputPath });
     }
     return 1;
   } finally {

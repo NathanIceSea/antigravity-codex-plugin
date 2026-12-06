@@ -108,6 +108,23 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.match(waited.stdout, /codex_result/);
       // Verify decoupled wait does NOT dump the full body text
       assert.ok(!waited.stdout.includes("Overrides:"));
+      assert.ok(!waited.stdout.includes("Fake Codex reply"));
+      assert.ok(!waited.stdout.includes("[codex] preview:"));
+      const waitedMcp = await mcp.callTool("codex_wait", { jobId, workspace: repo });
+      const terminal = await mcp.callTool("codex_status", { jobId, workspace: repo });
+      assert.equal(terminal.content[0].text, waitedMcp.content[0].text);
+      const ipcReceipt = waited.stdout.slice(waited.stdout.indexOf("[codex] job " + jobId + " finished:")).trimEnd();
+      assert.equal(ipcReceipt.replace(/\r\n/g, "\n"), terminal.content[0].text);
+      assert.deepEqual(terminal.structuredContent, waitedMcp.structuredContent);
+      assert.equal(terminal.structuredContent.terminal, true);
+      assert.equal(terminal.structuredContent.waitTimedOut, false);
+      assert.ok(!JSON.stringify(terminal.structuredContent).includes("Fake Codex reply"));
+      assert.equal(terminal.structuredContent.preview, undefined);
+      assert.equal((await mcp.callTool("codex_status", { jobId, lines: 1 })).isError, true);
+      assert.equal((await mcp.callTool("codex_status", { jobId, state: "finished" })).isError, true);
+      assert.equal((await mcp.callTool("codex_status", { wait: true })).isError, true);
+      assert.equal((await mcp.callTool("codex_result", { workspace: repo })).isError, true);
+      assert.equal((await mcp.callTool("codex_export_result", { workspace: repo, destPath: "missing.md" })).isError, true);
 
       // Now read full, summary, and slice via codex_result
       const full = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "full" });
@@ -236,7 +253,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
         assert.match(invalid.content[0].text, /full UUID/);
         const clean = await mcp.callTool("codex_conversations", { workspace: repo, action: "clean", ids: [id] });
         assert.equal(clean.isError, true);
-        assert.match(clean.content[0].text, /full UUID/);
+        assert.match(clean.content[0].text, /full thread UUID/);
       }
       // A case-insensitive full UUID forks into a separate thread.
       const forked = await mcp.callTool("codex_start", {
@@ -262,18 +279,21 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.ok(convs.content[0].text.includes(threadFork));
       assert.ok(!convs.content[0].text.includes(transferThread));
 
-      // 6. Two-step cleanup preview -> confirm deletes tracked threads
       const preview = await mcp.callTool("codex_cleanup", { workspace: repo, all: true });
-      const token = preview.structuredContent.token;
-      assert.ok(token);
-      const mixed = await mcp.callTool("codex_conversations", { workspace: repo, action: "clean", confirm: token, ids: [thread1] });
+      const candidates = preview.structuredContent.candidates.map((entry) => entry.id);
+      assert.deepEqual(new Set(candidates), new Set([thread1, threadFork]));
+      assert.equal(preview.structuredContent.sourceCoverageComplete, true);
+      const mixed = await mcp.callTool("codex_conversations", { workspace: repo, action: "delete", ids: [thread1, "deadbeef"] });
       assert.equal(mixed.isError, true);
-      assert.match(mixed.content[0].text, /cannot be combined/);
+      assert.match(mixed.content[0].text, /full thread UUID/);
+      const stillThere = await mcp.callTool("codex_conversations", { workspace: repo, action: "show", ids: [thread1] });
+      assert.equal(stillThere.isError, undefined);
       const extraShow = await mcp.callTool("codex_conversations", { workspace: repo, action: "show", ids: [thread1, threadFork] });
       assert.equal(extraShow.isError, true);
       assert.match(extraShow.content[0].text, /exactly one full thread UUID/);
-      const cleaned = await mcp.callTool("codex_cleanup", { workspace: repo, confirm: token });
-      assert.match(cleaned.content[0].text, /Deleted or already absent: 2 Codex thread/);
+      const cleaned = await mcp.callTool("codex_conversations", { workspace: repo, action: "delete", ids: candidates });
+      assert.deepEqual(new Set(cleaned.structuredContent.deleted), new Set(candidates));
+
     } finally {
       await mcp.close();
       cleanDir(tmp);

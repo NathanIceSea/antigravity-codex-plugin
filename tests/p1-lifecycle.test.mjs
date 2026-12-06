@@ -461,34 +461,36 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       assert.equal(candIds1.includes(tParent), false, "active subagent descendant must protect parent thread");
       assert.equal(candIds1.includes(tArchived), true, "idle archived thread qualifies");
 
-      // Once subagent job finishes, tParent preview displays cascade descendant and confirm deletes both
+      // Once the subagent job finishes, the preview describes the cascade and deletion removes both threads.
       claimJob(repoB, qSub, { pid: process.pid, nonce: "sub-done" });
       finishJob(repoB, qSub, "sub-done", { status: "done" });
       const prevParent = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tParent] }, { controlPlane: cp });
       assert.match(prevParent.text, /subagent descendant/);
-      const confParent = await conversationsCommand({ cwd: repoA, action: "clean", confirm: prevParent.token }, { controlPlane: cp });
+      assert.deepEqual(prevParent.candidates[0].descendants, [tSubagent]);
+      const confParent = await conversationsCommand({ cwd: repoA, action: "delete", ids: [tParent] }, { controlPlane: cp });
       assert.deepEqual(confParent.deleted, [tParent]);
       const stAfterCascade = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
       assert.equal(stAfterCascade.threads[tParent], undefined);
       assert.equal(stAfterCascade.threads[tSubagent], undefined, "cascade subagent descendant deleted");
 
       const boundary = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tArchived] }, { controlPlane: cp });
+      assert.equal(boundary.candidates[0].id, tArchived);
       const archivedJob = reserveJobId(repoB);
       createJob(repoB, { id: archivedJob, kind: "ask", threadId: tArchived });
-      const guarded = await conversationsCommand({ cwd: repoA, action: "clean", confirm: boundary.token }, { controlPlane: cp });
+      const guarded = await conversationsCommand({ cwd: repoA, action: "delete", ids: [tArchived] }, { controlPlane: cp });
       assert.equal(guarded.deleted.length, 0);
-      assert.match(guarded.skipped.join(" "), /queued/);
+      assert.match(guarded.skipped[0].reason, /queued/);
       requestCancel(repoB, archivedJob);
 
-      // 4. Ambiguous delete failure retains `deleting.state = "unknown"` and blocks prepareRun(--resume) until reconciled
-      const prevUnk = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tUnknown] }, { controlPlane: cp });
+      // An uncertain remote deletion keeps its root in the ledger.
       // Spawn a fresh ControlPlane after setting env so the child fake-codex inherits FAKE_CODEX_DELETE_UNKNOWN=1
       await cp.close();
       const cpFail = new ControlPlane({ idleMs: 0 });
       process.env.FAKE_CODEX_DELETE_UNKNOWN = "1";
       try {
-        const confUnk = await conversationsCommand({ cwd: repoA, action: "clean", confirm: prevUnk.token }, { controlPlane: cpFail });
+        const confUnk = await conversationsCommand({ cwd: repoA, action: "delete", ids: [tUnknown] }, { controlPlane: cpFail });
         assert.equal(confUnk.deleted.length, 0);
+        assert.match(confUnk.failed[0].error, /partial delete/);
         assert.ok(ledger.isTracked(tUnknown), "failed delete retains the tracked thread");
         const afterPartial = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
         assert.ok(afterPartial.threads[tUnknown]);
@@ -516,4 +518,85 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       cleanDir(tmp);
     }
   });
+});
+
+it("fails closed on incomplete delete coverage and records dispatched outcomes through cancellation", async () => {
+  const tmp = makeTempDir();
+  const repo = makeGitRepo(join(tmp, "repo"));
+  const prevHome = process.env.AGY_CODEX_HOME;
+  const prevBin = process.env.CODEX_BIN;
+  process.env.AGY_CODEX_HOME = join(tmp, "agy");
+  process.env.CODEX_BIN = FAKE_CODEX;
+  try {
+    const [root, gone, uncertain, local, child, external] = Array.from({ length: 6 }, (_, i) =>
+      "00000000-0000-4000-8000-00000000000" + i);
+    for (const id of [root, gone, uncertain, local]) ledger.track({ id, workspace: repo, kind: "ask" });
+    const rootThread = { id: root, parentThreadId: null };
+    const list = { ok: true, complete: true, sourceCoverageComplete: true, map: new Map([[root, rootThread]]), threads: [rootThread] };
+    const calls = [];
+    const controlPlane = {
+      listThreads: async () => list,
+      readThread: async () => ({ state: "unknown" }),
+      deleteThread: async (_exe, id, { beforeDispatch }) => {
+        const reason = beforeDispatch();
+        if (reason) return { outcome: "skipped", reason };
+        calls.push(id);
+        if (id === gone) return { ok: false, outcome: "not_found" };
+        if (id === uncertain) return { ok: false, outcome: "unknown", error: "storage error" };
+        return { ok: true };
+      },
+    };
+    const run = (ids, signal) => conversationsCommand({ cwd: repo, action: "delete", ids }, { controlPlane, signal });
+
+    await assert.rejects(() => run([root, "deadbeef"]), /full thread UUID/);
+    list.sourceCoverageComplete = false;
+    await assert.rejects(() => run([root]), /source coverage/);
+    list.sourceCoverageComplete = true;
+    const active = reserveJobId(repo);
+    createJob(repo, { id: active, kind: "ask", level: "read", threadId: child });
+    await assert.rejects(() => run([root]), /unverified ancestry/);
+    controlPlane.readThread = async () => ({ state: "exists", thread: { id: child, parentThreadId: root } });
+    const occupied = await run([root]);
+    assert.equal(occupied.skipped[0].id, root);
+    assert.match(occupied.skipped[0].reason, new RegExp(active));
+    assert.deepEqual(calls, []);
+    requestCancel(repo, active);
+
+    const mixed = await run([external, gone.toUpperCase(), gone, uncertain]);
+    assert.deepEqual(mixed.already_absent, [gone]);
+    assert.equal(mixed.skipped[0].id, external);
+    assert.deepEqual(mixed.failed, [{ id: uncertain, error: "storage error" }]);
+    assert.equal(ledger.isTracked(uncertain), true);
+    assert.deepEqual(calls, [gone, uncertain]);
+
+    const abort = new AbortController();
+    controlPlane.deleteThread = async (_exe, id) => {
+      assert.equal(id, root);
+      await Promise.resolve();
+      abort.abort();
+      return { ok: true };
+    };
+    const cancelled = await run([root, local], abort.signal);
+    assert.deepEqual(cancelled.deleted, [root]);
+    assert.equal(cancelled.cancelled, true);
+    assert.equal(ledger.wasDeleted(root), true);
+    assert.equal(ledger.isTracked(local), true);
+
+    const terminal = reserveJobId(repo);
+    createJob(repo, { id: terminal, kind: "ask", level: "read", threadId: local });
+    claimJob(repo, terminal, { pid: process.pid, nonce: "terminal" });
+    finishJob(repo, terminal, "terminal", { status: "done" });
+    controlPlane.deleteThread = async () => {
+      writeFileSync(jobPaths(repo, terminal).meta, "{broken");
+      return { ok: true };
+    };
+    const sync = await run([local]);
+    assert.equal(sync.localSyncFailed[0].id, local);
+    assert.equal(sync.localSyncFailed[0].outcome, "deleted");
+    assert.match(sync.localSyncFailed[0].errors[0], /jobs/);
+  } finally {
+    if (prevHome === undefined) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = prevHome;
+    if (prevBin === undefined) delete process.env.CODEX_BIN; else process.env.CODEX_BIN = prevBin;
+    cleanDir(tmp);
+  }
 });
