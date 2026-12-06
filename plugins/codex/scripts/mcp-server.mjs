@@ -15,8 +15,8 @@ import { ControlPlane } from "./lib/codex-runtime.mjs";
 import { ArgError, MAX_TIMEOUT_SEC } from "./lib/args.mjs";
 import { failQueuedJob } from "./lib/jobs.mjs";
 import {
-  RUN_KINDS, UserError, cancelCommand, cleanupCommand, conversationsCommand,
-  exportJobResult, getJobResult, modelCommand, modelsCommand, prepareRun,
+  RUN_KINDS, UserError, cancelCommand, conversationsCommand, exportJobResult,
+  getJobResult, jobsCommand, modelCommand, modelsCommand, prepareRun,
   setupCommand, spawnDetachedWorker, statusCommand,
 } from "./lib/service.mjs";
 import { WaitServer } from "./lib/wait-server.mjs";
@@ -41,8 +41,8 @@ const TOOLS = [
         level: { type: "string", enum: ["read", "write", "auto"], description: "Explicit access level override (only when user requested it; never self-escalate). Review, adversarial-review, and transfer allow read only." },
         model: { type: "string", description: "Optional Codex model slug or family alias (display names are rejected; run codex_models for slugs)." },
         effort: { type: "string", description: "Optional reasoning effort (low, medium, high, xhigh, max, ultra)." },
-        resume: { anyOf: [{ type: "boolean" }, { type: "string" }], description: "true to resume the latest thread of this conversation, or a full thread UUID." },
-        fork: { type: "string", description: "Full thread UUID to fork into a new Codex thread." },
+        resume: { anyOf: [{ type: "boolean" }, { type: "string" }], description: "true to resume the latest tracked thread of this conversation, or a full UUID of a plugin-tracked thread." },
+        fork: { type: "string", description: "Full UUID of a plugin-tracked thread to fork into a new Codex thread." },
         detach: { type: "boolean", description: "Run as a detached worker process outside Background Task management." },
         sync: { type: "boolean", description: "Prefer synchronous MCP codex_wait instead of Background Task waitCommand." },
         timeoutSec: { type: "integer", minimum: 20, maximum: MAX_TIMEOUT_SEC, description: `Optional job timeout in seconds (20..${MAX_TIMEOUT_SEC}). Omitted means no timeout.` },
@@ -108,7 +108,7 @@ const TOOLS = [
   },
   {
     name: "codex_status",
-    description: "Inspect one job, return its completion receipt when terminal, or list recent jobs by state.",
+    description: "Inspect one job (returning its completion receipt when terminal), or list jobs filtered by state, category (thread or standalone), threadId, and scope.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -118,6 +118,9 @@ const TOOLS = [
         wait: { type: "boolean", description: "Wait up to 9 minutes for jobId to finish (does not cancel job on abort)." },
         lines: { type: "integer", minimum: 1, description: "Number of matching jobs when jobId is omitted (default 10)." },
         state: { type: "string", enum: ["all", "active", "finished"], description: "Filter the list when jobId is omitted (default all)." },
+        category: { type: "string", enum: ["all", "thread", "standalone"], description: "Filter by job lifecycle category when jobId is omitted (default all)." },
+        threadId: { type: "string", description: "Filter jobs by a full 36-char thread UUID when jobId is omitted (cannot combine with category=standalone; defaults scope to all)." },
+        scope: { type: "string", enum: ["workspace", "all"], description: "List scope when jobId is omitted (default workspace, or all when threadId is given)." },
         maxWaitSec: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: "Optional wait limit for a specific job with wait=true (default 540 seconds)." },
       },
     },
@@ -138,31 +141,37 @@ const TOOLS = [
   },
   {
     name: "codex_conversations",
-    description: "List, inspect, release, or preview plugin-tracked Codex threads. Use action=delete with confirmed full UUIDs after the user selects them.",
+    description: "List, inspect, release, preview cleanup (action=clean), or delete (action=delete) plugin-tracked Codex threads. Both release and delete remove associated plugin jobs, logs, and unexported outputs (export first with codex_export_result if needed); release keeps the Codex thread, while action=delete deletes it in Codex after user confirmation.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         action: { type: "string", enum: ["list", "show", "release", "clean", "delete"], description: "Operation (default: list)." },
-        scope: { type: "string", enum: ["session", "workspace", "all"], description: "List filter scope (default: session)." },
+        scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session), workspace|all for clean without ids (default workspace)." },
         workspace: { type: "string", description: "Workspace path." },
         conversationId: { type: "string", description: "Current Antigravity conversation ID." },
-        session: { type: "string", description: "Specific Antigravity conversation ID to filter by." },
-        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, release, clean, or delete." },
+        session: { type: "string", description: "Specific Antigravity conversation ID to filter by (list only)." },
+        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, release, clean (explicit preview), or delete." },
+        olderThan: { type: "string", description: "Minimum inactivity duration for action=clean without ids, e.g. '7d', '24h', '2w' (default '7d'; mutually exclusive with all)." },
+        all: { type: "boolean", description: "Select all tracked threads in scope regardless of age for action=clean without ids (mutually exclusive with olderThan)." },
       },
     },
   },
   {
-    name: "codex_cleanup",
-    description: "Preview plugin-tracked Codex threads eligible for age-based cleanup. The preview does not delete threads.",
+    name: "codex_jobs",
+    description: "Preview (action=clean) or delete (action=delete) terminal standalone Codex jobs (transfer handoffs and failed/cancelled jobs without a tracked thread). Active jobs and jobs belonging to tracked threads are skipped (use codex_conversations release/delete for tracked threads).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
+        action: { type: "string", enum: ["clean", "delete"], description: "Operation: clean (read-only preview) or delete (remove confirmed standalone job directories)." },
+        scope: { type: "string", enum: ["workspace", "all"], description: "Preview scope for action=clean without ids (default: workspace)." },
         workspace: { type: "string", description: "Workspace path." },
-        olderThan: { type: "string", description: "Minimum inactivity duration such as '7d', '24h', '2w' (default '7d')." },
-        all: { type: "boolean", description: "Select all tracked threads regardless of age." },
+        olderThan: { type: "string", description: "Minimum age since last update for action=clean without ids, e.g. '7d', '24h', '2w' (default '7d'; mutually exclusive with all)." },
+        all: { type: "boolean", description: "Select all eligible terminal standalone jobs in scope regardless of age for action=clean without ids (mutually exclusive with olderThan)." },
+        ids: { type: "array", items: { type: "string" }, description: "Explicit job IDs to preview (action=clean) or delete (action=delete)." },
       },
+      required: ["action"],
     },
   },
   {
@@ -539,6 +548,9 @@ export class CodexMcpServer {
         wait: Boolean(args.wait),
         lines: args.lines,
         state: args.state,
+        category: args.category,
+        threadId: args.threadId,
+        scope: args.scope,
         maxWaitSec: args.maxWaitSec,
       });
       return textResult(res.text, res.data);
@@ -548,7 +560,7 @@ export class CodexMcpServer {
       const res = await cancelCommand({
         cwd: args.workspace || null,
         force: Boolean(args.force),
-        id: args.jobId || null,
+        id: args.jobId ?? null,
         all: Boolean(args.all),
       });
       return textResult(res.text, { cancelled: res.cancelled });
@@ -558,27 +570,38 @@ export class CodexMcpServer {
       const batch = conversationsCommand({
         cwd: args.workspace || process.cwd(),
         action: args.action || "list",
-        scope: args.scope || "session",
-        session: args.session || null,
+        scope: args.scope,
+        session: args.session ?? null,
         conversationId: args.conversationId || null,
-        ids: Array.isArray(args.ids) ? args.ids : [],
+        ids: args.ids,
+        olderThan: args.olderThan,
+        all: Boolean(args.all),
       }, { controlPlane: this.controlPlane, signal });
-      if (args.action === "delete") this.deletionBatches.add(batch);
+      if (args.action === "delete" || args.action === "release") this.deletionBatches.add(batch);
       try {
         const { text, ...data } = await batch;
-        return textResult(text, args.action === "clean" || args.action === "delete" ? data : undefined);
+        return textResult(text, ["clean", "delete", "release"].includes(args.action) ? data : undefined);
       } finally {
         this.deletionBatches.delete(batch);
       }
     }
 
-    if (name === "codex_cleanup") {
-      const { text, ...data } = await cleanupCommand({
-        cwd: args.workspace || process.cwd(),
-        olderThan: args.olderThan || "7d",
+    if (name === "codex_jobs") {
+      const batch = jobsCommand({
+        cwd: args.workspace || null,
+        action: args.action,
+        scope: args.scope,
+        ids: args.ids,
+        olderThan: args.olderThan,
         all: Boolean(args.all),
-      }, { controlPlane: this.controlPlane, signal });
-      return textResult(text, data);
+      }, { signal });
+      if (args.action === "delete") this.deletionBatches.add(batch);
+      try {
+        const { text, ...data } = await batch;
+        return textResult(text, data);
+      } finally {
+        this.deletionBatches.delete(batch);
+      }
     }
 
     if (name === "codex_models") {
@@ -587,7 +610,7 @@ export class CodexMcpServer {
     }
 
     if (name === "codex_model") {
-      const res = await modelCommand({ model: args.model || null, effort: args.effort || null }, { controlPlane: this.controlPlane, signal });
+      const res = await modelCommand({ model: args.model ?? null, effort: args.effort ?? null }, { controlPlane: this.controlPlane, signal });
       return textResult(res.text);
     }
 

@@ -11,10 +11,13 @@ describe("sensitive pattern matcher & workspace inspection", () => {
   it("matches sensitive filenames and directories while respecting default & custom excludes", () => {
     const isSecret = makePathMatcher({ add: ["*.secret"], remove: ["*.pfx"], exclude: [".env.ci"] });
     assert.equal(isSecret(".env"), true);
+    assert.equal(isSecret(".ENV"), true);
     assert.equal(isSecret("apps/web/.env.production"), true);
     assert.equal(isSecret("server.key"), true);
+    assert.equal(isSecret("SERVER.KEY"), true);
     assert.equal(isSecret("id_ed25519"), true);
     assert.equal(isSecret("secrets/token.txt"), true);
+    assert.equal(isSecret("Secrets/Token.txt"), true);
     assert.equal(isSecret("sub/.credentials/aws.json"), true);
     assert.equal(isSecret("app.secret"), true);
 

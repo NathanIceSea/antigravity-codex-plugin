@@ -7,8 +7,8 @@ import { join, resolve } from "node:path";
 import { ArgError, SPECS, parseArgv, parseWithSpec, splitInput, tokenize, validateRunFlags } from "./lib/args.mjs";
 import { ControlPlane } from "./lib/codex-runtime.mjs";
 import {
-  RUN_KINDS, UserError, cancelCommand, cleanupCommand, conversationsCommand,
-  executeJob, exportJobResult, getJobResult, modelCommand, modelsCommand,
+  RUN_KINDS, UserError, cancelCommand, conversationsCommand, executeJob,
+  exportJobResult, getJobResult, jobsCommand, modelCommand, modelsCommand,
   prepareRun, setupCommand, spawnDetachedWorker, statusCommand,
 } from "./lib/service.mjs";
 
@@ -49,15 +49,25 @@ function printHelp() {
     "agy-codex companion CLI",
     "",
     "Run commands:   ask | plan | research | review | adversarial-review | rescue | transfer",
-    "Job commands:   status [jobId] | result <jobId> | cancel",
-    "Status list:    --state <all|active|finished> --lines <count>",
+    "Job commands:   status [jobId] | result <jobId> [--mode <full|range> --start-line <n> --max-lines <n>]",
+    "                result <jobId> --save-to <path> [--overwrite] | cancel [jobId|--all|--force]",
+    "                jobs <clean|delete>",
+    "Status list:    --scope <workspace|all> --state <all|active|finished>",
+    "                --category <all|thread|standalone> --thread-id <uuid> --lines <count>",
     "Single status:  --wait [--max-wait-sec <seconds>]",
-    "Threads:        conversations [list|show|release|clean|delete] | cleanup",
-    "Models & setup: models | model | setup | new-input | help",
+    "Threads:        conversations [list|show <uuid>|release <uuid...>|clean|delete <uuid...>]",
+    "                (list: --scope <session|workspace|all> [--session <id>];",
+    "                 clean: [--scope <workspace|all>] [--older-than <dur>|--all] | <uuid...>;",
+    "                 release and delete also purge associated plugin jobs and unexported outputs)",
+    "Standalone:     jobs clean [--scope <workspace|all>] [--older-than <dur>|--all] | jobs clean <jobId...>",
+    "                jobs delete <jobId...>",
+    "Models & setup: models [--refresh] | model [slug|alias|default] [--effort <e>] | setup [--probe] [--doctor]",
+    "Utilities:      new-input | help",
     "",
     "Common run options: --read | --write | --auto | --model <m> | --effort <e> |",
     "                    --resume [uuid] | --fork <uuid> | --detach | --sync | --timeout <s> |",
-    "                    --web-search <live|cached|disabled>",
+    "                    --web-search <live|cached|disabled> | --base <ref> | --commit <sha> |",
+    "                    --native-review | --source <transcript.jsonl>",
     "Place request text after the final --prompt option. Use one quoted argument",
     "or an --input file for exact whitespace. Multiple arguments are joined with a space.",
   ].join("\n"));
@@ -99,9 +109,17 @@ async function main() {
 
     if (sub === "status") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
-      const res = await statusCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] ?? null, wait: Boolean(flags.wait),
-        lines: flags.lines === undefined ? undefined : Number(flags.lines), state: flags.state,
-        maxWaitSec: flags["max-wait-sec"] === undefined ? undefined : Number(flags["max-wait-sec"]) });
+      const res = await statusCommand({
+        cwd: transport.cwd ? cwd : null,
+        id: positionals[0] ?? null,
+        wait: Boolean(flags.wait),
+        lines: flags.lines === undefined ? undefined : Number(flags.lines),
+        state: flags.state,
+        category: flags.category,
+        threadId: flags["thread-id"],
+        scope: flags.scope,
+        maxWaitSec: flags["max-wait-sec"] === undefined ? undefined : Number(flags["max-wait-sec"]),
+      });
       out(res.text);
       return 0;
     }
@@ -132,7 +150,7 @@ async function main() {
 
     if (sub === "cancel") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
-      const res = await cancelCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] || null, all: Boolean(flags.all), force: Boolean(flags.force) });
+      const res = await cancelCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] ?? null, all: Boolean(flags.all), force: Boolean(flags.force) });
       out(res.text);
       return 0;
     }
@@ -155,21 +173,40 @@ async function main() {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
       const first = positionals[0];
       const knownActions = new Set(["list", "show", "release", "clean", "delete"]);
-      const action = knownActions.has(first) ? first : "list";
-      const ids = knownActions.has(first) ? positionals.slice(1) : positionals;
-      const scope = flags.all ? "all" : flags.workspace ? "workspace" : "session";
+      if (first && !knownActions.has(first)) {
+        throw new ArgError(`Unknown conversations action "${first}". Use list, show, release, clean, or delete.`);
+      }
+      const action = first || "list";
+      const rawIds = first ? positionals.slice(1) : [];
       const res = await conversationsCommand({
-        cwd, action, scope, session: flags.session || null, conversationId, ids,
+        cwd,
+        action,
+        scope: flags.scope,
+        session: flags.session ?? null,
+        conversationId,
+        ids: rawIds.length ? rawIds : undefined,
+        olderThan: flags["older-than"],
+        all: Boolean(flags.all),
       }, { controlPlane: cp });
       out(res.text);
       return 0;
     }
 
-    if (sub === "cleanup") {
-      const { flags } = readAdminInput(sub, transport, tokens);
-      const res = await cleanupCommand({
-        cwd, olderThan: flags["older-than"] || "7d", all: Boolean(flags.all),
-      }, { controlPlane: cp });
+    if (sub === "jobs") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      const first = positionals[0];
+      if (!first || !["clean", "delete"].includes(first)) {
+        throw new ArgError('Specify a jobs action: clean or delete.');
+      }
+      const rawIds = positionals.slice(1);
+      const res = await jobsCommand({
+        cwd: transport.cwd ? cwd : null,
+        action: first,
+        scope: flags.scope,
+        ids: rawIds.length ? rawIds : undefined,
+        olderThan: flags["older-than"],
+        all: Boolean(flags.all),
+      });
       out(res.text);
       return 0;
     }

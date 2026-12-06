@@ -83,12 +83,19 @@ async function main() {
     if (cur?.owner?.pid === process.pid && ["running", "stalled"].includes(cur.status)) {
       const p = jobPaths(root, id);
       const staged = p.stagedOut(cur.owner.nonce);
+      const body = "The worker job failed: " + e.message + "\n";
       let stagedOutputPath = null;
       try {
-        writeFileSync(staged, "The worker job failed: " + e.message + "\n", { encoding: "utf8", flag: "wx", mode: 0o600 });
+        writeFileSync(staged, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
         stagedOutputPath = staged;
       } catch {}
-      finishJob(root, id, cur.owner.nonce, { status: "failed", summary: e.message, terminationNote: "Worker failed before publishing a result.", treeKillUnconfirmed: true }, { stagedOutputPath });
+      finishJob(root, id, cur.owner.nonce, {
+        status: "failed",
+        summary: e.message,
+        terminationNote: "Worker failed before publishing a result.",
+        treeKillUnconfirmed: true,
+        ...(stagedOutputPath ? { outputBytes: Buffer.byteLength(body, "utf8"), outputLines: body.split(/\r?\n/).length - 1 } : {}),
+      }, { stagedOutputPath });
     }
     return 1;
   } finally {

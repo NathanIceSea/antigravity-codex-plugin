@@ -93,10 +93,54 @@ describe("CLI companion end-to-end", () => {
       assert.match(save2.stderr, /Destination already exists/);
       const save3 = runCompanion(["result", jobId, "--save-to", "docs/cli-out.md", "--overwrite"], env, repo);
       assert.equal(save3.status, 0, save3.stderr);
+      const badConvAction = runCompanion(["conversations", "relase", threadId], env, repo);
+      assert.notEqual(badConvAction.status, 0);
+      assert.match(badConvAction.stderr, /Unknown conversations action/);
+      const badConvFlags = runCompanion(["conversations", "release", "--all", threadId], env, repo);
+      assert.notEqual(badConvFlags.status, 0);
+      assert.match(badConvFlags.stderr, /do not apply to conversations release/);
+      const cliClean = runCompanion(["conversations", "clean", "--all"], env, repo);
+      assert.equal(cliClean.status, 0, cliClean.stderr);
+      assert.ok(cliClean.stdout.includes(threadId));
+      const cliStatusFiltered = runCompanion(["status", "--category", "thread", "--scope", "workspace"], env, repo);
+      assert.equal(cliStatusFiltered.status, 0, cliStatusFiltered.stderr);
+      assert.ok(cliStatusFiltered.stdout.includes(jobId));
+      const removedCleanupCli = runCompanion(["cleanup"], env, repo);
+      assert.notEqual(removedCleanupCli.status, 0);
+      assert.match(removedCleanupCli.stderr, /Unknown command: cleanup/);
+      const badJobsMissing = runCompanion(["jobs"], env, repo);
+      assert.notEqual(badJobsMissing.status, 0);
+      assert.match(badJobsMissing.stderr, /Specify a jobs action/);
+      const badJobsAction = runCompanion(["jobs", "purge"], env, repo);
+      assert.notEqual(badJobsAction.status, 0);
+      assert.match(badJobsAction.stderr, /Specify a jobs action/);
+      const emptyCancelCli = runCompanion(["cancel", ""], env, repo);
+      assert.notEqual(emptyCancelCli.status, 0);
+      assert.match(emptyCancelCli.stderr, /Invalid jobId/);
+
+      const cliJobsClean = runCompanion(["jobs", "clean", "--all"], env, repo);
+      assert.equal(cliJobsClean.status, 0, cliJobsClean.stderr);
+      assert.match(cliJobsClean.stdout, /Preview: 0 standalone Codex job/);
+
+      // Transfer standalone job lifecycle through CLI `jobs clean <id>` and `jobs delete <id>`
+      const transfer = runCompanion(["transfer", "--prompt", "handoff summary"], env, repo);
+      assert.equal(transfer.status, 0, transfer.stderr);
+      const transferJobId = /\bjob (\d{8}-\d{6}-[a-z0-9]{4})\b/.exec(transfer.stdout)?.[1];
+      assert.ok(transferJobId);
+      const cliJobsCleanOne = runCompanion(["jobs", "clean", transferJobId], env, repo);
+      assert.equal(cliJobsCleanOne.status, 0, cliJobsCleanOne.stderr);
+      assert.ok(cliJobsCleanOne.stdout.includes(transferJobId));
+      const cliJobsDelete = runCompanion(["jobs", "delete", transferJobId], env, repo);
+      assert.equal(cliJobsDelete.status, 0, cliJobsDelete.stderr);
+      assert.ok(cliJobsDelete.stdout.includes("Deleted: " + transferJobId));
+      assert.notEqual(runCompanion(["result", transferJobId], env, repo).status, 0, "deleted standalone job must be gone");
+
       const deleted = runCompanion(["conversations", "delete", threadId.toUpperCase()], env, repo);
       assert.equal(deleted.status, 0, deleted.stderr);
       assert.ok(deleted.stdout.includes("Deleted: " + threadId));
+      assert.match(deleted.stdout, /Purged jobs: 1/);
       assert.equal(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads[threadId], undefined);
+      assert.notEqual(runCompanion(["result", jobId], env, repo).status, 0, "deleted thread job must be purged");
     } finally {
       cleanDir(tmp);
     }

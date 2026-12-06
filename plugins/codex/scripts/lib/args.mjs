@@ -37,14 +37,14 @@ export const SPECS = {
   "adversarial-review": { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, "read"], value: [...RUN_FORKABLE.value, "base", "commit"], levels: ["read"] },
   // transfer never resumes or forks an earlier Codex thread.
   transfer: { bool: ["read", "detach", "sync"], value: ["model", "effort", "timeout", "web-search", "source"], optional: [], levels: ["read"] },
-  status: { bool: ["wait"], value: ["lines", "state", "max-wait-sec"], positionals: 1 },
+  status: { bool: ["wait"], value: ["lines", "state", "category", "thread-id", "scope", "max-wait-sec"], positionals: 1 },
   result: { bool: ["overwrite"], value: ["mode", "start-line", "max-lines", "save-to"], positionals: 1 },
   cancel: { bool: ["all", "force"], value: [], positionals: 1 },
   models: { bool: ["refresh"], value: [], positionals: 0 },
   model: { bool: [], value: ["effort"], positionals: Infinity },
   setup: { bool: ["probe", "doctor"], value: [], positionals: 0 },
-  cleanup: { bool: ["all"], value: ["older-than"], positionals: 0 },
-  conversations: { bool: ["all", "workspace"], value: ["session"], positionals: Infinity },
+  conversations: { bool: ["all"], value: ["scope", "session", "older-than"], positionals: Infinity },
+  jobs: { bool: ["all"], value: ["scope", "older-than"], positionals: Infinity },
   "new-input": { bool: [], value: [], positionals: 0 },
   help: { bool: [], value: [], positionals: Infinity },
 };
@@ -183,7 +183,7 @@ export function validateRunFlags(kind, flags = {}, text = "") {
       if (val !== true) throw new ArgError(`Option --${name} must be a boolean.`);
     } else if (allowedVal.has(name)) {
       if (name === "timeout") {
-        if (typeof val !== "number" && typeof val !== "string") throw new ArgError("--timeout must be a number or duration string.");
+        if (typeof val !== "number" && typeof val !== "string") throw new ArgError("--timeout must be an integer number of seconds.");
         const s = typeof val === "number" ? val : (/^\d+$/.test(val.trim()) ? Number(val.trim()) : NaN);
         if (!Number.isInteger(s) || s < 20 || s > MAX_TIMEOUT_SEC) {
           throw new ArgError(`--timeout must be an integer between 20 and ${MAX_TIMEOUT_SEC} seconds.`);
@@ -211,6 +211,12 @@ export function validateRunFlags(kind, flags = {}, text = "") {
 }
 
 export function validateCancelArgs({ id, all, force }) {
+  if (all && id != null) {
+    throw new ArgError("--all cannot be combined with a job ID.");
+  }
+  if (id != null && !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(String(id))) {
+    throw new ArgError("Invalid jobId.");
+  }
   if (force && (all || !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(id || ""))) {
     throw new ArgError("--force requires one explicit job ID and cannot be combined with --all.");
   }

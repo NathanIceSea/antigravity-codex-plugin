@@ -107,8 +107,9 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | `/codex adversarial-review` | 质疑设计、假设与具体失败场景（范围同 `review`） | 只读，不能提升 |
 | `/codex rescue` | 委托 Codex 在工作区内局部改码并验证 | 写入（`write`） |
 | `/codex transfer` | 将当前任务与会话记录副本交接给 `codex resume <id>` | 首轮只读，不能提升 |
-| `/codex status` `/codex result` `/codex export` `/codex cancel` | 查询任务、按需读入上下文、导出到文件或取消任务 | - |
-| `/codex conversations` `/codex cleanup` | 查看、释放或预览要删除的插件线程 | - |
+| `/codex status` `/codex result` `/codex export` `/codex cancel` | 查询/筛选任务、按需读入上下文、导出到文件或取消任务 | - |
+| `/codex jobs` | 预览（`clean`）或删除（`delete`）终态独立任务（`transfer` 交接与未建线程的失败/取消任务） | - |
+| `/codex conversations` | 查看、释放、预览清理（`clean`）或删除插件受管线程 | - |
 | `/codex models` `/codex model` | 查看账号实时可用模型与思考强度；查看或设置默认模型 | - |
 | `/codex setup` | 健康检查（`--probe` 零模型沙盒探针，`--doctor` 调 `codex doctor`） | - |
 
@@ -118,10 +119,10 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 |---|---|
 | `--read` `--write` `--auto` | 指定权限级别（`review`、`adversarial-review`、`transfer` 仅允许 `read`）。 |
 | `--model <slug\|别名>` `--effort <effort>` | 通过规范 slug 或家族别名指定模型（不接受显示名，可用 `/codex models` 查看 slug）及思考强度。 |
-| `--resume [uuid]` | 按完整 UUID 续聊，省略 UUID 时使用最近一条符合条件的线程。 |
-| `--fork <uuid>` | 按完整 UUID 从已有 Codex 线程分叉。 |
+| `--resume [uuid]` | 按完整 UUID 续聊插件受管线程，省略 UUID 时使用最近一条符合条件的线程。 |
+| `--fork <uuid>` | 按完整 UUID 从插件受管线程分叉。 |
 | `--detach` / `--sync` | 分离到独立后台 Worker 运行，或直接同步阻塞在 MCP `codex_wait`。 |
-| `--timeout <秒>` | 可选任务时限（20 到 21600 秒）；不传则不限时。 |
+| `--timeout <秒>` | 可选任务时限（20 到 86400 秒）；不传则不限时。 |
 | `--base <ref>` / `--commit <sha>` | 审查相对于某分支/引用的提交改动，或审查单个提交。 |
 | `--native-review` | 仅在新线程标准目标的 `review` 上启用 Codex 原生 `review/start`（需要焦点、显式 `--effort`、`--resume` 或 `--fork` 时请用默认结构化审查）。 |
 | `--web-search <live\|cached\|disabled>` | 覆盖本次运行的 Codex 原生网页搜索模式。 |
@@ -184,18 +185,21 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 - **续聊与分叉**：
   - 在 Antigravity（MCP）中，裸 `--resume` 要求已绑定当前宿主会话，且仅续接**当前对话**最近一条 Codex 线程（不会串到其他对话，也不会选到 `/codex transfer` 交接线程）；
   - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接线程并打印所选线程 ID；
-  - 续聊、分叉和线程管理（`show` / `release` / `clean`）的显式线程 ID 统一使用完整 UUID。列表和预览直接展示完整 UUID。外部线程可按完整 UUID 续聊或分叉。
+  - 续聊、分叉和线程管理（`show` / `release` / `clean` / `delete`）的显式线程 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID。
   - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
-- **交互删除**：
-  - `/codex conversations clean <uuid...>` 和 `/codex cleanup --older-than 7d` 提供候选预览。预览会正常对账，不写确认状态，也不向 Codex 发出删除请求。
-  - Antigravity 会列明子代理级联影响并让用户选择，再提交确认过的完整 UUID。插件工作流面向交互式 Antigravity 会话，不支持无头模式。
-  - 手工使用独立 CLI 时，可先预览，再运行 `codex-companion.mjs conversations delete <uuid...>`。该命令直接使用给定的完整 UUID。
-  - 删除要求线程来源覆盖完整。插件在每条请求发出前核查当时的本地占用，之后由 Codex 仲裁删除并处理级联。
+- **释放与交互删除**：
+  - `/codex conversations list`（默认 `--scope session`，无宿主会话回退 `workspace`）和 `/codex conversations clean`（支持按显式 `<uuid...>` 预览，或按 `--scope workspace|all`（默认 `workspace`）配合 `--older-than 7d` / `--all` 筛选预览）均为 100% 只读：在 Codex 端已缺失的受管线程会标为 `[missing in Codex]`，不自动删台账或清理任务，也不写确认状态。
+  - `/codex conversations release <uuid...>` 将线程移出插件管理，并级联清除其关联的插件任务、日志与未导出结果（Codex 端对话仍完整保留；如需留存某次输出请先用 `/codex export` 导出）。
+  - 删除时，Antigravity 会列明子代理级联影响及本地任务清理范围并让用户选择，再提交确认过的完整 UUID。插件工作流面向交互式 Antigravity 会话，不支持无头模式。
+  - 手工使用独立 CLI 时，可先预览，再运行 `codex-companion.mjs conversations delete <uuid...>`，删除 Codex 远端线程并级联清除关联的插件任务与未导出结果。
+  - 释放与删除均会拦截存在活跃任务的线程；删除还要求线程来源覆盖完整，在每条请求发出前核查当时的本地占用，之后由 Codex 仲裁删除并处理级联。
+- **独立任务清理（`/codex jobs`）**：
+  - 归属受管对话的任务全量保留，直至该对话通过 `conversations release` 或 `delete` 级联清除（不再按 50 条滚动自动删除）。终态独立任务（含私有会话副本的 `transfer` 交接任务，以及未建出线程的失败/取消任务）支持通过 `/codex jobs clean [--scope workspace|all] [--older-than 7d|--all]`（默认 `--scope workspace`）或 `/codex jobs clean <jobId...>` 只读预览，经交互确认后由 `/codex jobs delete <jobId...>` 显式删除。
+  - 只要存在超过 7 天未活跃的受管线程或超过 7 天未更新的终态独立任务，任务结果页脚即给出范围感知的软提示（仅其他工作区有超时记录时会提示加 `--scope all`）。
 
 ## 查找任务与读取结果
 
-用 `/codex status --state finished` 查找近期已完成任务的 `jobId`，也可指定 `active` 或 `all`，
-并用 `--lines` 限制条数。用 `/codex status <jobId>` 查看实时状态或完成回执，单任务可加 `--wait`。
+不传 `jobId` 时，`/codex status` 按最后更新时间倒序列出近期任务，支持 `--state <all|active|finished>`、`--category <all|thread|standalone>`、`--thread-id <uuid>`（默认 `--scope all`，与 `--category standalone` 互斥）、`--scope <workspace|all>`（默认 `workspace`）和 `--lines <数量>`。传入具体 `jobId` 时返回实时进度或完成回执，单任务可加 `--wait`。
 
 用 `/codex result <jobId>` 读取回答，或用 `/codex export <jobId> <path>` 直接导出。
 独立 CLI 的导出形式为 `result <jobId> --save-to <path>`。回执不含回答摘录，直接导出时正文无需进入主代理上下文。
@@ -204,7 +208,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 
 在 Antigravity 内运行时数据保存在宿主分配的 `${PLUGIN_DATA}` 目录；独立 CLI 运行时默认保存在 `~/.agy-codex`（可用 `AGY_CODEX_HOME` 覆盖）：
 
-- `jobs/<workspace-key>/<job-id>/` - `meta.json`、`spec.json`、`progress.log`、不可变输出 `output.<nonce>.md`、`ledger.ack` 及交接私有 `transcript/` 副本（每个工作区保留最近 50 条已确认落账的结束任务）。
+- `jobs/<workspace-key>/<job-id>/` - `meta.json`、`spec.json`、`progress.log`、不可变输出 `output.<nonce>.md`、`ledger.ack` 及交接私有 `transcript/` 副本（受管对话任务随 `conversations release/delete` 清除；独立任务经 `jobs delete` 手动清除，不再自动滚删）。
 - `conversations.json` - 插件线程台账。
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` 钩子静默记录的宿主会话信息（权限 `0600`）。
 - `config.json`、`models.json`、`state.json` 与 `runtime/wait-server-<pid>-<nonce>.json`。

@@ -187,7 +187,9 @@ export function renderWaitReceipt(job, data) {
     (data.partialOutputSaved ? "partial output saved" : "no output saved"));
   if (data.processExit) out.push("[codex] Codex process exit: " + data.processExit);
   if (data.treeKillUnconfirmed) out.push("[codex] warning: child process tree exit could not be confirmed");
-  out.push('[codex] next: call codex_result(jobId="' + data.jobId + '") to read into context, or ' +
-    'codex_export_result(jobId="' + data.jobId + '", destPath=...) to save to a file');
+  if (data.outputPresent) {
+    out.push('[codex] next: call codex_result(jobId="' + data.jobId + '") to read into context, or ' +
+      'codex_export_result(jobId="' + data.jobId + '", destPath=...) to save to a file');
+  }
   return out.join("\n");
 }

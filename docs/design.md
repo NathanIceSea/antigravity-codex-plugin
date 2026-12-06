@@ -93,13 +93,13 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
 | `plugins/codex/scripts/wait-client.mjs` | Authenticated IPC NDJSON stream client; validates runtime metadata strictly from `--runtime` (or errors on multiple active servers). |
 | `plugins/codex/scripts/codex-companion.mjs` | Thin standalone CLI adapter sharing 100% of `lib/service.mjs` for terminal use, debugging, and smoke tests. |
 | `plugins/codex/scripts/session-hook.mjs` | Silent `SessionStart` recorder writing `0600` session records and returning `{}`. |
-| `plugins/codex/scripts/lib/service.mjs` | Domain service layer: `prepareRun`, `executeJob`, `getJobResult`, `exportJobResult`, `statusCommand`, `cancelCommand`, `conversationsCommand`, `cleanupCommand`, `modelsCommand`, `modelCommand`, `setupCommand`. |
+| `plugins/codex/scripts/lib/service.mjs` | Domain service layer: `prepareRun`, `executeJob`, `getJobResult`, `exportJobResult`, `statusCommand`, `cancelCommand`, `conversationsCommand`, `jobsCommand`, `modelsCommand`, `modelCommand`, `setupCommand`. |
 | `plugins/codex/scripts/lib/access.mjs` | Access-level config builder (`buildCodexConfig`), programmatic `ServerRequest` approval engine (`evaluateApproval`), and `SESSION POLICY` generator (`buildPolicy`). |
 | `plugins/codex/scripts/lib/codex-rpc.mjs` | JSON-RPC 2.0 stdio client for `codex app-server`, safe Windows `.cmd` shim resolution (no `cmd.exe /c`), and process-tree teardown. |
 | `plugins/codex/scripts/lib/codex-runtime.mjs` | Binary discovery, sandbox readiness, `ControlPlane`, and `runCodexTurn` (deadline, stop/interrupt separation, `-32001` overload retry, fail-closed checks). |
 | `plugins/codex/scripts/lib/jobs.mjs` | Job storage, conservative token file locks, monotonic heartbeat reconciliation, write-once `finishJob`, and `cancel --force`. |
 | `plugins/codex/scripts/lib/process-identity.mjs` | Cross-platform `bootId` and process start-identity probes (Linux `/proc/<pid>/stat`, macOS `ps` + `sysctl`, Windows PowerShell UTC `FILETIME`). |
-| `plugins/codex/scripts/lib/ledger.mjs` | Global thread ledger (`conversations.json`), `ledger.ack` replay, `released`/`deletedThreads` tombstones, and activity metadata. |
+| `plugins/codex/scripts/lib/ledger.mjs` | Global thread ledger (`conversations.json`), `ledger.ack` replay, `pendingJobPurges` retry queue, and activity metadata. |
 | `plugins/codex/scripts/lib/wait-server.mjs` | Loopback-only HTTP-over-IPC server, attached worker spawning, drain-safe shutdown, and `waitForJob`. |
 | `plugins/codex/scripts/lib/args.mjs` | Per-command flag specs, tokenizer, and strict combination validators (`validateRunFlags`, `validateCancelArgs`). |
 | `plugins/codex/scripts/lib/models.mjs` | Live `model/list` normalization, 24h binary-fingerprinted cache, alias resolution, and effort validation. |
@@ -119,7 +119,7 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
      or if `config/read` fails at `read`/`write` level.
    - Resolves model/effort, optional `--resume`/`--fork` target, builds `codexConfig` and
      `SESSION POLICY`, writes `spec.json`, and atomically creates `meta.json` (`queued`). For
-     `--resume`/`--fork`, thread selection, tombstone checks, occupancy checks, and `queued` record
+     `--resume`/`--fork`, thread selection, tracked-ledger checks, occupancy checks, and `queued` record
      creation run serially inside `conversations.lock`.
    - Returns `jobId`, `startLine` (`[codex] starting <kind> · <slug>[-<effort>] · <level>`), and literal
      `waitCommand`.
@@ -237,16 +237,18 @@ deliberately so threads remain portable and unelevated Windows sandboxes stay co
   `--native-review` requires a fresh `review` with a standard target (rejecting focus text, explicit
   `--effort`, `--resume`, and `--fork`) and consumes `item/completed` `exitedReviewMode.review`.
 - **Multi-turn `--resume` and `--fork`:**
-  - Explicit thread references use full 36-character UUIDs, normalized to lowercase. This includes
-    `--resume`, `--fork`, and `conversations show / release / clean`. Lists display full UUIDs.
-    Resume and fork accept external threads. Management resolves UUIDs against the tracked ledger.
-    `show` accepts exactly one UUID. `clean` previews a non-empty UUID list and `delete` executes an explicit UUID list.
+  - Explicit thread references use full 36-character UUIDs, normalized to lowercase, and resolve
+    strictly against the global plugin-tracked ledger. This includes `--resume`, `--fork`, and
+    `conversations show / release / clean / delete`. Lists display full UUIDs. If a tracked thread
+    was deleted externally in Codex, Codex's own error is surfaced verbatim. `show` accepts exactly
+    one UUID. `clean` previews a non-empty UUID list; `release` and `delete` execute explicit UUID
+    lists.
   - MCP bare `--resume` requires a bound `conversationId` and selects only that conversation's
     newest non-transfer thread (including active ones so an active thread is rejected rather than
     silently falling back to an older finished job). Standalone CLI bare `--resume` may pick the
     newest workspace thread and prints the chosen thread ID.
   - `SESSION POLICY` is sent on every turn (declaring replacement when the level changes);
-    `## Role` is re-sent on command switches or external threads.
+    `## Role` is re-sent on command switches or when no prior workspace job exists.
 - **Handoff (`transfer`):** strictly matches `SessionStart` metadata by active `conversationId` (or
   validates `--source` inside Antigravity app data, refusing symlinks), copies `transcript.jsonl`
   to a private `0600` job subdirectory, runs the first turn in standard `read-only` mode, excludes
@@ -297,7 +299,9 @@ queued -> cancelled | failed
   one atomic `meta.json` replacement. Legacy `output.md` remains readable.
 - `ledger.syncJobOps` replays unacknowledged ops in `conversations.lock`, applying `track` before
   `touch`, persisting `conversations.json` with `appliedOps[opId]`, writing per-job `ledger.ack`,
-  and then draining `appliedOps[opId]`. `pruneJobs` never deletes active or unacknowledged jobs.
+  and then draining `appliedOps[opId]`. Jobs are never auto-pruned by a rolling count cap; instead,
+  tracked-thread jobs stay until `conversations release`/`delete`, and terminal standalone jobs are
+  removed explicitly via `codex_jobs(action="delete")`.
 - `codex_result(mode="summary"|"slice")` reads output sequentially via readline streams without
   loading the full file; out-of-range slices return an empty string and `range: null`.
 
@@ -359,42 +363,78 @@ code-based exception** for `codex app-server`:
   owner-only `0700`, never env `TMPDIR`). `wait-client.mjs` errors instead of guessing if multiple
   active wait servers exist and `--runtime` was omitted.
 
-### Thread Ledger and Interactive Deletion
+### Thread Ledger, Release, and Interactive Deletion
 
-- **Strict ledger loading:** corrupted `conversations.json` throws rather than silently wiping
-  state. `released` and `deletedThreads` tombstones prevent late replay from resurrecting removed
-  threads, and `lastUsedAt` advances monotonically.
-- **Dual-partition listing and `thread/read` verification:** listing queries both `archived: false`
-  and `archived: true` with `modelProviders: []` and all 10 `sourceKinds` (falling back cleanly if
-  an older Codex rejects `sourceKinds`). Entries absent from `thread/list` are individually verified
-  via `thread/read` before being marked `missing`.
+- **Strict ledger loading without permanent tombstones:** corrupted `conversations.json` throws
+  rather than silently wiping state. The ledger stores only currently managed threads
+  (`conversations`), in-flight `appliedOps`, and a normally empty `pendingJobPurges` retry queue
+  for exact snapshotted job directories. Legacy `released` / `deletedThreads` fields are ignored
+  on read and never written back. `lastUsedAt` advances monotonically; activity calculation keeps
+  `max(codexAt, lastUsedAt)` when both timestamps are finite and falls back cleanly when either is
+  missing.
+- **Read-only listing and previews (zero ledger/job deletion):** listing queries both
+  `archived: false` and `archived: true` with `modelProviders: []` and all 10 `sourceKinds`
+  (falling back cleanly if an older Codex rejects `sourceKinds`). Entries absent from `thread/list`
+  are individually verified via `thread/read` and marked `missing` (`[missing in Codex]`) without
+  removing them from the ledger or purging their jobs. `codex_conversations(action="clean")`
+  unifies explicit UUID previews (`ids=[...]`) and filter previews (`scope="workspace"|"all"`,
+  default `"workspace"`, `olderThan` default `"7d"` or `all: true`), returning candidates
+  (including verified missing threads), skipped entries, and known descendant UUIDs without storing
+  confirmation state or deleting threads.
+- **Unified cascading `release` and `delete`:**
+  - Both validate and deduplicate the full UUID batch first and guard against global active
+    occupancy (both `job.threadId` and active `job.forkedFromThreadId`; `delete` also checks
+    spawned subagent descendants and requires complete archive/source coverage and verified active
+    ancestry).
+  - Under a single `conversations.lock` transaction (never nesting `meta.lock`), each eligible
+    thread settles pending `ledgerOp` acknowledgements, leaves `conversations`, and enqueues its
+    exact associated job directories (`job.threadId === id`, never forked child threads) into
+    `pendingJobPurges`. Outside the lock, exact snapshotted terminal & acknowledged job directories
+    are deleted and removed from `pendingJobPurges` (`updateJob`, `finishJob`, `beat`, `appendLog`,
+    and `ledger.ack` never recreate deleted job directories). Failures (such as locked files on
+    Windows) or jobs active during a remote `delete` RPC remain in `pendingJobPurges` for exact
+    retry and are reported in `localSyncFailed` without re-scanning by thread UUID.
+  - Both return structured outcomes including `purgedJobs` (`release` keeps the Codex thread saved
+    in Codex; `delete` removes it in Codex too). Users should export any result they want to keep
+    with `codex_export_result` before releasing or deleting a thread.
+- **Selection and dispatch for `delete`:** the plugin workflow supports interactive Antigravity
+  sessions only. The host agent follows the SKILL and uses `ask_question` to obtain the user's
+  selection and protect any descendants the user chose to retain. Confirmation is a prompt-level
+  workflow rule. `codex_conversations(action="delete")` and the manual CLI
+  `conversations delete <uuid...>` accept explicit full UUIDs and execute directly. Each deletion
+  checks the ledger and global active occupancy under the ledger lock just before dispatch; after
+  release, Codex arbitrates concurrent operations and cascades deletion to spawned subagents. An
+  in-flight delete settles and is recorded even if cancellation arrives, stopping further dispatch.
+  Any descendant with local records is removed locally only after individual `thread/read`
+  confirms `not_found`. Remote failure or an unknown outcome leaves the ledger unchanged.
 
-- **Preview:** `codex_conversations(action="clean")` and `codex_cleanup` return candidates, skipped
-  entries, and known descendant UUIDs. Preview reconciles jobs and individually verifies missing
-  threads, so it may update local state. It stores no confirmation data and makes no Codex deletion.
-- **Selection:** the plugin workflow supports interactive Antigravity sessions only. The host agent
-  follows the SKILL and uses `ask_question` to obtain the user's selection and protect any
-  descendants the user chose to retain. Confirmation is a prompt-level workflow rule.
-  `codex_conversations(action="delete")` and the manual CLI `conversations delete <uuid...>`
-  accept explicit full UUIDs and execute directly.
-- **Coverage and occupancy:** execution validates and deduplicates the entire UUID batch first.
-  It requires both archive partitions and complete source coverage. A missing active job reference
-  or parent is fetched through `thread/read`. Incomplete or cyclic ancestry blocks the batch.
-  Each deletion checks the ledger and global active occupancy under the ledger lock just before
-  dispatch. The lock protects only that instant. After release, Codex arbitrates concurrent
-  operations and cascades deletion to spawned subagents.
-- **Dispatch and outcomes:** an in-flight delete settles and is recorded even if cancellation
-  arrives. Further dispatch stops. Remote success and explicit absence are classified separately.
-  Skips include reasons. Remote failure or an unknown outcome leaves the ledger unchanged. A
-  confirmed remote result with a failed local update is reported separately with the remote outcome.
+### Job Discovery, Two Lifecycles, and Completion Facts
 
-### Job Discovery and Completion Facts
-
+- **Two disjoint job lifecycles (zero `KEEP_JOBS` rolling cap, zero persisted read/ack flags):**
+  - **Tracked-thread jobs (`category="thread"`):** active non-transfer jobs and terminal jobs
+    belonging to a thread in `conversations.json`. Retained in full until the owning thread leaves
+    via `conversations release` or `conversations delete`.
+  - **Standalone jobs (`category="standalone"`):** `transfer` handoff jobs (including private
+    `transcript/` copies) and terminal jobs without a tracked thread (such as pre-thread failures or
+    cancellations). Previewed via `codex_jobs(action="clean")` (explicit `ids` or filter by
+    `scope="workspace"|"all"`, default `"workspace"`, and `olderThan` default `"7d"` or `all: true`)
+    and deleted explicitly via `codex_jobs(action="delete", ids=[...])` after interactive
+    confirmation. Active jobs and tracked-thread jobs are always skipped by `codex_jobs`.
+- **Unified 7-day soft nudges (`>= 1` stale item):** at the end of a run, the footer notes any
+  tracked threads inactive for > 7 days and any terminal standalone jobs whose last update
+  (`updatedAt || endedAt || createdAt`) is > 7 days old, tailoring the command hint to the current
+  workspace vs `--scope all` when stale items exist only in other workspaces.
+- **Unified `scope` / `--scope` naming:** `conversations list` defaults to `session` (falling back
+  to `workspace`); `status` list (without `threadId`), `conversations clean` (without `ids`), and
+  `jobs clean` (without `ids`) all default to `workspace`. `--all` means only "all active jobs in
+  workspace" on `cancel`, or "all ages" on `conversations clean` and `jobs clean`.
 - `codex_result` and `codex_export_result` require an explicit job ID, including the standalone CLI.
   Export writes the answer to disk and returns file metadata.
 - `codex_status(jobId)` returns progress for a live job or the shared receipt for a terminal job.
   Only this mode can wait. `waitTimedOut` describes the caller's wait and `timedOut` describes the job.
-  Without a job ID, `state` and `lines` filter the current workspace by state before applying the limit.
+  Without a job ID, `state`, `category`, `threadId` (mutually exclusive with `category="standalone"`,
+  defaulting `scope` to `"all"`), `scope` (default `"workspace"`), and `lines` filter and sort jobs
+  by last update time descending before applying the limit.
 - The receipt uses metadata and file information without reading the answer. It reports up to ten
   changed paths in text, with the complete array in MCP facts and the complete list in the saved
   footer. Cancelled inspections, failed inspections, old unknown records, and successful zero-change

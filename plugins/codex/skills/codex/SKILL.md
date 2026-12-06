@@ -7,7 +7,7 @@ description: >-
   review (review) and design-challenging adversarial review (adversarial-review),
   scoped code delegation (rescue), full session handoff to interactive Codex (transfer),
   resumable/forkable multi-turn threads (--resume / --fork), and job/thread/model/health
-  management (status, result, export, cancel, conversations, cleanup, models, model, setup).
+  management (status, result, export, cancel, jobs, conversations, models, model, setup).
   TRIGGER whenever the user invokes /codex or asks to consult Codex/GPT, get a second
   model's plan, review, or opinion, delegate a fix to Codex, or hand work over to Codex.
   Do not trigger on your own initiative for tasks the user did not ask to send to Codex.
@@ -30,8 +30,9 @@ always attribute Codex's output clearly to Codex and apply your own judgment.
 | `adversarial-review` | Challenge design, assumptions, and failure scenarios (same git scope) | `read` | **`read` only** |
 | `rescue` | Delegate a scoped code edit; verifies and reports changes | `write` | `read`, `write`, `auto` |
 | `transfer` | Hand current work + Antigravity transcript copy to interactive Codex (`codex resume`) | `read` (first turn) | **`read` only** (user can switch permissions in Codex afterwards) |
-| `status` / `result` / `export` / `cancel` | Inspect, read/save output, or stop active/detached jobs | - | - |
-| `conversations` / `cleanup` | List, inspect, release, or preview plugin-tracked Codex threads for deletion | - | - |
+| `status` / `result` / `export` / `cancel` | Inspect, filter, read/save output, or stop active/detached jobs | - | - |
+| `jobs` | Preview (`clean`) or delete (`delete`) terminal standalone jobs (`transfer` and pre-thread failures/cancellations) | - | - |
+| `conversations` | List, inspect, release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - | - |
 | `models` / `model` | List live Codex models & reasoning efforts; get/set default model | - | - |
 | `setup` | Check Node, Codex CLI, auth, live models, sandbox readiness (`--probe`, `--doctor`) | - | - |
 
@@ -69,7 +70,7 @@ always attribute Codex's output clearly to Codex and apply your own judgment.
      context): call `codex_export_result(jobId, destPath, conversationId=...)` to write verbatim
      Markdown directly to a workspace or artifact file without pulling the full text into context.
 
-Admin commands (`status`, `result`, `export`, `cancel`, `conversations`, `cleanup`, `models`,
+Admin commands (`status`, `result`, `export`, `cancel`, `jobs`, `conversations`, `models`,
 `model`, `setup`) call their corresponding MCP tools directly and return quickly.
 
 ## Strict Permission Guardrails
@@ -122,9 +123,10 @@ Admin commands (`status`, `result`, `export`, `cancel`, `conversations`, `cleanu
 - **Multi-turn `--resume` & `--fork`**:
   - Bare `resume: true` requires a bound Antigravity conversation and selects its latest Codex thread
     (never another conversation's thread, never a handoff thread).
-  - Use full UUIDs for explicit `resume`, `fork`, and `codex_conversations` actions
-    `show`, `release`, and `clean`. Copy the full UUID from the list. Only resume and fork
-    accept external threads.
+  - Use full UUIDs of plugin-tracked threads for explicit `resume`, `fork`, and
+    `codex_conversations` actions `show`, `release`, `clean`, and `delete`. Copy the full UUID from
+    `codex_conversations(action="list")`. `resume`, `fork`, `show`, and `clean` reject untracked
+    UUIDs; batch `release` and `delete` skip untracked UUIDs and report them under `skipped`.
 - **Model names (`model`)**:
   - Pass only a canonical model slug (from `codex_models`) or a family alias (`codex`, `gpt`,
     `mini`, `spark`, `o3`, `o4`). Use the slug shown by the model list when a display name is supplied.
@@ -138,32 +140,64 @@ Admin commands (`status`, `result`, `export`, `cancel`, `conversations`, `cleanu
   - Pass an explicit `jobId` to `codex_cancel` when the target is known. Bare cancel targets the
     newest active job in the workspace and `--all` targets all active jobs there.
 
-## Interactive Thread Deletion
+## Thread Release, Conversation Deletion & Standalone Job Cleanup
 
-The plugin workflow supports interactive Antigravity sessions only. For a deletion request:
-
-- Preview with `codex_conversations(action="clean", ids=[...])` or `codex_cleanup`. If source
-  coverage is incomplete or there are no candidates, stop and report the result.
-- For 1 to 4 candidates, use `ask_question(is_multi_select: true)` with one option per thread
-  and an explicit Cancel option. Leave every option unselected and omit `(Recommended)`.
-  Include the UUID, title, `[archived]` and `[continued outside plugin]` when applicable,
-  and explain that Codex also deletes spawned subagent descendants.
-- For more than 4 candidates, first list every thread in the conversation with the same IDs,
-  titles and markers. Use `ask_question(is_multi_select: false)` with Cancel and "Delete all
-  N threads". Allow Other to specify full UUIDs to keep from that list. Never guess the user's
-  meaning. A cancelled, empty, out-of-scope or ambiguous selection stops deletion or requires
-  a new question.
-- Inspect each candidate's `descendants`. If a selected ancestor would delete a descendant the
-  user wants to keep, exclude that ancestor. Show any adjusted selection and confirm the final
-  set before proceeding. If no threads remain, stop.
-- Submit only the final confirmed full UUIDs via `codex_conversations(action="delete", ids=[...])`.
-  Summarize the reported outcomes, including skipped entries and confirmed remote changes that
-  could not be recorded locally. The CLI's explicit delete command is available for manual use.
+- **Unified `--scope` / `scope` discipline**:
+  - `conversations list` defaults to `scope="session"` (falling back to `"workspace"` without a
+    host session); `status` lists (without `threadId`), `conversations clean` (without `ids`), and
+    `jobs clean` (without `ids`) all default to `scope="workspace"`. Pass `scope="all"` (`--scope
+    all`) to widen across workspaces.
+  - `--all` (`all: true`) means only "all active jobs in workspace" on `cancel`, or "all ages
+    (ignore `--older-than`)" on `conversations clean` and `jobs clean`.
+- **Releasing threads (`codex_conversations(action="release")`)**: removes the specified full
+  UUID(s) from the plugin ledger and purges their associated plugin jobs, logs, and unexported
+  outputs while keeping the thread saved in Codex. Refuses threads with active jobs. If the user
+  may still want to keep a prior output, suggest exporting it first with `codex_export_result`.
+- **Interactive conversation deletion**: the plugin workflow supports interactive Antigravity
+  sessions only. For a thread deletion request:
+  - Preview with `codex_conversations(action="clean", ...)` using either explicit `ids=[...]` OR
+    filter options (`scope="workspace"|"all"`, `olderThan` default `"7d"` or `all: true`). Previews
+    are read-only (threads missing in Codex appear marked `[missing in Codex]` without
+    auto-dropping). If source coverage is incomplete or there are no candidates, stop and report
+    the result.
+  - For 1 to 4 candidates, use `ask_question(is_multi_select: true)` with one option per thread
+    and an explicit Cancel option. Leave every option unselected and omit `(Recommended)`.
+    Include the UUID, title, `[missing in Codex]`, `[archived]`, and `[continued outside plugin]`
+    when applicable, and explain that Codex also deletes spawned subagent descendants and deletion
+    removes associated plugin jobs and unexported outputs.
+  - For more than 4 candidates, first list every thread in the conversation with the same IDs,
+    titles, and markers. Use `ask_question(is_multi_select: false)` with Cancel and "Delete all
+    N threads". Allow Other to specify full UUIDs to keep from that list. Never guess the user's
+    meaning. A cancelled, empty, out-of-scope, or ambiguous selection stops deletion or requires
+    a new question.
+  - Inspect each candidate's `descendants`. If a selected ancestor would delete a descendant the
+    user wants to keep, exclude that ancestor. Show any adjusted selection and confirm the final
+    set before proceeding. If no threads remain, stop.
+  - Submit only the final confirmed full UUIDs via `codex_conversations(action="delete", ids=[...])`.
+    Summarize the reported outcomes (including `purgedJobs`, skipped entries, and any local sync
+    failures). The CLI's explicit delete command is available for manual use.
+- **Interactive standalone job cleanup (`codex_jobs`)**: tracked-thread jobs are retained until
+  their thread is released or deleted via `codex_conversations`. Terminal standalone jobs
+  (`transfer` handoffs with transcript copies, and pre-thread failed/cancelled jobs) are cleaned
+  separately:
+  - Preview with `codex_jobs(action="clean", ...)` using either explicit `ids=[...]` OR filter
+    options (`scope="workspace"|"all"`, `olderThan` default `"7d"` or `all: true`). If there are
+    no candidates, stop and report the result.
+  - Obtain explicit user confirmation via `ask_question` using the same 1 to 4 vs >4 rule as
+    conversation deletion (leave every option unselected, include Cancel; show `jobId`, `kind`,
+    `status`, age, preview, `[has transcript copy]` when present, and workspace when `scope="all"`,
+    and note that Codex threads created by `transfer` remain in Codex).
+  - Submit only the confirmed job IDs via `codex_jobs(action="delete", ids=[...])` and report
+    `deleted`, `skipped`, and `failed`.
 
 ## Job Lookup and Output
 
-- Use `codex_status(state="finished")` to find recent completed jobs in the workspace. A specific
-  `jobId` returns live progress or the completion receipt. Use `wait=true` only with a specific job.
+- Use `codex_status` without `jobId` to list recent jobs (sorted by last update time descending),
+  filtered by `state` (`all|active|finished`), `category` (`all|thread|standalone`), `threadId`
+  (full UUID; defaults `scope` to `all` and cannot combine with `category="standalone"`), `scope`
+  (`workspace|all`, default `workspace`), and `lines` (default 10).
+- Pass a specific `jobId` to `codex_status` for live progress or the completion receipt (use
+  `wait=true` only with a specific `jobId`).
 - Always supply `jobId` for `codex_result` and `codex_export_result`. The receipt contains no answer
   excerpt. For save-first requests, call only `codex_export_result` to keep the answer out of context.
 

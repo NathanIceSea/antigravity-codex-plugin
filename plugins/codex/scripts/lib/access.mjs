@@ -5,7 +5,7 @@
 //      params (zero `permissions.*`, zero `experimentalApi`, zero `~/.codex/config.toml` mutation);
 //   2. The programmatic ServerRequest approval evaluator (`evaluateApproval`);
 //   3. The synchronized SESSION POLICY header placed at the top of every turn's prompt.
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { canonicalPath, isInside } from "./paths.mjs";
 
 export const LEVELS = ["read", "write", "auto"];
@@ -166,20 +166,21 @@ function escapeRe(s) {
 }
 
 function buildCommandMatchers(commands) {
+  const prefix = `(?:(?:"[^"\\r\\n]*[\\\\/]|'[^'\\r\\n]*[\\\\/]|[^\\s"'&|;\\r\\n]*[\\\\/])|["'])?`;
   return commands.map((cmd) => {
     const parts = cmd.trim().split(/\s+/);
     let body;
     if (parts[0] === "git" && parts.length === 2) {
       // Allow common global git options between `git` and the subcommand (e.g. `git -C dir commit`).
-      body = `git${BIN_EXT}(?:\\s+(?:-[Cc]\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--no-pager|--no-optional-locks|-c\\s+\\S+))*\\s+${escapeRe(parts[1])}`;
+      body = `git${BIN_EXT}["']?(?:\\s+(?:-[Cc]\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--no-pager|--no-optional-locks|-c\\s+\\S+))*\\s+${escapeRe(parts[1])}`;
     } else if (parts.length === 1) {
-      body = `${escapeRe(parts[0])}${BIN_EXT}`;
+      body = `${escapeRe(parts[0])}${BIN_EXT}["']?`;
     } else {
-      body = `${escapeRe(parts[0])}${BIN_EXT}\\s+${parts.slice(1).map(escapeRe).join("\\s+")}`;
+      body = `${escapeRe(parts[0])}${BIN_EXT}["']?\\s+${parts.slice(1).map(escapeRe).join("\\s+")}`;
     }
     return {
       cmd,
-      re: new RegExp(`(?:^|[;&|\\r\\n]|&&|\\|\\|)\\s*(?:["']?[^\\s"'\\\\/]+[\\\\/])?${body}(?:[\\s;&|\\r\\n"']|$)`, "i"),
+      re: new RegExp(`(?:^|[;&|\\r\\n]|&&|\\|\\|)\\s*${prefix}${body}(?:[\\s;&|\\r\\n"']|$)`, "i"),
     };
   });
 }
@@ -190,10 +191,11 @@ function buildCommandMatchers(commands) {
  */
 export function extractInnerCommand(raw) {
   const s = String(raw ?? "").trim();
-  const m =
-    /^(?:["']?[^"'\s]*(?:powershell|pwsh|cmd|bash|sh|zsh|dash|ksh)(?:\.exe)?["']?)\s+(?:(?:-\w+(?:\s+(?!-)\S+)?|\/[a-z])\s+)*(?:-Command|-[a-zA-Z]*c[a-zA-Z]*|\/[ck])\s+([\s\S]+)$/i.exec(
-      s,
-    );
+  const shellBin = `(?:powershell|pwsh|cmd|bash|sh|zsh|dash|ksh)(?:\\.exe)?`;
+  const m = new RegExp(
+    `^(?:"[^"\\r\\n]*${shellBin}"|'[^'\\r\\n]*${shellBin}'|[^\\s"']*${shellBin})\\s+(?:(?:-\\w+(?:\\s+(?!-)\\S+)?|\\/[a-z])\\s+)*(?:-Command|-[a-zA-Z]*c[a-zA-Z]*|\\/[ck])\\s+([\\s\\S]+)$`,
+    "i",
+  ).exec(s);
   if (!m) return s;
   let inner = m[1].trim();
   if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
@@ -217,18 +219,23 @@ export function matchBlockedCommand(command, blockedCommands) {
   return null;
 }
 
-function hitsDotGit(targetPath, dotGit) {
+function hitsDotGit(targetPath, dotGit, root = null) {
   if (!targetPath || !dotGit) return false;
   const canon = canonicalPath(targetPath);
-  return isInside(dotGit, canon) || isInside(canon, dotGit);
+  if (isInside(dotGit, canon)) return true;
+  if (root && isInside(root, canon)) {
+    const rel = relative(root, canon);
+    if (rel && rel.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git")) return true;
+  }
+  return false;
 }
 
-function commandActionsTargetDotGit(actions, cwd, dotGit) {
+function commandActionsTargetDotGit(actions, cwd, dotGit, root = null) {
   if (!Array.isArray(actions) || !dotGit) return null;
   for (const a of actions) {
     if (a?.path) {
       const abs = resolve(cwd, a.path);
-      if (hitsDotGit(abs, dotGit)) return { action: a.type || "access", path: abs };
+      if (hitsDotGit(abs, dotGit, root)) return { action: a.type || "access", path: abs };
     }
   }
   return null;
@@ -283,7 +290,7 @@ export function evaluateApproval(method, params = {}, guard) {
       if (grantRoot && !isInside(guard.root, grantRoot)) {
         return deny("file_change", grantRoot, "writes outside the workspace are blocked at the write level");
       }
-      if (grantRoot && hitsDotGit(grantRoot, guard.dotGit)) {
+      if (grantRoot && hitsDotGit(grantRoot, guard.dotGit, guard.root)) {
         return deny("file_change", grantRoot, "writing inside .git is blocked at the write level");
       }
     }
@@ -312,7 +319,7 @@ export function evaluateApproval(method, params = {}, guard) {
       if (!isInside(guard.root, cwd)) {
         return deny("command", label, "running commands outside the workspace is blocked at the write level");
       }
-      const gitHit = commandActionsTargetDotGit(params.commandActions, cwd, guard.dotGit);
+      const gitHit = commandActionsTargetDotGit(params.commandActions, cwd, guard.dotGit, guard.root);
       if (gitHit && gitHit.action !== "read" && gitHit.action !== "listFiles") {
         return deny("command", label, "modifying .git is blocked at the write level");
       }

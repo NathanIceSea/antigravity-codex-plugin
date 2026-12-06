@@ -21,7 +21,6 @@ import {
 import { currentBootId, loadBootId, readProcessStartId } from "./process-identity.mjs";
 
 export const JOB_ID_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
-export const KEEP_JOBS = 50;
 export const HEARTBEAT_MS = 5000;
 export const STALE_MS = 30000;
 
@@ -134,8 +133,8 @@ function tryReclaimDeadLock(lockPath, observed, staleMs) {
 }
 
 /** Synchronous critical section. Callers never wait on RPC or acquire another lock here. */
-export function withLock(lockPath, fn, { timeoutMs = 10000, staleMs = 30000 } = {}) {
-  ensureDir(dirname(lockPath));
+export function withLock(lockPath, fn, { timeoutMs = 10000, staleMs = 30000, createDir = true } = {}) {
+  if (createDir) ensureDir(dirname(lockPath));
   const token = randomBytes(12).toString("hex");
   const deadline = performance.now() + timeoutMs;
   for (;;) {
@@ -143,6 +142,7 @@ export function withLock(lockPath, fn, { timeoutMs = 10000, staleMs = 30000 } = 
       writeExclusiveTokenFile(lockPath, { pid: process.pid, token, at: Date.now() });
       break;
     } catch (error) {
+      if (!createDir && error.code === "ENOENT") return null;
       if (!["EEXIST", "EPERM", "EISDIR", "EACCES"].includes(error.code)) throw error;
       const info = readLockInfo(lockPath);
       const dead = reclaimable(info, staleMs);
@@ -198,6 +198,7 @@ export function findJobById(id, { workspace = null } = {}) {
 
 export function updateJob(root, id, patch, { from = null, timeoutMs } = {}) {
   const paths = jobPaths(root, id);
+  if (!existsSync(paths.dir)) return null;
   return withLock(paths.lock, () => {
     const cur = readJson(paths.meta, null);
     if (!cur) return null;
@@ -205,9 +206,9 @@ export function updateJob(root, id, patch, { from = null, timeoutMs } = {}) {
     const p = typeof patch === "function" ? patch(cur) : patch;
     if (!p) return null;
     const next = { ...cur, ...p, updatedAt: new Date().toISOString() };
-    writeJson(paths.meta, next);
+    writeJson(paths.meta, next, { createDir: false });
     return next;
-  }, { timeoutMs });
+  }, { timeoutMs, createDir: false });
 }
 
 /** queued -> running for exactly one owner, recording initial heartbeat atomically. */
@@ -300,9 +301,9 @@ export function finishJob(root, id, ownerNonce, patch, { stagedOutputPath = null
         updatedAt: nowIso,
       };
       delete next.stalledAt;
-      writeJson(paths.meta, next);
+      writeJson(paths.meta, next, { createDir: false });
       return next;
-    });
+    }, { createDir: false });
   } finally {
     if (!committed && discardUnpublished) {
       try { unlinkSync(stagedOutputPath); } catch {}
@@ -320,10 +321,12 @@ export function jobOutputPath(root, job) {
 
 export function beat(root, id, ownerNonce = readJob(root, id)?.owner?.nonce) {
   if (!ownerNonce) return;
+  const paths = jobPaths(root, id);
+  if (!existsSync(paths.dir)) return;
   try {
-    writeJson(jobPaths(root, id).heartbeat, {
+    writeJson(paths.heartbeat, {
       version: 1, ownerNonce, uptimeSec: uptime(), bootId: currentBootId(), at: new Date().toISOString(),
-    });
+    }, { createDir: false });
   } catch {}
 }
 
@@ -458,7 +461,22 @@ export async function reconcileJobAsync(root, job, options = {}) {
 }
 
 export function appendLog(root, id, line) {
-  try { appendFileSync(jobPaths(root, id).log, `[${new Date().toISOString()}] ${line}\n`, { encoding: "utf8", mode: 0o600 }); } catch {}
+  const paths = jobPaths(root, id);
+  if (!existsSync(paths.dir)) return;
+  try { appendFileSync(paths.log, `[${new Date().toISOString()}] ${line}\n`, { encoding: "utf8", mode: 0o600 }); } catch {}
+}
+
+/** Write ledger acknowledgement only if the job directory still exists (never recreates purged jobs). */
+export function writeJobLedgerAck(root, id, opId) {
+  const paths = jobPaths(root, id);
+  if (!existsSync(paths.dir)) return false;
+  try {
+    writeJson(paths.ledgerAck, { opId }, { createDir: false });
+    return true;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 export function listJobs(root) {
@@ -518,38 +536,115 @@ export function jobLedgerAcknowledged(job) {
 export function isActive(job) { return Boolean(job && ACTIVE.has(job.status)); }
 export function isTerminal(job) { return Boolean(job && TERMINAL.has(job.status)); }
 
-/**
- * Keep the newest KEEP_JOBS finished jobs per workspace; active (`queued`/`running`/`stalled`)
- * and protected (e.g. unsynced ledger op) jobs are never pruned.
- */
-export function pruneJobs(root, keep = KEEP_JOBS, { isProtected = null } = {}) {
-  let kept = 0;
-  for (const j of listJobs(root)) {
-    if (isActive(j) || !jobLedgerAcknowledged(j) || (isProtected && isProtected(j))) continue;
-    if (kept < keep) { kept++; continue; }
-    try { rmSync(jobPaths(root, j.id).dir, { recursive: true, force: true }); } catch {}
-  }
+export function jobUpdatedIso(job) {
+  return job?.updatedAt || job?.endedAt || job?.createdAt || null;
+}
+
+export function jobUpdatedMs(job) {
+  const ts = Date.parse(jobUpdatedIso(job));
+  return Number.isFinite(ts) ? ts : null;
+}
+
+export function compareJobsNewestFirst(a, b) {
+  const ta = jobUpdatedMs(a);
+  const tb = jobUpdatedMs(b);
+  if (ta != null && tb != null && tb !== ta) return tb - ta;
+  if (tb != null && ta == null) return 1;
+  if (ta != null && tb == null) return -1;
+  return String(b?.id || "").localeCompare(String(a?.id || ""));
 }
 
 /**
- * Newest finished job of this workspace with a live Codex thread. When `hostSession`
+ * Partition every job into one of two disjoint lifecycles without extra persisted state:
+ *   - `thread`: active non-transfer jobs and terminal jobs belonging to a tracked thread;
+ *   - `standalone`: `transfer` handoffs and terminal jobs with no tracked thread (e.g. pre-thread
+ *     failures/cancellations or unattached residuals).
+ */
+export function jobCategory(job, trackedSet = null) {
+  if (!job || job.kind === "transfer") return "standalone";
+  if (isActive(job)) return "thread";
+  const tid = normalizeThreadId(job.threadId);
+  if (!tid) return "standalone";
+  if (trackedSet && !trackedSet.has(tid)) return "standalone";
+  return "thread";
+}
+
+/**
+ * Newest job of this workspace with a Codex thread. When `hostSession`
  * (Antigravity conversationId) is known, only that conversation's jobs count so
  * parallel conversations never accidentally resume each other's threads.
  */
 export function latestThreadJob(root, { hostSession = null, exclude = null } = {}) {
-  const usable = listJobs(root).filter((j) => j.threadId && !j.threadDeleted && (!exclude || !exclude(j)));
+  const usable = listJobs(root).filter((j) => j.threadId && (!exclude || !exclude(j)));
   return (hostSession ? usable.find((j) => j.hostSession === hostSession) : usable[0]) || null;
 }
 
-export function markThreadsDeleted(ids) {
-  const set = new Set(ids.map(normalizeThreadId).filter(Boolean));
-  if (!set.size) return [];
-  const errors = [];
-  for (const j of listAllJobs({ strict: true })) {
-    const tid = normalizeThreadId(j.threadId);
-    if (!set.has(tid) || j.threadDeleted) continue;
-    try { updateJob(j.workspace, j.id, { threadDeleted: true }); }
-    catch (error) { errors.push(j.id + ": " + error.message); }
+/**
+ * Remove one exact, previously snapshotted job directory (`{ workspace, id, threadId }`).
+ * Re-verifies job identity, thread binding, terminal status, and ledger acknowledgement
+ * before deleting, and never re-scans by thread UUID.
+ */
+export function purgeJobDir(entry) {
+  const workspace = entry?.workspace;
+  const id = entry?.id;
+  const threadId = normalizeThreadId(entry?.threadId);
+  if (typeof workspace !== "string" || !workspace || !JOB_ID_RE.test(String(id || "")) || !threadId) {
+    return { status: "failed", error: "Invalid purge target." };
   }
-  return errors;
+  const paths = jobPaths(workspace, id);
+  if (!existsSync(paths.dir)) return { status: "gone" };
+  try {
+    const res = withLock(paths.lock, () => {
+      const { exists, data } = readJsonStrict(paths.meta);
+      if (exists) {
+        if (data?.id !== id || normalizeThreadId(data?.threadId) !== threadId) {
+          return { status: "failed", error: "Job metadata no longer matches the queued purge target." };
+        }
+        if (isActive(data)) return { status: "deferred", reason: "job is still active" };
+        if (!isTerminal(data)) return { status: "failed", error: "Job is not in a terminal state." };
+        if (!jobLedgerAcknowledged(data)) return { status: "deferred", reason: "job ledger operation is not yet acknowledged" };
+      }
+      rmSync(paths.dir, { recursive: true, force: true });
+      if (existsSync(paths.dir)) return { status: "failed", error: "Job directory remained after removal." };
+      return { status: "purged" };
+    }, { createDir: false, timeoutMs: 500 });
+    return res ?? { status: "gone" };
+  } catch (error) {
+    if (/^Timed out waiting for lock\b/.test(error.message)) {
+      return { status: "deferred", reason: "job metadata is locked" };
+    }
+    return { status: "failed", error: error.message };
+  }
+}
+
+/**
+ * Remove one exact terminal standalone job directory (`workspace`, `id`).
+ * Re-verifies job identity, terminal status, and ledger acknowledgement before deleting.
+ */
+export function purgeStandaloneJobDir(workspace, id) {
+  if (typeof workspace !== "string" || !workspace || !JOB_ID_RE.test(String(id || ""))) {
+    return { status: "failed", error: "Invalid job purge target." };
+  }
+  const paths = jobPaths(workspace, id);
+  if (!existsSync(paths.dir)) return { status: "gone" };
+  try {
+    const res = withLock(paths.lock, () => {
+      const { exists, data } = readJsonStrict(paths.meta);
+      if (exists) {
+        if (data?.id !== id) return { status: "failed", error: "Job metadata ID mismatch." };
+        if (isActive(data)) return { status: "deferred", reason: "job is still active" };
+        if (!isTerminal(data)) return { status: "failed", error: "Job is not in a terminal state." };
+        if (!jobLedgerAcknowledged(data)) return { status: "deferred", reason: "job ledger operation is not yet acknowledged" };
+      }
+      rmSync(paths.dir, { recursive: true, force: true });
+      if (existsSync(paths.dir)) return { status: "failed", error: "Job directory remained after removal." };
+      return { status: "purged" };
+    }, { createDir: false, timeoutMs: 500 });
+    return res ?? { status: "gone" };
+  } catch (error) {
+    if (/^Timed out waiting for lock\b/.test(error.message)) {
+      return { status: "deferred", reason: "job metadata is locked" };
+    }
+    return { status: "failed", error: error.message };
+  }
 }

@@ -101,7 +101,7 @@ function isInsideReal(rootDir, realFile) {
 /** Validate an explicit `--source` transcript path: regular .jsonl file inside Antigravity app data (symlinks refused). */
 export function validateSource(src) {
   const full = isAbsolute(src) ? src : resolve(src);
-  if (!full.endsWith(".jsonl")) throw new Error(`Not a .jsonl transcript: ${full}`);
+  if (!full.toLowerCase().endsWith(".jsonl")) throw new Error(`Not a .jsonl transcript: ${full}`);
   let st;
   try { st = lstatSync(full); } catch { throw new Error(`Transcript not found: ${full}`); }
   if (st.isSymbolicLink() || !st.isFile()) throw new Error(`The transcript must be a regular file, not a link: ${full}`);
@@ -139,7 +139,7 @@ export function pickTranscript({ source = null, conversationId = null } = {}) {
   let st = null;
   try { st = lstatSync(hookPath); } catch {}
   if (!st) return { path: null, why: `this conversation's transcript was not found at ${hookPath}` };
-  if (!hookPath.endsWith(".jsonl") || st.isSymbolicLink() || !st.isFile()) {
+  if (!hookPath.toLowerCase().endsWith(".jsonl") || st.isSymbolicLink() || !st.isFile()) {
     return { path: null, why: `${hookPath} is not a regular .jsonl file` };
   }
   return { path: canonicalPath(hookPath), how: "this Antigravity conversation" };

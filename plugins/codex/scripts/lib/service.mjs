@@ -19,10 +19,12 @@ import {
   compareSemver, findCodex, runCodexTurn, sandboxStatus, saveSandboxProbe,
 } from "./codex-runtime.mjs";
 import {
-  HEARTBEAT_MS, JOB_ID_RE, KEEP_JOBS, appendLog, assertJobId, beat, cancelRequested, claimJob,
-  createJob, failQueuedJob, findJobById, finishJob, heartbeatAge, isActive, isTerminal, jobKey, jobOutputPath, jobPaths,
-  latestThreadJob, listAllJobs, listJobs, markThreadsDeleted, pruneJobs, readJob, reconcile,
-  recordJobThread, recordOwnerStartId, reconcileJobAsync, requestCancel, reserveJobId, scanActiveJobsStrict,
+  HEARTBEAT_MS, JOB_ID_RE, appendLog, assertJobId, beat, cancelRequested, claimJob,
+  compareJobsNewestFirst, createJob, failQueuedJob, findJobById, finishJob, heartbeatAge,
+  isActive, isTerminal, jobCategory, jobKey, jobLedgerAcknowledged, jobOutputPath, jobPaths,
+  jobUpdatedIso, jobUpdatedMs, latestThreadJob, listAllJobs, listJobs, purgeStandaloneJobDir,
+  readJob, reconcile, recordJobThread, recordOwnerStartId, reconcileJobAsync, requestCancel,
+  reserveJobId, scanActiveJobsStrict,
 } from "./jobs.mjs";
 import * as ledger from "./ledger.mjs";
 import {
@@ -55,7 +57,7 @@ export const DEFAULT_LEVEL = {
   rescue: "write",
   transfer: "read",
 };
-const CLEANUP_NUDGE_COUNT = 50;
+const STALE_NUDGE_MS = 7 * 86400000;
 const STATUS_WAIT_SEC = 540;
 
 export class UserError extends Error {
@@ -124,18 +126,17 @@ function resolveTargetThread(root, { resume = null, fork = null, hostSession = n
   const raw = isFork ? fork : resume;
 
   if (isFork || typeof raw === "string") {
-    const { ids, errors } = ledger.resolveIds([raw], { allowExternal: true });
+    const { ids, errors } = ledger.resolveIds([raw]);
     if (errors.length) throw new UserError(errors[0]);
     const id = normalizeThreadId(ids[0]);
     const previous = listJobs(root).find((j) => normalizeThreadId(j.threadId) === id) || null;
-    if (previous?.threadDeleted) throw new UserError(`Codex thread ${id} was deleted.`);
     return { threadId: isFork ? null : id, forkFromThreadId: isFork ? id : null, previous };
   }
 
   // Bare --resume: stay inside the current Antigravity conversation when known; never pick handoffs.
   const job = latestThreadJob(root, { hostSession, exclude: (j) => j.kind === "transfer" });
   if (!job && hostSession) {
-    throw new UserError("This Antigravity conversation has no earlier Codex thread to resume. Run without --resume, or find a thread from another conversation with `/codex conversations --workspace` and pass `--resume <id>`.");
+    throw new UserError("This Antigravity conversation has no earlier Codex thread to resume. Run without --resume, or find a thread from another conversation with `/codex conversations --scope workspace` and pass `--resume <id>`.");
   }
   if (!job) throw new UserError("There is no earlier Codex thread in this workspace to resume. Run without --resume.");
   return { threadId: normalizeThreadId(job.threadId), forkFromThreadId: null, previous: job };
@@ -391,8 +392,7 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
         preview: String(preview).replace(/\s+/g, " ").slice(0, 120),
       });
 
-      const createQueued = (externalThread = false) => createJob(root, {
-        externalThread,
+      const createQueued = () => createJob(root, {
         id,
         kind,
         level,
@@ -412,24 +412,20 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
       });
       throwIfAborted(signal);
       if (threadId || forkFromThreadId) {
-        ledger.withLedgerLock(() => {
+        ledger.withSyncedLedgerLock(() => {
           throwIfAborted(signal);
           const selected = resolveTargetThread(root, targetArgs);
           const target = selected.threadId || selected.forkFromThreadId;
           if (target !== (threadId || forkFromThreadId)) throw new UserError("The latest thread changed; retry with the thread ID.");
-          if (ledger.wasDeleted(target)) throw new UserError("Codex thread " + target + " was deleted.");
           const occupied = collectOccupiedThreadsReadOnly().get(target);
           if (occupied && threadId) throw new UserError(occupancyMessage(occupied));
-          const managed = ledger.isTracked(target) || listAllJobs().some((job) =>
-            normalizeThreadId(job.threadId) === target &&
-            (job.ledgerOp?.type === "track" || (isActive(job) && !job.resumedFrom && !job.externalThread && job.kind !== "transfer")));
-          createQueued(!managed);
+          if (!ledger.isTracked(target)) throw new UserError(`No tracked thread has id ${target}.`);
+          createQueued();
         });
       } else {
         createQueued();
       }
       reservedDir = null;
-      try { pruneJobs(root, KEEP_JOBS); } catch {}
 
       const startLine = "[codex] starting " + kind + " · " + modelEffort + " · " + level +
         (threadId ? " · thread " + threadId : "");
@@ -610,9 +606,44 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
     }
     if (r.processExit) notes.push("Codex process exit: " + r.processExit);
     try {
-      const stale = ledger.list().filter((c) => Date.now() - Date.parse(c.lastUsedAt) > 7 * 86400000).length;
-      if (stale >= CLEANUP_NUDGE_COUNT) {
-        notes.push(`${stale} Codex threads created by this plugin are older than a week; run \`/codex cleanup\` to review and remove them`);
+      const nowMs = Date.now();
+      const tracked = ledger.list();
+      const trackedSet = new Set(tracked.map((c) => c.id));
+      let hereThreads = 0;
+      let otherThreads = 0;
+      const activeTid = tid && spec.kind !== "transfer" ? tid : null;
+      for (const c of tracked) {
+        if (activeTid && c.id === activeTid) continue;
+        const ts = Date.parse(c.lastUsedAt);
+        if (Number.isFinite(ts) && nowMs - ts > STALE_NUDGE_MS) {
+          if (c.workspace === root) hereThreads++;
+          else otherThreads++;
+        }
+      }
+      if (hereThreads > 0 && otherThreads > 0) {
+        notes.push(`${hereThreads + otherThreads} tracked Codex thread(s) (${hereThreads} in this workspace, ${otherThreads} in other workspaces) have been inactive for over a week; run \`/codex conversations clean\` (or add \`--scope all\`) to review and remove them`);
+      } else if (hereThreads > 0) {
+        notes.push(`${hereThreads} tracked Codex thread(s) in this workspace have been inactive for over a week; run \`/codex conversations clean\` to review and remove them`);
+      } else if (otherThreads > 0) {
+        notes.push(`${otherThreads} tracked Codex thread(s) in other workspaces have been inactive for over a week; run \`/codex conversations clean --scope all\` to review and remove them`);
+      }
+
+      let hereStandalone = 0;
+      let otherStandalone = 0;
+      for (const j of listAllJobs()) {
+        if (!isTerminal(j) || jobCategory(j, trackedSet) !== "standalone") continue;
+        const ts = jobUpdatedMs(j);
+        if (ts != null && nowMs - ts > STALE_NUDGE_MS) {
+          if (j.workspace === root) hereStandalone++;
+          else otherStandalone++;
+        }
+      }
+      if (hereStandalone > 0 && otherStandalone > 0) {
+        notes.push(`${hereStandalone + otherStandalone} standalone Codex job(s) (${hereStandalone} in this workspace, ${otherStandalone} in other workspaces) are older than a week; run \`/codex jobs clean\` (or add \`--scope all\`) to review and remove them`);
+      } else if (hereStandalone > 0) {
+        notes.push(`${hereStandalone} standalone Codex job(s) in this workspace are older than a week; run \`/codex jobs clean\` to review and remove them`);
+      } else if (otherStandalone > 0) {
+        notes.push(`${otherStandalone} standalone Codex job(s) in other workspaces are older than a week; run \`/codex jobs clean --scope all\` to review and remove them`);
       }
     } catch {}
 
@@ -666,7 +697,6 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
     const ledgerOp = (tid && spec.kind !== "transfer")
       ? {
           opId: "job:" + jobKey(root, id) + ":" + nonce,
-          external: Boolean(readJob(root, id)?.externalThread),
           type: (!spec.threadId || spec.forkFromThreadId) ? "track" : "touch",
           threadId: tid,
           workspace: root,
@@ -709,7 +739,7 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
     }, { stagedOutputPath: stagedOut });
 
     if (finalJob?.ledgerOp) {
-      try { syncPendingLedger(); } catch (e) { log(`ledger sync deferred: ${e.message}`); }
+      try { syncPendingLedger({ drainPurges: false }); } catch (e) { log(`ledger sync deferred: ${e.message}`); }
     }
     log(`end ${finalJob ? finalJob.status : "unrecorded"}`);
     const recorded = finalJob || readJob(root, id);
@@ -742,15 +772,24 @@ export function resolveJobRecord(cwd, id = null, { activeOnly = false } = {}) {
   const root = cwd ? resolveWorkspaceRoot(cwd) : null;
   if (id) {
     assertJobId(id);
-    let job = findJobById(id, { workspace: root });
+    let job;
+    try {
+      job = findJobById(id, { workspace: root });
+    } catch (error) {
+      throw new UserError(error.message);
+    }
     if (!job) {
       throw new UserError(root ? `No job ${id} found in workspace ${root}.` : `No job ${id} found.`);
     }
-    job = reconcile(job.workspace, job);
-    return { root: job.workspace, job };
+    const jobRoot = job.workspace;
+    job = reconcile(jobRoot, job);
+    if (!job) {
+      throw new UserError(root ? `No job ${id} found in workspace ${root}.` : `No job ${id} found.`);
+    }
+    return { root: jobRoot, job };
   }
   const ws = root || resolveWorkspaceRoot(process.cwd());
-  const jobs = listJobs(ws).map((j) => reconcile(ws, j));
+  const jobs = listJobs(ws).map((j) => reconcile(ws, j)).filter(Boolean);
   const hit = activeOnly ? jobs.find(isActive) : jobs[0];
   if (!hit) {
     throw new UserError(activeOnly ? "No active Codex jobs in this workspace." : "No Codex jobs in this workspace yet.");
@@ -1101,15 +1140,27 @@ export function throwIfAborted(signal) {
   if (signal?.aborted) throw Object.assign(new Error("Tool call cancelled."), { code: "ABORT_ERR" });
 }
 
-export async function statusCommand({ cwd = null, id = null, wait = false, lines, state, maxWaitSec, signal = null } = {}) {
+export async function statusCommand({
+  cwd = null, id = null, wait = false, lines, state, category, threadId, scope, maxWaitSec, signal = null,
+} = {}) {
   throwIfAborted(signal);
   if (id != null && (typeof id !== "string" || !JOB_ID_RE.test(id))) throw new ArgError("Invalid jobId.");
-  if (id != null && (lines !== undefined || state !== undefined)) throw new ArgError("state and lines apply only when jobId is omitted.");
+  if (id != null && (lines !== undefined || state !== undefined || category !== undefined || threadId !== undefined || scope !== undefined)) {
+    throw new ArgError("state, category, threadId, scope, and lines apply only when jobId is omitted.");
+  }
   if (id == null && wait) throw new ArgError("wait requires a jobId.");
   if (maxWaitSec !== undefined && (!wait || id == null || !Number.isSafeInteger(maxWaitSec) || maxWaitSec < 1 || maxWaitSec > MAX_TIMEOUT_SEC)) {
     throw new ArgError("maxWaitSec requires wait and a jobId, and must be between 1 and " + MAX_TIMEOUT_SEC + ".");
   }
   if (state !== undefined && !["all", "active", "finished"].includes(state)) throw new ArgError("state must be all, active, or finished.");
+  if (category !== undefined && !["all", "thread", "standalone"].includes(category)) {
+    throw new ArgError("category must be all, thread, or standalone.");
+  }
+  if (scope !== undefined && !["workspace", "all"].includes(scope)) throw new ArgError("scope must be workspace or all.");
+  if (threadId !== undefined) {
+    if (!isThreadId(threadId)) throw new ArgError("threadId must be a full thread UUID.");
+    if (category === "standalone") throw new ArgError("threadId cannot be combined with category=standalone.");
+  }
   if (lines !== undefined && (!Number.isSafeInteger(lines) || lines < 1)) throw new ArgError("lines must be a positive integer.");
   if (id != null) {
     const record = resolveJobRecord(cwd, id);
@@ -1148,32 +1199,61 @@ export async function statusCommand({ cwd = null, id = null, wait = false, lines
     out.push("latest: " + latest + (wait ? " (still active after waiting)" : ""));
     return { job, text: out.join("\n"), data };
   }
-  const ws = resolveWorkspaceRoot(cwd || process.cwd());
-  const jobs = [];
-  for (const stored of listJobs(ws)) {
+
+  try { syncPendingLedger({ drainPurges: false }); } catch {}
+  const normalizedThread = threadId ? threadId.toLowerCase() : null;
+  const effectiveScope = scope ?? (normalizedThread ? "all" : "workspace");
+  const effectiveState = state ?? "all";
+  const effectiveCategory = category ?? "all";
+  const ws = effectiveScope === "all"
+    ? (cwd ? resolveWorkspaceRoot(cwd) : null)
+    : resolveWorkspaceRoot(cwd || process.cwd());
+  const rawJobs = effectiveScope === "all" ? listAllJobs() : listJobs(ws);
+  const trackedSet = new Set(ledger.list().map((c) => c.id));
+  const matched = [];
+  for (const stored of rawJobs) {
     throwIfAborted(signal);
-    const job = await reconcileJobAsync(ws, stored);
-    if (state === "finished" ? isTerminal(job) : state === "active" ? isActive(job) : Boolean(job)) {
-      jobs.push(job);
-      if (jobs.length >= (lines ?? 10)) break;
-    }
+    if (normalizedThread && normalizeThreadId(stored.threadId) !== normalizedThread) continue;
+    const job = isActive(stored) ? await reconcileJobAsync(stored.workspace, stored) : stored;
+    if (!job) continue;
+    if (effectiveState === "finished" && !isTerminal(job)) continue;
+    if (effectiveState === "active" && !isActive(job)) continue;
+    const cat = jobCategory(job, trackedSet);
+    if (effectiveCategory !== "all" && cat !== effectiveCategory) continue;
+    matched.push({ job, category: cat });
   }
   throwIfAborted(signal);
+  matched.sort((a, b) => compareJobsNewestFirst(a.job, b.job));
+  const sliced = matched.slice(0, lines ?? 10);
+  const jobs = sliced.map((entry) => entry.job);
   const rows = [];
-  const data = { jobs: jobs.map((j) => ({
-    jobId: j.id, kind: j.kind ?? null, level: j.level ?? null, status: j.status, terminal: isTerminal(j),
-    elapsed: formatElapsed(j), threadId: j.threadId ?? null, outputBytes: j.outputBytes ?? null,
-    changesCount: j.changesCount ?? null, reviewSummary: j.reviewSummary ?? null, preview: j.preview || "",
-  })) };
-  for (const [index, j] of jobs.entries()) {
-    const note = j.status === "stalled"
-      ? (j.cancelRequested ? " [stalled: cancel unconfirmed]" : " [stalled: no recent heartbeat]")
-      : j.treeKillUnconfirmed ? " [exit unconfirmed]" : "";
+  const data = {
+    scope: effectiveScope,
+    totalMatched: matched.length,
+    jobs: sliced.map(({ job: j, category: cat }) => ({
+      jobId: j.id, kind: j.kind ?? null, level: j.level ?? null, status: j.status, category: cat,
+      terminal: isTerminal(j), elapsed: formatElapsed(j), updatedAt: jobUpdatedIso(j),
+      workspace: j.workspace ?? null, threadId: j.threadId ?? null, outputBytes: j.outputBytes ?? null,
+      changesCount: j.changesCount ?? null, reviewSummary: j.reviewSummary ?? null, preview: j.preview || "",
+    })),
+  };
+  for (const [index, { job: j, category: cat }] of sliced.entries()) {
+    const tags = [
+      cat === "standalone" ? "standalone" : null,
+      j.status === "stalled"
+        ? (j.cancelRequested ? "stalled: cancel unconfirmed" : "stalled: no recent heartbeat")
+        : j.treeKillUnconfirmed ? "exit unconfirmed" : null,
+      effectiveScope === "all" && j.workspace ? j.workspace : null,
+    ].filter(Boolean);
+    const suffix = tags.length ? " [" + tags.join(", ") + "]" : "";
     rows.push([j.id, String(j.kind || "").padEnd(18), String(j.level || "").padEnd(5), String(j.status || "").padEnd(9),
-      data.jobs[index].elapsed.padStart(7), (j.preview || "") + note].join("  "));
-    if (isActive(j)) rows.push("    latest: " + lastLogLine(ws, j.id));
+      data.jobs[index].elapsed.padStart(7), (j.preview || "") + suffix].join("  "));
+    if (isActive(j) && (j.workspace || ws)) rows.push("    latest: " + lastLogLine(j.workspace || ws, j.id));
   }
-  return { jobs, data, text: rows.length ? rows.join("\n") : "No matching Codex jobs in this workspace." };
+  const emptyText = effectiveScope === "all"
+    ? "No matching Codex jobs across workspaces."
+    : "No matching Codex jobs in this workspace.";
+  return { jobs, data, text: rows.length ? rows.join("\n") : emptyText };
 }
 
 export async function cancelCommand({ cwd = null, id = null, all = false, force = false } = {}) {
@@ -1290,7 +1370,12 @@ function formatAge(ms) {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
-function syncPendingLedger() { ledger.syncJobOps(listAllJobs().filter((job) => job.ledgerOp)); }
+function syncPendingLedger({ drainPurges = true } = {}) {
+  ledger.syncJobOps(listAllJobs().filter((job) => job.ledgerOp));
+  if (drainPurges && ledger.hasPendingJobPurges()) {
+    try { ledger.drainPendingJobPurges(); } catch {}
+  }
+}
 
 async function reconcileAllActiveJobs(signal = null, strict = false) {
   for (const job of strict ? scanActiveJobsStrict() : listAllJobs().filter(isActive)) {
@@ -1417,6 +1502,57 @@ async function extendActiveAncestry(exe, cp, byId, occupied, signal) {
   }
 }
 
+function releaseThreadBatch(ids, signal) {
+  const released = [];
+  const skipped = [];
+  const localSyncFailed = [];
+  let purgedJobs = 0;
+
+  for (const id of ids) {
+    throwIfAborted(signal);
+    const commit = ledger.commitThreadRemoval(id, {
+      checkBeforeRemove: (data) => {
+        if (!Object.hasOwn(data.conversations, id)) return "not tracked or already released";
+        try {
+          const occupied = collectOccupiedThreadsReadOnly(true);
+          const job = occupied.get(id);
+          return job ? occupancyMessage(job) : null;
+        } catch (error) {
+          return "could not verify local occupancy: " + error.message;
+        }
+      },
+    });
+    if (commit.skipped) {
+      skipped.push({ id, reason: commit.reason });
+      continue;
+    }
+    const errors = [...commit.errors];
+    const keys = commit.queued.map((e) => jobKey(e.workspace, e.id));
+    if (keys.length) {
+      try {
+        const drained = ledger.drainPendingJobPurges(keys);
+        purgedJobs += drained.purged;
+        for (const err of drained.errors) errors.push(err);
+        if (drained.deferred > 0) {
+          errors.push("jobs: " + drained.deferred + " active job(s) deferred for purge until terminal");
+        }
+      } catch (error) {
+        errors.push("jobs: " + error.message);
+      }
+    }
+    if (errors.length) localSyncFailed.push({ id, outcome: "released", errors, retryable: true });
+    else released.push(id);
+  }
+
+  const lines = [`Released: ${released.length}. Purged jobs: ${purgedJobs}.`];
+  for (const id of released) lines.push("Released: " + id + " (remains saved in Codex)");
+  for (const entry of skipped) lines.push("Skipped: " + entry.id + " (" + entry.reason + ")");
+  for (const entry of localSyncFailed) {
+    lines.push("Local sync failed: " + entry.id + " (released: " + entry.errors.join("; ") + ")");
+  }
+  return { released, skipped, localSyncFailed, purgedJobs, text: lines.join("\n") };
+}
+
 async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
   if (!codexList?.ok || !codexList.complete || !codexList.sourceCoverageComplete) {
     throw new UserError("Refusing to delete: Codex thread listing or source coverage is incomplete.");
@@ -1429,6 +1565,7 @@ async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
   const failed = [];
   const skipped = [];
   const localSyncFailed = [];
+  let purgedJobs = 0;
   let cancelled = false;
 
   for (const id of ids) {
@@ -1436,7 +1573,7 @@ async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
     const beforeDispatch = () => {
       try {
         return ledger.withLedgerLock(() => {
-          if (!ledger.isTracked(id) || ledger.wasDeleted(id)) return "not tracked, released, or already deleted";
+          if (!ledger.isTracked(id)) return "not tracked, released, or already deleted";
           const occupied = collectOccupiedThreadsReadOnly();
           const unverified = [...occupied.keys()].find((tid) => !knownAncestry(tid, byId));
           if (unverified) return "active thread " + unverified + " now has unverified ancestry";
@@ -1465,17 +1602,46 @@ async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
       continue;
     }
     const outcome = result.ok ? "deleted" : "already_absent";
+    const removeIds = [id];
+    const descendants = cascade.get(id) || [];
+    if (descendants.length) {
+      let localJobs = [];
+      try { localJobs = listAllJobs(); } catch {}
+      const localJobThreads = new Set(localJobs.map((j) => normalizeThreadId(j.threadId)).filter(Boolean));
+      for (const descId of descendants) {
+        if (!ledger.isTracked(descId) && !localJobThreads.has(descId)) continue;
+        try {
+          const check = await cp.readThread(exe, descId);
+          if (check?.state === "not_found") removeIds.push(descId);
+        } catch {}
+      }
+    }
+
     const errors = [];
-    try { ledger.remove([id], { recordDeleted: true }); }
-    catch (error) { errors.push("ledger: " + error.message); }
-    try {
-      for (const error of markThreadsDeleted([id])) errors.push("job: " + error);
-    } catch (error) { errors.push("jobs: " + error.message); }
-    if (errors.length) localSyncFailed.push({ id, outcome, errors });
+    for (const targetId of removeIds) {
+      let commit;
+      try { commit = ledger.commitThreadRemoval(targetId); }
+      catch (error) { errors.push("ledger: " + error.message); continue; }
+      for (const err of commit.errors) errors.push(err);
+      const keys = commit.queued.map((e) => jobKey(e.workspace, e.id));
+      if (keys.length) {
+        try {
+          const drained = ledger.drainPendingJobPurges(keys);
+          purgedJobs += drained.purged;
+          for (const err of drained.errors) errors.push(err);
+          if (drained.deferred > 0) {
+            errors.push("jobs: " + drained.deferred + " active job(s) deferred for purge until terminal");
+          }
+        } catch (error) {
+          errors.push("jobs: " + error.message);
+        }
+      }
+    }
+    if (errors.length) localSyncFailed.push({ id, outcome, errors, retryable: true });
     else (result.ok ? deleted : already_absent).push(id);
   }
 
-  const lines = [`Deleted: ${deleted.length}. Already absent: ${already_absent.length}.`];
+  const lines = [`Deleted: ${deleted.length}. Already absent: ${already_absent.length}. Purged jobs: ${purgedJobs}.`];
   for (const id of deleted) lines.push("Deleted: " + id);
   for (const id of already_absent) lines.push("Already absent: " + id);
   for (const entry of skipped) lines.push("Skipped: " + entry.id + " (" + entry.reason + ")");
@@ -1484,13 +1650,17 @@ async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
     lines.push("Local sync failed: " + entry.id + " (" + entry.outcome + ": " + entry.errors.join("; ") + ")");
   }
   if (cancelled) lines.push("Cancelled before dispatching the remaining deletions.");
-  return { deleted, already_absent, skipped, failed, localSyncFailed, cancelled, text: lines.join("\n") };
+  return { deleted, already_absent, skipped, failed, localSyncFailed, purgedJobs, cancelled, text: lines.join("\n") };
 }
 
 function threadRow(thread, occupied) {
   const job = occupied.get(thread.id);
-  const flags = [job?.status === "stalled" ? "stalled" : job?.status,
-    thread.archived ? "archived" : null, thread.continuedOutside ? "continued outside plugin" : null].filter(Boolean);
+  const flags = [
+    job?.status === "stalled" ? "stalled" : job?.status,
+    thread.missing ? "missing in Codex" : null,
+    thread.archived ? "archived" : null,
+    thread.continuedOutside ? "continued outside plugin" : null,
+  ].filter(Boolean);
   const age = Number.isFinite(thread.lastActiveAt) ? formatAge(thread.lastActiveAt) : "activity unknown";
   return "  " + thread.id + "  " + thread.kind + "  " + age + "  " + thread.title +
     (flags.length ? " [" + flags.join(", ") + "]" : "");
@@ -1503,9 +1673,9 @@ function deletionPreview(entries, codexList, { select = () => true, signal }) {
   const skipped = [];
   const rows = [];
   for (const entry of entries) {
-    if (entry.missing || !select(entry)) continue;
+    if (!select(entry)) continue;
     const { id, kind, title, workspace, hostSession, lastActiveAt, activeSource, archived,
-      continuedOutside, parentThreadId } = entry;
+      missing, continuedOutside, parentThreadId } = entry;
     const descendants = cascade.get(id) || [];
     const job = [id, ...descendants].map((tid) => occupied.get(tid)).find(Boolean);
     if (job) {
@@ -1515,29 +1685,76 @@ function deletionPreview(entries, codexList, { select = () => true, signal }) {
     }
     candidates.push({ id, kind, title, workspace, hostSession: hostSession ?? null,
       lastActiveAt: Number.isFinite(lastActiveAt) ? lastActiveAt : null,
-      activeSource, archived, continuedOutside, parentThreadId, descendants });
+      activeSource, archived, missing: Boolean(missing), continuedOutside, parentThreadId, descendants });
     rows.push(threadRow(entry, occupied));
   }
   throwIfAborted(signal);
   const sourceCoverageComplete = Boolean(codexList.sourceCoverageComplete);
   const text = ["Preview: " + candidates.length + " Codex thread(s) selected for review.", ...rows];
   if (!sourceCoverageComplete) text.push("Codex source coverage is incomplete. Deletion is blocked until coverage is complete.");
-  text.push("Codex also deletes spawned subagent descendants. Review the full UUIDs before deletion.");
+  text.push("Codex also deletes spawned subagent descendants, and deletion removes associated plugin jobs and unexported outputs. Review the full UUIDs before deletion.");
   return { candidates, skipped, sourceCoverageComplete, text: text.join("\n") };
 }
 
 export async function conversationsCommand(
-  { cwd = process.cwd(), action = "list", scope = "session", session = null, conversationId = null, ids = [] } = {},
+  { cwd = process.cwd(), action = "list", scope, session = null, conversationId = null, ids, olderThan, all = false } = {},
   { controlPlane = null, signal = null } = {},
 ) {
   throwIfAborted(signal);
-  let targets = null;
-  if (action === "clean" || action === "delete") {
-    if (!Array.isArray(ids) || !ids.length || !Array.from(ids).every(isThreadId)) {
-      throw new ArgError("Provide one or more full thread UUIDs.");
-    }
-    targets = [...new Set(ids.map((id) => id.toLowerCase()))];
+  if (!["list", "show", "release", "clean", "delete"].includes(action)) {
+    throw new ArgError(`Unknown conversations action "${action}". Use list, show, release, clean, or delete.`);
   }
+  const idsProvided = ids !== undefined && ids !== null;
+  if (idsProvided && !Array.isArray(ids)) {
+    throw new ArgError("ids must be an array of full thread UUIDs.");
+  }
+  const idList = idsProvided ? ids : [];
+  const hasIds = idList.length > 0;
+  const hasAgeOpt = olderThan !== undefined && olderThan !== null;
+  let targets = null;
+  let maxAgeMs = null;
+
+  if (action === "list") {
+    if (idsProvided) throw new ArgError("ids apply only to show, release, clean, or delete.");
+    if (all || hasAgeOpt) throw new ArgError("olderThan and all apply only to conversations clean.");
+    if (scope !== undefined && !["session", "workspace", "all"].includes(scope)) {
+      throw new ArgError("scope must be session, workspace, or all.");
+    }
+    if (session != null && scope !== undefined && scope !== "session") {
+      throw new ArgError("session can only be used with scope=session.");
+    }
+    if (session != null && !String(session).trim()) {
+      throw new ArgError("session cannot be empty.");
+    }
+  } else if (action === "clean") {
+    if (session != null) throw new ArgError("session applies only to conversations list.");
+    if (scope !== undefined && !["workspace", "all"].includes(scope)) {
+      throw new ArgError("conversations clean scope must be workspace or all.");
+    }
+    if (idsProvided) {
+      if (scope !== undefined || all || hasAgeOpt) {
+        throw new ArgError("Cannot combine explicit thread UUIDs with scope, olderThan, or all.");
+      }
+      if (!hasIds || !idList.every(isThreadId)) throw new ArgError("Provide one or more full thread UUIDs.");
+      targets = [...new Set(idList.map((id) => id.toLowerCase()))];
+    } else {
+      if (all && hasAgeOpt) throw new ArgError("Choose either --all or --older-than, not both.");
+      const effectiveOlderThan = olderThan ?? "7d";
+      maxAgeMs = all ? 0 : parseDuration(effectiveOlderThan);
+      if (!all && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + effectiveOlderThan);
+    }
+  } else {
+    if (scope !== undefined || session != null || all || hasAgeOpt) {
+      throw new ArgError("scope, session, olderThan, and all do not apply to conversations " + action + ".");
+    }
+    if (action === "release" || action === "delete") {
+      if (!hasIds || !idList.every(isThreadId)) {
+        throw new ArgError("Provide one or more full thread UUIDs.");
+      }
+      targets = [...new Set(idList.map((id) => id.toLowerCase()))];
+    }
+  }
+
   const exe = findCodex();
   const root = resolveWorkspaceRoot(cwd);
   const activeHostSession = session || resolveHostSession(conversationId).id;
@@ -1545,11 +1762,11 @@ export async function conversationsCommand(
   const ownCp = !controlPlane;
 
   try {
-    syncPendingLedger();
+    syncPendingLedger({ drainPurges: action === "release" || action === "delete" });
 
     if (action === "show") {
-      if (ids.length !== 1) throw new UserError("Specify exactly one full thread UUID to inspect.");
-      const { ids: matched, errors } = ledger.resolveIds(ids);
+      if (idList.length !== 1) throw new UserError("Specify exactly one full thread UUID to inspect.");
+      const { ids: matched, errors } = ledger.resolveIds(idList);
       if (errors.length) throw new UserError(errors[0]);
       const entry = ledger.get(matched[0]);
       const lines = [
@@ -1566,14 +1783,11 @@ export async function conversationsCommand(
     }
 
     if (action === "release") {
-      if (!ids.length) throw new UserError("Specify one or more thread ids to release from plugin management.");
-      const { ids: matched, errors } = ledger.resolveIds(ids);
-      if (errors.length) throw new UserError(errors.join("\n"));
-      const n = ledger.remove(matched, { recordRelease: true });
-      return { released: matched, text: `Released ${n} thread(s) from the plugin ledger (they remain saved in Codex): ${matched.join(", ")}` };
+      await reconcileAllActiveJobs(signal, true);
+      return releaseThreadBatch(targets, signal);
     }
 
-    await reconcileAllActiveJobs(signal, Boolean(targets));
+    await reconcileAllActiveJobs(signal, action === "clean" || action === "delete");
     const queriedAt = Date.now();
     const codexList = exe ? await cp.listThreads(exe, { archived: "all", signal }) : null;
     throwIfAborted(signal);
@@ -1584,71 +1798,260 @@ export async function conversationsCommand(
       if (!codexList?.ok || !codexList.complete) {
         throw new UserError("Could not list Codex threads: " + (codexList?.detail || "Codex unavailable or incomplete listing"));
       }
-      const { ids: matched, errors } = ledger.resolveIds(targets);
-      if (errors.length) throw new UserError(errors.join("\n"));
-      const entries = matched.map((id) => ledger.get(id)).filter(Boolean);
+      if (targets) {
+        const { ids: matched, errors } = ledger.resolveIds(targets);
+        if (errors.length) throw new UserError(errors.join("\n"));
+        const entries = matched.map((id) => ledger.get(id)).filter(Boolean);
+        const missing = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
+        const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds: missing });
+        return { ...deletionPreview(annotated, codexList, { signal }), scope: null };
+      }
+      const cleanScope = scope ?? "workspace";
+      const entries = cleanScope === "all" ? ledger.list() : ledger.list({ workspace: root });
       const missing = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
       const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds: missing });
-      ledger.reconcileMissing(annotated, { queriedAt });
-      return deletionPreview(annotated, codexList, { signal });
+      const preview = deletionPreview(annotated, codexList, {
+        select: (entry) => all || entry.missing || (entry.activityKnown && queriedAt - entry.lastActiveAt >= maxAgeMs),
+        signal,
+      });
+      return { ...preview, scope: cleanScope };
     }
 
-    const filter = scope === "all"
+    const effectiveScope = scope ?? "session";
+    const displayScope = effectiveScope === "session" && !activeHostSession ? "workspace" : effectiveScope;
+    const filter = displayScope === "all"
       ? {}
-      : scope === "workspace" || !activeHostSession
+      : displayScope === "workspace"
         ? { workspace: root }
         : { workspace: root, hostSession: activeHostSession };
     const entries = ledger.list(filter);
     const verifiedMissingIds = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
     const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds });
-    if (verifiedMissingIds.size) ledger.reconcileMissing(annotated, { queriedAt });
-    const liveEntries = annotated.filter((c) => !c.missing);
 
-    if (!liveEntries.length) {
-      const hint = scope === "session" && activeHostSession ? " Try `--workspace` or `--all` to widen the view." : "";
-      return { entries: [], text: `No tracked Codex threads in this ${scope}.${hint}` };
+    if (!annotated.length) {
+      const hint = displayScope === "session" ? " Try `--scope workspace` or `--scope all` to widen the view." : "";
+      return { entries: [], text: `No tracked Codex threads in this ${displayScope}.${hint}` };
     }
     const occupied = collectOccupiedThreadsReadOnly(false);
-    const lines = ["Tracked Codex threads (" + scope + ", " + liveEntries.length + "):",
-      ...liveEntries.map((entry) => threadRow(entry, occupied))];
-    if (codexList && (!codexList.ok || !codexList.complete)) {
-      lines.push("", `Note: live Codex thread list was unavailable (${codexList.detail || "incomplete"}); showing plugin ledger timestamps.`);
+    const lines = ["Tracked Codex threads (" + displayScope + ", " + annotated.length + "):",
+      ...annotated.map((entry) => threadRow(entry, occupied))];
+    if (!codexList || !codexList.ok || !codexList.complete) {
+      lines.push("", `Note: live Codex thread list was unavailable (${codexList?.detail || (!exe ? "Codex CLI not found" : "incomplete")}); showing plugin ledger timestamps.`);
     }
-    return { entries: liveEntries, text: lines.join("\n") };
+    return { entries: annotated, text: lines.join("\n") };
   } finally {
     if (ownCp) await cp.close();
   }
 }
 
-export async function cleanupCommand(
-  { cwd = process.cwd(), olderThan = "7d", all = false } = {},
-  { controlPlane = null, signal = null } = {},
+function resolveJobAcrossWorkspaces(id, preferredRoot, allJobs) {
+  const hits = allJobs.filter((j) => j.id === id);
+  if (!hits.length) return { job: null, reason: "not found" };
+  if (hits.length === 1) return { job: hits[0], reason: null };
+  if (preferredRoot) {
+    const scoped = hits.filter((j) => j.workspace === preferredRoot);
+    if (scoped.length === 1) return { job: scoped[0], reason: null };
+  }
+  return { job: null, reason: "job ID exists in multiple workspaces; specify workspace" };
+}
+
+function standaloneJobEligibility(job, trackedMap) {
+  if (isActive(job)) {
+    return { ok: false, reason: "job is still " + job.status + "; wait for it or cancel it first" };
+  }
+  if (!isTerminal(job)) {
+    return { ok: false, reason: "job is not in a terminal state" };
+  }
+  const tid = normalizeThreadId(job.threadId);
+  if (job.kind !== "transfer" && tid && Object.hasOwn(trackedMap, tid)) {
+    return { ok: false, reason: "belongs to tracked thread " + tid + "; use conversations release or delete instead" };
+  }
+  if (!jobLedgerAcknowledged(job)) {
+    return { ok: false, reason: "job ledger operation is not yet acknowledged" };
+  }
+  return { ok: true, reason: null };
+}
+
+function standaloneJobRow(job, { showWorkspace = false, hasTranscript = false } = {}) {
+  const updatedMs = jobUpdatedMs(job);
+  const age = updatedMs != null ? formatAge(updatedMs) : "age unknown";
+  const flags = [
+    hasTranscript ? "has transcript copy" : null,
+    showWorkspace && job.workspace ? job.workspace : null,
+  ].filter(Boolean);
+  return "  " + job.id + "  " + String(job.kind || "job").padEnd(10) + "  " +
+    String(job.status || "").padEnd(9) + "  " + age + "  " + (job.preview || "(no preview)") +
+    (flags.length ? " [" + flags.join(", ") + "]" : "");
+}
+
+export async function jobsCommand(
+  { cwd = null, action, scope, ids, olderThan, all = false } = {},
+  { signal = null } = {},
 ) {
   throwIfAborted(signal);
-  const exe = requireCodex();
-  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
-  try {
-    syncPendingLedger();
-    await reconcileAllActiveJobs(signal, true);
-    const maxAgeMs = all ? 0 : parseDuration(olderThan);
-    if (!all && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + olderThan);
-    const queriedAt = Date.now();
-    const codexList = await cp.listThreads(exe, { archived: "all", signal });
-    throwIfAborted(signal);
-    if (!codexList.ok || !codexList.complete) {
-      throw new UserError("Could not list Codex threads: " + (codexList.detail || "incomplete listing"));
-    }
-    const entries = ledger.list();
-    const missing = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
-    const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds: missing });
-    ledger.reconcileMissing(annotated, { queriedAt });
-    return deletionPreview(annotated, codexList, {
-      select: (entry) => all || (entry.activityKnown && queriedAt - entry.lastActiveAt >= maxAgeMs),
-      signal,
-    });
-  } finally {
-    if (!controlPlane) await cp.close();
+  if (!["clean", "delete"].includes(action)) {
+    throw new ArgError("Specify a jobs action: clean or delete.");
   }
+  const idsProvided = ids !== undefined && ids !== null;
+  if (idsProvided && !Array.isArray(ids)) {
+    throw new ArgError("ids must be an array of job IDs.");
+  }
+  const idList = idsProvided ? ids : [];
+  const hasIds = idList.length > 0;
+  const hasAgeOpt = olderThan !== undefined && olderThan !== null;
+  let targets = null;
+  let maxAgeMs = null;
+
+  if (action === "delete") {
+    if (scope !== undefined || all || hasAgeOpt) {
+      throw new ArgError("scope, olderThan, and all apply only to jobs clean without job IDs.");
+    }
+    if (!hasIds || !idList.every((id) => typeof id === "string" && JOB_ID_RE.test(id))) {
+      throw new ArgError("Provide one or more valid job IDs.");
+    }
+    targets = [...new Set(idList)];
+  } else {
+    if (scope !== undefined && !["workspace", "all"].includes(scope)) {
+      throw new ArgError("scope must be workspace or all.");
+    }
+    if (idsProvided) {
+      if (scope !== undefined || all || hasAgeOpt) {
+        throw new ArgError("Cannot combine explicit job IDs with scope, olderThan, or all.");
+      }
+      if (!hasIds || !idList.every((id) => typeof id === "string" && JOB_ID_RE.test(id))) {
+        throw new ArgError("Provide one or more valid job IDs.");
+      }
+      targets = [...new Set(idList)];
+    } else {
+      if (all && hasAgeOpt) throw new ArgError("Choose either --all or --older-than, not both.");
+      const effectiveOlderThan = olderThan ?? "7d";
+      maxAgeMs = all ? 0 : parseDuration(effectiveOlderThan);
+      if (!all && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + effectiveOlderThan);
+    }
+  }
+
+  const preferredRoot = cwd ? resolveWorkspaceRoot(cwd) : null;
+  const cleanScope = action === "clean" && !targets ? (scope ?? "workspace") : null;
+  const root = cleanScope === "workspace" ? (preferredRoot || resolveWorkspaceRoot(process.cwd())) : preferredRoot;
+
+  if (action === "clean") {
+    syncPendingLedger({ drainPurges: false });
+    await reconcileAllActiveJobs(signal, true);
+    const trackedMap = Object.fromEntries(ledger.list().map((c) => [c.id, c]));
+    const trackedSet = new Set(Object.keys(trackedMap));
+    const candidates = [];
+    const skipped = [];
+    const rows = [];
+    const showWorkspace = Boolean(targets || cleanScope === "all");
+
+    const addCandidate = (job) => {
+      const hasTranscript = existsSync(jobPaths(job.workspace, job.id).transcriptDir);
+      candidates.push({
+        jobId: job.id,
+        kind: job.kind ?? null,
+        status: job.status,
+        category: "standalone",
+        workspace: job.workspace,
+        threadId: job.threadId ?? null,
+        updatedAt: jobUpdatedIso(job),
+        createdAt: job.createdAt ?? null,
+        outputBytes: job.outputBytes ?? null,
+        hasTranscript,
+        preview: job.preview || "",
+      });
+      rows.push(standaloneJobRow(job, { showWorkspace, hasTranscript }));
+    };
+
+    if (targets) {
+      const allJobs = listAllJobs({ strict: true });
+      for (const id of targets) {
+        throwIfAborted(signal);
+        const { job, reason } = resolveJobAcrossWorkspaces(id, preferredRoot, allJobs);
+        if (!job) {
+          skipped.push({ id, reason });
+          rows.push("  " + id + " - skipped. " + reason);
+          continue;
+        }
+        const elig = standaloneJobEligibility(job, trackedMap);
+        if (!elig.ok) {
+          const hasTranscript = existsSync(jobPaths(job.workspace, job.id).transcriptDir);
+          skipped.push({ id, reason: elig.reason });
+          rows.push(standaloneJobRow(job, { showWorkspace, hasTranscript }) + " - skipped. " + elig.reason);
+          continue;
+        }
+        addCandidate(job);
+      }
+    } else {
+      const nowMs = Date.now();
+      const raw = (cleanScope === "all" ? listAllJobs({ strict: true }) : listJobs(root)).sort(compareJobsNewestFirst);
+      for (const job of raw) {
+        throwIfAborted(signal);
+        if (jobCategory(job, trackedSet) !== "standalone") continue;
+        const updatedMs = jobUpdatedMs(job);
+        if (!all && (updatedMs == null || nowMs - updatedMs < maxAgeMs)) continue;
+        const elig = standaloneJobEligibility(job, trackedMap);
+        if (!elig.ok) {
+          const hasTranscript = existsSync(jobPaths(job.workspace, job.id).transcriptDir);
+          skipped.push({ id: job.id, reason: elig.reason });
+          rows.push(standaloneJobRow(job, { showWorkspace, hasTranscript }) + " - skipped. " + elig.reason);
+          continue;
+        }
+        addCandidate(job);
+      }
+    }
+    throwIfAborted(signal);
+    const text = [
+      "Preview: " + candidates.length + " standalone Codex job(s) selected for review.",
+      ...rows,
+      "Deletion removes each selected job directory, log, unexported output, and any transfer transcript copy (Codex threads remain in Codex). Review the job IDs before deletion.",
+    ].join("\n");
+    return { candidates, skipped, scope: cleanScope, text };
+  }
+
+  // action === "delete"
+  syncPendingLedger({ drainPurges: false });
+  await reconcileAllActiveJobs(signal, true);
+  const deleted = [];
+  const skipped = [];
+  const failed = [];
+
+  for (const id of targets) {
+    throwIfAborted(signal);
+    const check = ledger.withSyncedLedgerLock((data) => {
+      let allJobs;
+      try { allJobs = listAllJobs({ strict: true }); }
+      catch (error) { return { error: "jobs: " + error.message }; }
+      const { job, reason } = resolveJobAcrossWorkspaces(id, preferredRoot, allJobs);
+      if (!job) return { skip: reason };
+      const elig = standaloneJobEligibility(job, data.conversations);
+      if (!elig.ok) return { skip: elig.reason };
+      return { target: { workspace: job.workspace, id: job.id } };
+    });
+    if (check.error) {
+      failed.push({ id, error: check.error });
+      continue;
+    }
+    if (check.skip) {
+      skipped.push({ id, reason: check.skip });
+      continue;
+    }
+    const res = purgeStandaloneJobDir(check.target.workspace, check.target.id);
+    if (res.status === "purged" || res.status === "gone") {
+      try { ledger.clearPendingJobPurge(check.target.workspace, check.target.id); } catch {}
+      deleted.push(id);
+    } else if (res.status === "deferred") {
+      skipped.push({ id, reason: res.reason });
+    } else {
+      failed.push({ id, error: res.error });
+    }
+  }
+  try { ledger.drainPendingJobPurges(); } catch {}
+
+  const lines = [`Deleted: ${deleted.length}.`];
+  for (const id of deleted) lines.push("Deleted: " + id);
+  for (const entry of skipped) lines.push("Skipped: " + entry.id + " (" + entry.reason + ")");
+  for (const entry of failed) lines.push("Failed: " + entry.id + " (" + entry.error + ")");
+  return { deleted, skipped, failed, text: lines.join("\n") };
 }
 
 export async function setupCommand(

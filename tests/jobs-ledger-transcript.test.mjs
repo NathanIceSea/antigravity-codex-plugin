@@ -1,12 +1,12 @@
 import { uptime } from "node:os";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
-  KEEP_JOBS, claimJob, createJob, finishJob, jobPaths, latestThreadJob,
-  listJobs, pruneJobs, readJob, reconcile, requestCancel, reserveJobId,
+  claimJob, createJob, finishJob, jobCategory, jobPaths, latestThreadJob,
+  listJobs, readJob, reconcile, requestCancel, reserveJobId,
 } from "../plugins/codex/scripts/lib/jobs.mjs";
 import * as ledger from "../plugins/codex/scripts/lib/ledger.mjs";
 import { pickTranscript, readHostSession, recordHostSession, validateSource } from "../plugins/codex/scripts/lib/transcript.mjs";
@@ -50,20 +50,19 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
       writeFileSync(jobPaths(root, idStale).heartbeat, "");
       assert.equal(reconcile(root, readJob(root, idStale), { nowUptime: uptime() + 61 })?.status, "failed");
 
-      // Prune keeps newest KEEP_JOBS finished jobs and never deletes active ones
+      // Job lifecycle categorization partitions jobs cleanly into `thread` vs `standalone`
       const activeId = reserveJobId(root);
       createJob(root, { id: activeId, kind: "ask", level: "read" });
       claimJob(root, activeId, { pid: 105, nonce: "live" });
-      for (let i = 0; i < KEEP_JOBS + 4; i++) {
-        const jid = reserveJobId(root);
-        createJob(root, { id: jid, kind: "ask", level: "read", createdAt: new Date(Date.now() - (i + 1) * 1000).toISOString() });
-        claimJob(root, jid, { pid: 200, nonce: `nx-${i}` });
-        finishJob(root, jid, `nx-${i}`, { status: "done" });
-      }
-      pruneJobs(root, KEEP_JOBS);
-      const remaining = listJobs(root);
-      assert.ok(remaining.some((j) => j.id === activeId), "active job must never be pruned");
-      assert.equal(remaining.filter((j) => j.status !== "running" && j.status !== "queued").length, KEEP_JOBS);
+      const trackedSet = new Set(["11111111-1111-1111-1111-111111111111"]);
+      assert.equal(jobCategory(readJob(root, activeId), trackedSet), "thread");
+      assert.equal(jobCategory(readJob(root, id1), trackedSet), "thread");
+      assert.equal(jobCategory(readJob(root, idStale), trackedSet), "standalone");
+      const transferId = reserveJobId(root);
+      createJob(root, { id: transferId, kind: "transfer", level: "read" });
+      claimJob(root, transferId, { pid: 106, nonce: "tr" });
+      finishJob(root, transferId, "tr", { status: "done", threadId: "44444444-4444-4444-8444-444444444444" });
+      assert.equal(jobCategory(readJob(root, transferId), trackedSet), "standalone");
     } finally {
       if (prevHome === undefined) delete process.env.AGY_CODEX_HOME;
       else process.env.AGY_CODEX_HOME = prevHome;
@@ -71,44 +70,63 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
     }
   });
 
-  it("never drops ledger entries from an incomplete upstream list", () => {
+  it("marks verified missing entries without mutating the ledger, guards NaN timestamps, and restricts resolveIds to tracked threads", () => {
     const tmp = makeTempDir();
     const prevHome = process.env.AGY_CODEX_HOME;
     process.env.AGY_CODEX_HOME = join(tmp, "data");
     try {
       const old = new Date(Date.now() - 86400000).toISOString();
-      ledger.track({ id: "aaaaaaaa-1111-1111-1111-111111111111", workspace: "/ws", kind: "ask", at: old });
-      ledger.track({ id: "bbbbbbbb-2222-2222-2222-222222222222", workspace: "/ws", kind: "plan", at: old });
+      const idA = "aaaaaaaa-1111-1111-1111-111111111111";
+      const idB = "bbbbbbbb-2222-2222-2222-222222222222";
+      ledger.track({ id: idA, workspace: "/ws", kind: "ask", at: old });
+      ledger.track({ id: idB, workspace: "/ws", kind: "plan", at: old });
+
+      // Legacy tombstone fields on disk are ignored cleanly and not written back.
+      const ledgerFile = join(tmp, "data", "conversations.json");
+      const raw = JSON.parse(readFileSync(ledgerFile, "utf8"));
+      raw.released = { "ffffffff-0000-4000-8000-000000000000": old };
+      raw.deletedThreads = { "eeeeeeee-0000-4000-8000-000000000000": old };
+      writeFileSync(ledgerFile, JSON.stringify(raw, null, 2));
 
       // Incomplete list must NOT mark any entry missing
-      const partialList = { ok: true, complete: false, map: new Map([["aaaaaaaa-1111-1111-1111-111111111111", { updatedAtMs: Date.now() }]]) };
+      const partialList = { ok: true, complete: false, map: new Map([[idA, { updatedAtMs: Date.now() }]]) };
       const annPartial = ledger.annotate(ledger.list(), partialList, { queriedAt: Date.now() });
       assert.equal(annPartial.some((c) => c.missing), false);
-      assert.equal(ledger.reconcileMissing(annPartial, { queriedAt: Date.now() }), 0);
 
-      // Complete list WITHOUT per-ID thread/read verification must NOT drop absent entries
-      const fullList = { ok: true, complete: true, map: new Map([["aaaaaaaa-1111-1111-1111-111111111111", { updatedAtMs: Date.now() }]]) };
+      // Complete list WITHOUT per-ID thread/read verification must NOT mark absent entries missing
+      const fullList = { ok: true, complete: true, map: new Map([[idA, { updatedAtMs: Date.now() }]]) };
       const annUnverified = ledger.annotate(ledger.list(), fullList, { queriedAt: Date.now() });
       assert.equal(annUnverified.some((c) => c.missing), false);
-      assert.equal(ledger.reconcileMissing(annUnverified, { queriedAt: Date.now() }), 0);
 
-      // Individually thread/read-verified missing entry IS marked missing and dropped
+      // Individually thread/read-verified missing entry is marked missing WITHOUT mutating the ledger
       const annFull = ledger.annotate(ledger.list(), fullList, {
         queriedAt: Date.now(),
-        verifiedMissingIds: new Set(["bbbbbbbb-2222-2222-2222-222222222222"]),
+        verifiedMissingIds: new Set([idB]),
       });
-      assert.equal(ledger.reconcileMissing(annFull, { queriedAt: Date.now() }), 1);
-      assert.equal(ledger.list().length, 1);
+      assert.equal(annFull.find((c) => c.id === idB).missing, true);
+      assert.equal(ledger.list().length, 2, "read-only annotation must never drop entries");
 
+      // Non-finite plugin lastUsedAt must not produce NaN and swallow a valid codex updatedAtMs
+      const codexNow = Date.now() - 1000;
+      const annBadTime = ledger.annotate(
+        [{ id: idA, workspace: "/ws", kind: "ask", createdAt: old, lastUsedAt: null }],
+        { ok: true, complete: true, map: new Map([[idA, { updatedAtMs: codexNow }]]) },
+        { queriedAt: Date.now() },
+      );
+      assert.equal(annBadTime[0].lastActiveAt, codexNow);
+      assert.equal(annBadTime[0].continuedOutside, false);
 
       const uuid = "deadbeef-1111-4111-8111-111111111111";
       const external = "cccccccc-3333-4333-8333-333333333333";
       ledger.track({ id: uuid, workspace: "/ws-a", kind: "ask", at: old });
+      const persisted = JSON.parse(readFileSync(ledgerFile, "utf8"));
+      assert.equal(persisted.released, undefined);
+      assert.equal(persisted.deletedThreads, undefined);
+
       assert.deepEqual(ledger.resolveIds([uuid.toUpperCase(), uuid]).ids, [uuid]);
       for (const bad of ["deadbe", "deadbeef", "deadbeef1", "20261205-030743-bktl", "deadbeef-1111"]) {
-        assert.match(ledger.resolveIds([bad], { allowExternal: true }).errors[0], /Use a full UUID/);
+        assert.match(ledger.resolveIds([bad]).errors[0], /Use a full UUID/);
       }
-      assert.deepEqual(ledger.resolveIds([external], { allowExternal: true }).ids, [external]);
       assert.match(ledger.resolveIds([external]).errors[0], /No tracked thread has id/);
     } finally {
       if (prevHome === undefined) delete process.env.AGY_CODEX_HOME;

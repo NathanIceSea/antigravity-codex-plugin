@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { buildCodexConfig } from "../plugins/codex/scripts/lib/access.mjs";
 import { ArgError, MAX_TIMEOUT_SEC, SPECS, validateRunFlags } from "../plugins/codex/scripts/lib/args.mjs";
 import { ControlPlane, runCodexTurn } from "../plugins/codex/scripts/lib/codex-runtime.mjs";
 import {
-  KEEP_JOBS, beat, claimJob, createJob, finishJob, jobPaths, listJobs,
-  pruneJobs, readJob, reconcile, requestCancel, reserveJobId, withLock,
+  appendLog, beat, claimJob, createJob, finishJob, jobPaths, listJobs, purgeStandaloneJobDir,
+  readJob, reconcile, requestCancel, reserveJobId, updateJob, withLock, writeJobLedgerAck,
 } from "../plugins/codex/scripts/lib/jobs.mjs";
 import * as ledger from "../plugins/codex/scripts/lib/ledger.mjs";
 import { writeTextAtomic } from "../plugins/codex/scripts/lib/paths.mjs";
-import { cleanupCommand, conversationsCommand, prepareRun } from "../plugins/codex/scripts/lib/service.mjs";
+import { conversationsCommand, getJobResult, jobsCommand, prepareRun, statusCommand } from "../plugins/codex/scripts/lib/service.mjs";
 import { WaitServer } from "../plugins/codex/scripts/lib/wait-server.mjs";
 import { FAKE_CODEX, MCP_SERVER, WAIT_CLIENT, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
@@ -107,7 +107,7 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
     }
   });
 
-  it("enforces stalled state, write-once terminal states, owner-staged output, and release tombstones", () => {
+  it("enforces stalled state, write-once terminal states, owner-staged output, and tombstone-free ledger ops", () => {
     const tmp = makeTempDir();
     const prevHome = process.env.AGY_CODEX_HOME;
     process.env.AGY_CODEX_HOME = join(tmp, "data");
@@ -124,16 +124,6 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const stalled = reconcile(root, readJob(root, idLive));
       assert.equal(stalled.status, "stalled");
       assert.ok(stalled.stalledAt);
-
-      // Stalled jobs are NOT pruned
-      for (let i = 0; i < KEEP_JOBS + 3; i++) {
-        const jid = reserveJobId(root);
-        createJob(root, { id: jid, kind: "ask", level: "read", createdAt: new Date(Date.now() - (i + 1) * 1000).toISOString() });
-        claimJob(root, jid, { pid: 99999999, nonce: `nx-${i}` });
-        finishJob(root, jid, `nx-${i}`, { status: "done" });
-      }
-      pruneJobs(root, KEEP_JOBS);
-      assert.ok(listJobs(root).some((j) => j.id === idLive), "stalled job must never be pruned");
 
       // Cancelling a stalled job with a live PID keeps it active (cancelRequested=true)
       const afterCancel = requestCancel(root, idLive);
@@ -171,7 +161,7 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       assert.equal(deadRec.status, "failed");
       assert.equal(deadRec.treeKillUnconfirmed, true);
 
-      // 3. Idempotent ledgerOp replay never resurrects released threads and keeps monotonic lastUsedAt
+      // 3. Idempotent ledgerOp replay keeps monotonic lastUsedAt and touch on untracked threads is a safe no-op
       const tid = "cccccccc-3333-3333-3333-333333333333";
       const t1 = "2026-12-01T10:00:00.000Z";
       const t2 = "2026-12-02T10:00:00.000Z";
@@ -180,11 +170,15 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       // Replaying an older touch op MUST NOT move lastUsedAt backwards
       assert.equal(ledger.applyJobOp({ opId: "job:old", type: "touch", threadId: tid, jobId: "20261201-000000-bbbb", at: t1 }), true);
       assert.equal(ledger.get(tid).lastUsedAt, t2);
-      // Releasing writes a tombstone so an earlier track op with a fresh opId cannot resurrect it
-      ledger.remove([tid], { recordRelease: true });
+      // Removing drops the thread cleanly without writing permanent tombstones, and late touch ops do not resurrect it
+      ledger.remove([tid]);
       assert.equal(ledger.isTracked(tid), false);
-      assert.equal(ledger.applyJobOp({ opId: "job:replay-track", type: "track", threadId: tid, workspace: root, kind: "ask", at: t1 }), false);
+      assert.equal(ledger.applyJobOp({ opId: "job:late-touch", type: "touch", threadId: tid, jobId: "20261203-000000-cccc", at: t2 }), true);
       assert.equal(ledger.isTracked(tid), false);
+      const rawLedger = JSON.parse(readFileSync(join(tmp, "data", "conversations.json"), "utf8"));
+      assert.equal(rawLedger.released, undefined);
+      assert.equal(rawLedger.deletedThreads, undefined);
+      assert.deepEqual(rawLedger.pendingJobPurges, []);
     } finally {
       if (prevHome === undefined) delete process.env.AGY_CODEX_HOME;
       else process.env.AGY_CODEX_HOME = prevHome;
@@ -455,11 +449,15 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const qSub = reserveJobId(repoB);
       createJob(repoB, { id: qSub, kind: "ask", level: "read", threadId: tSubagent });
 
-      const preview1 = await cleanupCommand({ cwd: repoA, all: true }, { controlPlane: cp });
+      const preview1 = await conversationsCommand({ cwd: repoA, action: "clean", scope: "all", all: true }, { controlPlane: cp });
       const candIds1 = preview1.candidates.map((c) => c.id);
       assert.equal(candIds1.includes(tCrossWs), false, "cross-workspace queued job must protect thread");
       assert.equal(candIds1.includes(tParent), false, "active subagent descendant must protect parent thread");
       assert.equal(candIds1.includes(tArchived), true, "idle archived thread qualifies");
+      // Default conversations clean scope is workspace (repoB sees none of repoA's threads)
+      const previewRepoB = await conversationsCommand({ cwd: repoB, action: "clean", all: true }, { controlPlane: cp });
+      assert.equal(previewRepoB.scope, "workspace");
+      assert.equal(previewRepoB.candidates.length, 0);
 
       // Once the subagent job finishes, the preview describes the cascade and deletion removes both threads.
       claimJob(repoB, qSub, { pid: process.pid, nonce: "sub-done" });
@@ -472,11 +470,15 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const stAfterCascade = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
       assert.equal(stAfterCascade.threads[tParent], undefined);
       assert.equal(stAfterCascade.threads[tSubagent], undefined, "cascade subagent descendant deleted");
+      assert.equal(existsSync(jobPaths(repoB, qSub).dir), false, "descendant job dir must be purged on cascade delete");
 
       const boundary = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tArchived] }, { controlPlane: cp });
       assert.equal(boundary.candidates[0].id, tArchived);
       const archivedJob = reserveJobId(repoB);
       createJob(repoB, { id: archivedJob, kind: "ask", threadId: tArchived });
+      const guardedRel = await conversationsCommand({ cwd: repoA, action: "release", ids: [tArchived] });
+      assert.equal(guardedRel.released.length, 0);
+      assert.match(guardedRel.skipped[0].reason, new RegExp(archivedJob));
       const guarded = await conversationsCommand({ cwd: repoA, action: "delete", ids: [tArchived] }, { controlPlane: cp });
       assert.equal(guarded.deleted.length, 0);
       assert.match(guarded.skipped[0].reason, /queued/);
@@ -579,8 +581,118 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     const cancelled = await run([root, local], abort.signal);
     assert.deepEqual(cancelled.deleted, [root]);
     assert.equal(cancelled.cancelled, true);
-    assert.equal(ledger.wasDeleted(root), true);
+    assert.equal(ledger.isTracked(root), false);
     assert.equal(ledger.isTracked(local), true);
+
+    // Release enforces active occupancy (including active fork), purges only target thread jobs,
+    // preserves forked child jobs, and retries deferred/failed purges via pendingJobPurges without recreating deleted dirs.
+    const [relRoot, relChild, relMissing] = [
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222",
+      "33333333-3333-4333-8333-333333333333",
+    ];
+    const oldIso = new Date(Date.now() - 60000).toISOString();
+    for (const id of [relRoot, relChild, relMissing]) ledger.track({ id, workspace: repo, kind: "ask", at: oldIso });
+    const rootJob = reserveJobId(repo);
+    createJob(repo, { id: rootJob, kind: "ask", level: "read", threadId: relRoot });
+    claimJob(repo, rootJob, { pid: process.pid, nonce: "rj" });
+    finishJob(repo, rootJob, "rj", { status: "done" });
+
+    const forkJob = reserveJobId(repo);
+    createJob(repo, { id: forkJob, kind: "ask", level: "read", forkedFromThreadId: relRoot });
+    const blockedRel = await conversationsCommand({ cwd: repo, action: "release", ids: [relRoot, external] });
+    assert.deepEqual(blockedRel.released, []);
+    assert.equal(blockedRel.skipped.length, 2);
+    assert.match(blockedRel.skipped.find((s) => s.id === relRoot).reason, new RegExp(forkJob));
+    assert.match(blockedRel.skipped.find((s) => s.id === external).reason, /not tracked/);
+    assert.equal(ledger.isTracked(relRoot), true);
+    assert.equal(existsSync(jobPaths(repo, rootJob).dir), true);
+
+    claimJob(repo, forkJob, { pid: process.pid, nonce: "fj" });
+    finishJob(repo, forkJob, "fj", { status: "done", threadId: relChild });
+
+    const doneRel = await conversationsCommand({ cwd: repo, action: "release", ids: [relRoot] });
+    assert.deepEqual(doneRel.released, [relRoot]);
+    assert.equal(doneRel.purgedJobs, 1);
+    assert.equal(ledger.isTracked(relRoot), false);
+    assert.equal(existsSync(jobPaths(repo, rootJob).dir), false, "released thread job dir must be purged");
+    assert.equal(existsSync(jobPaths(repo, forkJob).dir), true, "forked child thread job dir must be preserved");
+    assert.equal(ledger.hasPendingJobPurges(), false);
+
+    // Late writes to a purged job directory must never recreate it
+    appendLog(repo, rootJob, "late log");
+    beat(repo, rootJob, "rj");
+    assert.equal(requestCancel(repo, rootJob), null);
+    assert.equal(finishJob(repo, rootJob, "rj", { status: "done" }, { stagedOutputPath: jobPaths(repo, rootJob).stagedOut("rj") }), null);
+    assert.equal(writeJobLedgerAck(repo, rootJob, "late:op"), false);
+    assert.equal(updateJob(repo, rootJob, { summary: "late" }), null);
+    assert.equal(existsSync(jobPaths(repo, rootJob).dir), false);
+
+    // Read-only list / cleanup mark verified missing threads without mutating the ledger
+    const readMissingCp = {
+      listThreads: async () => ({ ok: true, complete: true, sourceCoverageComplete: true, map: new Map([[relChild, { id: relChild, updatedAtMs: Date.now() }]]), threads: [{ id: relChild, updatedAtMs: Date.now() }] }),
+      readThread: async (_exe, id) => id === relMissing ? { state: "not_found" } : { state: "exists", thread: { id } },
+    };
+    const listed = await conversationsCommand({ cwd: repo, action: "list", scope: "all" }, { controlPlane: readMissingCp });
+    assert.ok(listed.entries.some((e) => e.id === relMissing && e.missing));
+    assert.match(listed.text, /\[missing in Codex\]/);
+    assert.equal(ledger.isTracked(relMissing), true, "read-only list must keep missing entry in ledger");
+    const previewMissing = await conversationsCommand({ cwd: repo, action: "clean", olderThan: "7d" }, { controlPlane: readMissingCp });
+    assert.ok(previewMissing.candidates.some((c) => c.id === relMissing && c.missing));
+    assert.equal(ledger.isTracked(relMissing), true, "read-only clean preview must keep missing entry in ledger");
+
+    // Concurrent active job during delete RPC window is queued in pendingJobPurges and purged once terminal
+    const concJob = reserveJobId(repo);
+    controlPlane.deleteThread = async () => {
+      createJob(repo, { id: concJob, kind: "ask", level: "read", threadId: relChild });
+      return { ok: true };
+    };
+    const delDeferred = await run([relChild]);
+    assert.equal(delDeferred.localSyncFailed[0].id, relChild);
+    assert.match(delDeferred.localSyncFailed[0].errors[0], /deferred/);
+    assert.equal(ledger.isTracked(relChild), false);
+    assert.equal(ledger.hasPendingJobPurges(), true);
+    assert.equal(existsSync(jobPaths(repo, concJob).dir), true);
+    assert.equal(existsSync(jobPaths(repo, forkJob).dir), false, "already-terminal job dir purged immediately");
+    requestCancel(repo, concJob);
+    // Read-only commands must NEVER drain pendingJobPurges or purge queued dirs
+    await statusCommand({ cwd: repo, scope: "all" });
+    await conversationsCommand({ cwd: repo, action: "list", scope: "all" }, { controlPlane: readMissingCp });
+    await conversationsCommand({ cwd: repo, action: "clean", all: true }, { controlPlane: readMissingCp });
+    await jobsCommand({ cwd: repo, action: "clean", all: true });
+    await getJobResult({ cwd: repo, id: concJob });
+    assert.equal(ledger.hasPendingJobPurges(), true, "read-only commands must preserve pendingJobPurges");
+    assert.equal(existsSync(jobPaths(repo, concJob).dir), true, "read-only commands must not purge queued dirs");
+
+    // Purge helpers defer cleanly when meta.lock is held by a live holder
+    writeFileSync(jobPaths(repo, concJob).lock, JSON.stringify({ pid: process.pid, token: "busy", at: Date.now() }));
+    const lockedRes = purgeStandaloneJobDir(repo, concJob);
+    assert.equal(lockedRes.status, "deferred");
+    assert.match(lockedRes.reason, /locked/);
+    assert.equal(existsSync(jobPaths(repo, concJob).dir), true);
+    unlinkSync(jobPaths(repo, concJob).lock);
+
+    // Explicit `jobs delete` deletes the unattached job and clears its pendingJobPurges entry
+    const manualDel = await jobsCommand({ cwd: repo, action: "delete", ids: [concJob] });
+    assert.deepEqual(manualDel.deleted, [concJob]);
+    assert.equal(existsSync(jobPaths(repo, concJob).dir), false);
+    assert.equal(ledger.hasPendingJobPurges(), false);
+
+    // Automatic draining of pendingJobPurges on write action (`conversations release`)
+    const drainThread = "44444444-4444-4444-8444-444444444444";
+    ledger.track({ id: drainThread, workspace: repo, kind: "ask", at: oldIso });
+    const drainJob = reserveJobId(repo);
+    controlPlane.deleteThread = async () => {
+      createJob(repo, { id: drainJob, kind: "ask", level: "read", threadId: drainThread });
+      return { ok: true };
+    };
+    await run([drainThread]);
+    assert.equal(ledger.hasPendingJobPurges(), true);
+    requestCancel(repo, drainJob);
+    const relDrain = await conversationsCommand({ cwd: repo, action: "release", ids: [relMissing] });
+    assert.deepEqual(relDrain.released, [relMissing]);
+    assert.equal(existsSync(jobPaths(repo, drainJob).dir), false, "write command must drain prior pendingJobPurges");
+    assert.equal(ledger.hasPendingJobPurges(), false);
 
     const terminal = reserveJobId(repo);
     createJob(repo, { id: terminal, kind: "ask", level: "read", threadId: local });

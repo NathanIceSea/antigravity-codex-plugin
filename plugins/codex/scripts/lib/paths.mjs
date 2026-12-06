@@ -322,8 +322,8 @@ export function readJsonStrict(file) {
 }
 
 /** Write UTF-8 text atomically (exclusive temp file + rename) with owner-only mode 0600. */
-export function writeTextAtomic(file, text) {
-  ensureDir(dirname(file));
+export function writeTextAtomic(file, text, { createDir = true } = {}) {
+  if (createDir) ensureDir(dirname(file));
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
   const buf = Buffer.from(String(text), "utf8");
   const noFollow = fsConstants.O_NOFOLLOW || 0;
@@ -347,8 +347,8 @@ export function writeTextAtomic(file, text) {
 }
 
 /** Write JSON atomically (exclusive temp file + rename) with owner-only mode 0600. */
-export function writeJson(file, value) {
-  writeTextAtomic(file, JSON.stringify(value, null, 2) + "\n");
+export function writeJson(file, value, opts) {
+  writeTextAtomic(file, JSON.stringify(value, null, 2) + "\n", opts);
 }
 
 export function configFile() { return join(dataDir(), "config.json"); }

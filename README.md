@@ -149,8 +149,9 @@ A review without focus can omit `--prompt`.
 | `/codex adversarial-review` | Challenge design, assumptions, and failure scenarios (same Git scope) | `read` (locked) |
 | `/codex rescue` | Delegate a scoped edit inside the workspace and verify it | `write` |
 | `/codex transfer` | Hand current work + transcript copy over to `codex resume <id>` | `read` first turn (locked) |
-| `/codex status` `/codex result` `/codex export` `/codex cancel` | Inspect jobs, read output into chat, export to a file, or stop jobs | - |
-| `/codex conversations` `/codex cleanup` | List, inspect, release, or preview plugin-created Codex threads for deletion | - |
+| `/codex status` `/codex result` `/codex export` `/codex cancel` | Inspect/filter jobs, read output into chat, export to a file, or stop jobs | - |
+| `/codex jobs` | Preview (`clean`) or delete (`delete`) terminal standalone jobs (`transfer` and pre-thread failures/cancellations) | - |
+| `/codex conversations` | List, inspect, release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - |
 | `/codex models` `/codex model` | List live account models & reasoning efforts; view or set plugin default | - |
 | `/codex setup` | Health check (`--probe` read-only sandbox check, `--doctor` for `codex doctor`) | - |
 
@@ -160,10 +161,10 @@ A review without focus can omit `--prompt`.
 |---|---|
 | `--read` `--write` `--auto` | Choose access level (`review`, `adversarial-review`, and `transfer` allow `read` only). |
 | `--model <slug\|alias>` `--effort <effort>` | Choose model by canonical slug or family alias (display names are rejected; run `/codex models` for slugs) and reasoning effort. |
-| `--resume [uuid]` | Continue a thread by full UUID, or select the latest eligible thread when omitted. |
-| `--fork <uuid>` | Branch an existing Codex thread by full UUID. |
+| `--resume [uuid]` | Continue a plugin-tracked thread by full UUID, or select the latest eligible thread when omitted. |
+| `--fork <uuid>` | Branch a plugin-tracked Codex thread by full UUID. |
 | `--detach` / `--sync` | Run as a detached background worker, or block synchronously on MCP `codex_wait`. |
-| `--timeout <seconds>` | Optional job time limit (20s to 21600s). Omitted means no timeout. |
+| `--timeout <seconds>` | Optional job time limit (20s to 86400s). Omitted means no timeout. |
 | `--base <ref>` / `--commit <sha>` | Review committed changes against a base ref or a single commit. |
 | `--native-review` | Use Codex's native `review/start` on a fresh review with a standard target (no focus text, explicit `--effort`, `--resume`, or `--fork`). |
 | `--web-search <live\|cached\|disabled>` | Override Codex's native web search mode for this run. |
@@ -266,23 +267,44 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
   - In the standalone CLI, bare `--resume` can pick the newest workspace thread and prints the
     selected thread ID.
   - Copy the **full thread UUID** from `/codex conversations` for `--resume`, `--fork`, or
-    `conversations show / release / clean`. External threads can be resumed or forked by full UUID.
+    `conversations show / release / clean / delete`. Only plugin-tracked threads are accepted.
   - Concurrent `--resume` calls targeting the same active or stalled thread are rejected safely.
-- **Interactive thread deletion:**
-  - `/codex conversations clean <uuid...>` and `/codex cleanup --older-than 7d` list candidates.
-    Previews perform normal ledger reconciliation and make no Codex deletions or confirmation records.
-  - Antigravity asks which threads to delete and shows the spawned subagent cascade before
-    submitting the selected full UUIDs. The plugin supports interactive Antigravity sessions. Headless mode is unsupported.
+- **Releasing and interactive thread deletion:**
+  - `/codex conversations list` (default `--scope session`, falling back to `workspace`) and
+    `/codex conversations clean` (either explicit `<uuid...>` or filtered by `--scope workspace|all`,
+    default `workspace`, with `--older-than 7d` or `--all`) are 100% read-only previews: threads
+    removed externally in Codex are marked `[missing in Codex]` rather than silently dropped, and
+    no confirmation state or deletions are written.
+  - `/codex conversations release <uuid...>` removes tracked thread(s) from plugin management and
+    purges their associated plugin jobs, logs, and unexported outputs while keeping the thread saved
+    in Codex (export first with `/codex export` if you want to keep an output).
+  - Antigravity asks which threads to delete and shows the spawned subagent cascade and local job
+    cleanup before submitting the selected full UUIDs. The plugin supports interactive Antigravity
+    sessions. Headless mode is unsupported.
   - For manual terminal use, `codex-companion.mjs conversations delete <uuid...>` acts on the
-    supplied full UUIDs directly. Use the preview to review candidates before running it.
-  - Deletion requires complete thread coverage. The plugin checks local occupancy immediately
-    before each request, then Codex arbitrates the deletion and any cascade.
+    supplied full UUIDs directly, deleting them in Codex and purging their associated plugin jobs
+    and unexported outputs.
+  - Both release and deletion reject threads occupied by active jobs; deletion also requires
+    complete thread coverage and checks local occupancy immediately before each request, then Codex
+    arbitrates the deletion and any cascade.
+- **Standalone job cleanup (`/codex jobs`):**
+  - Jobs belonging to tracked threads are retained until you release or delete their thread (no
+    automatic 50-job rolling pruning). Terminal standalone jobs (`transfer` handoffs with transcript
+    copies and failed/cancelled runs without a tracked thread) are previewed with
+    `/codex jobs clean [--scope workspace|all] [--older-than 7d|--all]` (default `--scope workspace`)
+    or `/codex jobs clean <jobId...>`, and deleted explicitly via `/codex jobs delete <jobId...>`
+    after interactive confirmation.
+  - Whenever any tracked thread or standalone job is older than 7 days, the `[codex]` footer adds a
+    scope-aware reminder pointing to `/codex conversations clean` or `/codex jobs clean` (with
+    `--scope all` if stale entries exist only in other workspaces).
 
 ## Finding and reading job results
 
-Use `/codex status --state finished` to find a recent job ID. Use `/codex status <jobId>`
-for live progress or its completion receipt. The list also accepts `--state active` or
-`--state all` and `--lines <count>`. Wait on a specific job with `--wait`.
+Use `/codex status` without a job ID to list recent jobs (sorted by last update time descending),
+filtering by `--state <all|active|finished>`, `--category <all|thread|standalone>`,
+`--thread-id <uuid>` (defaults `--scope` to `all`), `--scope <workspace|all>` (default `workspace`),
+and `--lines <count>`. Use `/codex status <jobId>` for live progress or its completion receipt, and
+add `--wait` on a specific job.
 
 Use `/codex result <jobId>` to read the answer or `/codex export <jobId> <path>` to save it.
 In the standalone CLI the export form is `result <jobId> --save-to <path>`. The receipt
@@ -294,8 +316,9 @@ When launched by Antigravity, plugin data is stored under `${PLUGIN_DATA}`. In s
 it defaults to `~/.agy-codex` (overridable via `AGY_CODEX_HOME`):
 
 - `jobs/<workspace-key>/<job-id>/` - `meta.json`, `spec.json`, `progress.log`, immutable
-  `output.<nonce>.md`, `ledger.ack`, and private `transcript/` copies for handoffs (retains the
-  newest 50 acknowledged finished jobs per workspace).
+  `output.<nonce>.md`, `ledger.ack`, and private `transcript/` copies for handoffs (retained until
+  cleared via `conversations release/delete` for tracked-thread jobs, or `jobs delete` for
+  standalone jobs).
 - `conversations.json` - tracked thread ledger.
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` metadata (`0600`).
 - `config.json`, `models.json`, `state.json`, and `runtime/wait-server-<pid>-<nonce>.json`.

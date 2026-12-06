@@ -113,8 +113,14 @@ describe("access levels & programmatic approval engine", () => {
     assert.equal(extractInnerCommand('bash -lc "git commit -m test"'), "git commit -m test");
     assert.equal(extractInnerCommand("/bin/zsh -ilc 'git push origin main'"), "git push origin main");
     assert.equal(extractInnerCommand('cmd.exe /d /s /c "git reset --hard"'), "git reset --hard");
+    assert.equal(extractInnerCommand('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "git push origin main"'), "git push origin main");
     assert.equal(matchBlockedCommand('bash -lc "git commit -m test"', LOCAL_GIT_COMMANDS), "git commit");
     assert.equal(matchBlockedCommand('bash -lc "npm test && git push origin main"', REMOTE_COMMANDS), "git push");
+    assert.equal(matchBlockedCommand("/usr/bin/git commit -m abs", LOCAL_GIT_COMMANDS), "git commit");
+    assert.equal(matchBlockedCommand("/usr/local/bin/gh pr create", REMOTE_COMMANDS), "gh");
+    assert.equal(matchBlockedCommand("C:\\Git\\cmd\\git.exe push origin main", REMOTE_COMMANDS), "git push");
+    assert.equal(matchBlockedCommand('"C:\\Program Files\\Git\\cmd\\git.exe" commit -m quoted', LOCAL_GIT_COMMANDS), "git commit");
+    assert.equal(matchBlockedCommand('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "git push origin main"', REMOTE_COMMANDS), "git push");
     assert.equal(matchBlockedCommand("git push origin main", REMOTE_COMMANDS), "git push");
     assert.equal(matchBlockedCommand("git.exe -C sub commit -m test", LOCAL_GIT_COMMANDS), "git commit");
     assert.equal(matchBlockedCommand('bash -c "npm test && git reset --hard"', LOCAL_GIT_COMMANDS), "git reset");
@@ -140,8 +146,35 @@ describe("access levels & programmatic approval engine", () => {
       assert.equal(rTest.response.decision, "accept");
       assert.equal(rTest.denied, null);
 
+      const rRootWrite = evaluateApproval("item/fileChange/requestApproval", { grantRoot: root }, writeCfg.guard);
+      assert.equal(rRootWrite.response.decision, "accept", "workspace root edits must be allowed at write level");
+      assert.equal(rRootWrite.denied, null);
+
       const rGitWrite = evaluateApproval("item/fileChange/requestApproval", { grantRoot: gitDir }, writeCfg.guard);
       assert.equal(rGitWrite.response.decision, "decline");
+
+      const rSubGitWrite = evaluateApproval("item/fileChange/requestApproval", { grantRoot: join(root, "sub", ".git") }, writeCfg.guard);
+      assert.equal(rSubGitWrite.response.decision, "decline");
+
+      const rRootAction = evaluateApproval("item/commandExecution/requestApproval", {
+        command: "node script.mjs", cwd: root, commandActions: [{ type: "write", path: "." }],
+      }, writeCfg.guard);
+      assert.equal(rRootAction.response.decision, "accept");
+
+      const rGitAction = evaluateApproval("item/commandExecution/requestApproval", {
+        command: "node script.mjs", cwd: root, commandActions: [{ type: "write", path: ".git/config" }],
+      }, writeCfg.guard);
+      assert.equal(rGitAction.response.decision, "decline");
+
+      const rNetWrite = evaluateApproval("item/commandExecution/requestApproval", {
+        command: "curl https://example.com", cwd: root, networkApprovalContext: { host: "example.com" },
+      }, writeCfg.guard);
+      assert.equal(rNetWrite.response.decision, "decline");
+
+      const rEscWrite = evaluateApproval("item/commandExecution/requestApproval", {
+        command: "npm test", cwd: root, additionalPermissions: { write: ["/tmp"] },
+      }, writeCfg.guard);
+      assert.equal(rEscWrite.response.decision, "decline");
 
       const rMcp = evaluateApproval("mcpServer/elicitation/request", { serverName: "github" }, writeCfg.guard);
       assert.equal(rMcp.response.action, "decline");
