@@ -14,7 +14,7 @@ import { basename, dirname, join } from "node:path";
 import { MAX_TIMEOUT_SEC } from "./args.mjs";
 import { killProcessTree } from "./codex-rpc.mjs";
 import {
-  assertJobId, failQueuedJob, findJobById, isTerminal, jobKey, jobPaths,
+  assertJobId, failQueuedJob, findJobById, isTerminal, jobPaths,
   markWorkerExited, readJob, reconcileJobAsync, requestCancel,
 } from "./jobs.mjs";
 import { IS_WIN, canonicalPath, dataDir, ensureDir, probeProcessLiveness, writeJson } from "./paths.mjs";
@@ -163,7 +163,7 @@ export class WaitServer {
     this.runtimeFile = join(this.runtimeDir, `wait-server-${process.pid}-${this.nonce}.json`);
     this.closing = false;
     this._closingPromise = null;
-    /** Map<jobKey(root,id), { id, key, root, emitter, child, lines, exited, exitCode, exitSignal, done, exitPromise }> */
+    /** Map<jobId, { id, key, root, emitter, child, lines, exited, exitCode, exitSignal, done, exitPromise }> */
     this.tracked = new Map();
     /** Set<{ res, drain }> for active HTTP NDJSON wait streams */
     this.activeWaitStreams = new Set();
@@ -284,10 +284,10 @@ export class WaitServer {
   spawnAttachedWorker(root, id) {
     const canonRoot = canonicalPath(root);
     if (this.closing) {
-      failQueuedJob(canonRoot, id, "cancelled during MCP server shutdown", { cancelled: true });
+      failQueuedJob(id, "cancelled during MCP server shutdown", { cancelled: true });
       return null;
     }
-    const key = jobKey(canonRoot, id);
+    const key = assertJobId(id);
     const emitter = new EventEmitter();
     let resolveExit;
     const exitPromise = new Promise((r) => { resolveExit = r; });
@@ -356,7 +356,7 @@ export class WaitServer {
 
     child.on("error", (err) => {
       entry.exited = true;
-      try { markWorkerExited(canonRoot, id, { reason: `failed to spawn attached worker: ${err.message}` }); } catch {}
+      try { markWorkerExited(id, { reason: `failed to spawn attached worker: ${err.message}` }); } catch {}
       resolveExit();
       finalizeEntry();
     });
@@ -367,8 +367,8 @@ export class WaitServer {
       entry.exitSignal = signal;
       resolveExit();
       try {
-        const cur = readJob(canonRoot, id);
-        if (cur && !isTerminal(cur)) markWorkerExited(canonRoot, id, { code, signal });
+        const cur = readJob(id);
+        if (cur && !isTerminal(cur)) markWorkerExited(id, { code, signal });
       } catch {}
     });
 
@@ -393,9 +393,9 @@ export class WaitServer {
     if (!job) throw new Error("No job " + id + " found" + (workspace ? " in " + workspace : "") + ".");
     const root = job.workspace;
 
-    const entry = this.tracked.get(jobKey(root, id));
+    const entry = this.tracked.get(id);
     const isLiveOwner = () => Boolean(entry && !entry.exited);
-    job = await reconcileJobAsync(root, job, { liveOwner: isLiveOwner(), ownerExited: entry?.exited === true });
+    job = await reconcileJobAsync(job, { liveOwner: isLiveOwner(), ownerExited: entry?.exited === true });
 
     if (isTerminal(job)) {
       return getJobReceipt(root, id);
@@ -416,7 +416,7 @@ export class WaitServer {
         if (settled || (checking && maxWait === null)) return;
         checking = true;
         try {
-          const cur = await reconcileJobAsync(root, readJob(root, id), { liveOwner: isLiveOwner(), ownerExited: entry?.exited === true });
+          const cur = await reconcileJobAsync(readJob(id), { liveOwner: isLiveOwner(), ownerExited: entry?.exited === true });
           if (!cur || isTerminal(cur)) {
             const result = getJobReceipt(root, id, cur);
             finish(() => resolve(result));
@@ -470,7 +470,7 @@ export class WaitServer {
       if (signal) {
         const onAbort = () => {
           if (cancelOnAbort && signal.reason !== "server_shutdown") {
-            try { requestCancel(root, id, { liveOwner: isLiveOwner() }); } catch {}
+            try { requestCancel(id, { liveOwner: isLiveOwner() }); } catch {}
           }
           finish(() => reject(Object.assign(new Error("Wait aborted"), { code: "ABORT_ERR" })));
         };
@@ -584,8 +584,8 @@ export class WaitServer {
       try {
         const resolvedRoot = workspace ? canonicalPath(workspace) : null;
         const existingJob = findJobById(id, { workspace: resolvedRoot });
-        if (existingJob && !this.tracked.has(jobKey(existingJob.workspace, id))) {
-          for (const line of readTailLines(jobPaths(existingJob.workspace, id).log)) {
+        if (existingJob && !this.tracked.has(id)) {
+          for (const line of readTailLines(jobPaths(id).log)) {
             writeEvent({ type: "progress", line });
           }
         }

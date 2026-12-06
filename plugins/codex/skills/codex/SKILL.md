@@ -157,9 +157,10 @@ Admin commands (`status`, `result`, `export`, `cancel`, `jobs`, `conversations`,
   sessions only. For a thread deletion request:
   - Preview with `codex_conversations(action="clean", ...)` using either explicit `ids=[...]` OR
     filter options (`scope="workspace"|"all"`, `olderThan` default `"7d"` or `all: true`). Previews
-    are read-only (threads missing in Codex appear marked `[missing in Codex]` without
-    auto-dropping). If source coverage is incomplete or there are no candidates, stop and report
-    the result.
+    leave the thread ledger, `ledger.ack`, and job directories strictly untouched (threads missing
+    in Codex appear marked `[missing in Codex]` without auto-dropping; active-job liveness checks
+    may still update `meta.json`). If source coverage is incomplete or there are no candidates, stop
+    and report the result.
   - For 1 to 4 candidates, use `ask_question(is_multi_select: true)` with one option per thread
     and an explicit Cancel option. Leave every option unselected and omit `(Recommended)`.
     Include the UUID, title, `[missing in Codex]`, `[archived]`, and `[continued outside plugin]`
@@ -187,8 +188,9 @@ Admin commands (`status`, `result`, `export`, `cancel`, `jobs`, `conversations`,
     conversation deletion (leave every option unselected, include Cancel; show `jobId`, `kind`,
     `status`, age, preview, `[has transcript copy]` when present, and workspace when `scope="all"`,
     and note that Codex threads created by `transfer` remain in Codex).
-  - Submit only the confirmed job IDs via `codex_jobs(action="delete", ids=[...])` and report
-    `deleted`, `skipped`, and `failed`.
+  - Submit only the confirmed job IDs via `codex_jobs(action="delete", ids=[...])` (omit
+    `workspace` when deleting across multiple workspaces, or pass `workspace` to enforce strict
+    single-workspace ownership) and report `deleted`, `retired`, `skipped`, and `failed`.
 
 ## Job Lookup and Output
 

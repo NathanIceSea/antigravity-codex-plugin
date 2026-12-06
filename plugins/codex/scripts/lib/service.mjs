@@ -21,7 +21,7 @@ import {
 import {
   HEARTBEAT_MS, JOB_ID_RE, appendLog, assertJobId, beat, cancelRequested, claimJob,
   compareJobsNewestFirst, createJob, failQueuedJob, findJobById, finishJob, heartbeatAge,
-  isActive, isTerminal, jobCategory, jobKey, jobLedgerAcknowledged, jobOutputPath, jobPaths,
+  isActive, isTerminal, jobCategory, jobLedgerAcknowledged, jobOutputPath, jobPaths,
   jobUpdatedIso, jobUpdatedMs, latestThreadJob, listAllJobs, listJobs, purgeStandaloneJobDir,
   readJob, reconcile, recordJobThread, recordOwnerStartId, reconcileJobAsync, requestCancel,
   reserveJobId, scanActiveJobsStrict,
@@ -33,7 +33,7 @@ import {
 } from "./models.mjs";
 import {
   IS_WIN, canonicalPath, dataDir, ensureDir, isFullyAbsolute, isLexicallyInside, normalizeThreadId,
-  readConfig, readJson, waitShimPath, workspaceRoot, writeConfig, writeJson,
+  readConfig, readJson, readJsonStrict, waitShimPath, workspaceRoot, writeConfig, writeJson,
 } from "./paths.mjs";
 import { ROLES, composeFollowUp, composePrompt, threadTitle } from "./prompts.mjs";
 import { formatElapsed, renderFooter, renderModelLabel, renderReview, renderWaitReceipt, structuredFrom } from "./render.mjs";
@@ -120,21 +120,23 @@ export function formatWaitCommand(shim, runtimeFile, id, { workspace = null, win
  * Explicit references use full UUIDs. Bare `--resume` stays scoped to the
  * current Antigravity conversation when known and never picks handoff threads.
  */
-function resolveTargetThread(root, { resume = null, fork = null, hostSession = null }) {
+function resolveTargetThread(root, { resume = null, fork = null, hostSession = null, snapshot = null }) {
   if (!resume && !fork) return { threadId: null, forkFromThreadId: null, previous: null };
   const isFork = Boolean(fork);
   const raw = isFork ? fork : resume;
 
   if (isFork || typeof raw === "string") {
-    const { ids, errors } = ledger.resolveIds([raw]);
+    const { ids, errors } = ledger.resolveIds([raw], { snapshot });
     if (errors.length) throw new UserError(errors[0]);
     const id = normalizeThreadId(ids[0]);
     const previous = listJobs(root).find((j) => normalizeThreadId(j.threadId) === id) || null;
     return { threadId: isFork ? null : id, forkFromThreadId: isFork ? id : null, previous };
   }
 
-  // Bare --resume: stay inside the current Antigravity conversation when known; never pick handoffs.
-  const job = latestThreadJob(root, { hostSession, exclude: (j) => j.kind === "transfer" });
+  // Bare --resume: stay inside the current Antigravity conversation when known; skip handoffs and
+  // any untracked/pending-purge residual jobs so a released thread never blocks an earlier tracked one.
+  const trackedIds = new Set(ledger.list({ snapshot }).map((c) => c.id));
+  const job = latestThreadJob(root, { hostSession, trackedIds, exclude: (j) => j.kind === "transfer" });
   if (!job && hostSession) {
     throw new UserError("This Antigravity conversation has no earlier Codex thread to resume. Run without --resume, or find a thread from another conversation with `/codex conversations --scope workspace` and pass `--resume <id>`.");
   }
@@ -282,8 +284,8 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
     let reservedDir = null;
     const ensureReserved = () => {
       if (!id) {
-        id = reserveJobId(root);
-        paths = jobPaths(root, id);
+        id = reserveJobId();
+        paths = jobPaths(id);
         reservedDir = paths.dir;
       }
       return paths;
@@ -412,14 +414,14 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
       });
       throwIfAborted(signal);
       if (threadId || forkFromThreadId) {
-        ledger.withSyncedLedgerLock(() => {
+        ledger.withSyncedLedgerLock((data) => {
           throwIfAborted(signal);
-          const selected = resolveTargetThread(root, targetArgs);
+          const selected = resolveTargetThread(root, { ...targetArgs, snapshot: data });
           const target = selected.threadId || selected.forkFromThreadId;
           if (target !== (threadId || forkFromThreadId)) throw new UserError("The latest thread changed; retry with the thread ID.");
           const occupied = collectOccupiedThreadsReadOnly().get(target);
           if (occupied && threadId) throw new UserError(occupancyMessage(occupied));
-          if (!ledger.isTracked(target)) throw new UserError(`No tracked thread has id ${target}.`);
+          if (!Object.hasOwn(data.conversations, target)) throw new UserError(`No tracked thread has id ${target}.`);
           createQueued();
         });
       } else {
@@ -493,23 +495,23 @@ const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", ...(IS_WIN ? ["SIGBREAK"] :
  * critical section and applies idempotent ledger updates afterwards.
  */
 export async function executeJob(root, id, { onProgress = null, externalStop = null, registerStopTrigger = null } = {}) {
-  const paths = jobPaths(root, id);
+  const paths = jobPaths(id);
   const spec = readJson(paths.spec, null);
   if (!spec) throw new UserError(`Job ${id} has no run spec.`);
   await loadBootId();
   const nonce = process.pid + "-" + randomBytes(12).toString("hex");
-  if (!claimJob(root, id, { pid: process.pid, nonce })) {
-    const cur = readJob(root, id);
+  if (!claimJob(id, { pid: process.pid, nonce })) {
+    const cur = readJob(id);
     return { ok: false, job: cur, receipt: `Job ${id} was not started (status: ${cur ? cur.status : "missing"}).`, signal: null };
   }
 
   const log = (line) => {
-    appendLog(root, id, line);
+    appendLog(id, line);
     if (onProgress) try { onProgress(line); } catch {}
   };
 
-  recordOwnerStartId(root, id, { pid: process.pid, nonce }).catch(() => {});
-  const heartbeat = setInterval(() => { if (existsSync(paths.meta)) beat(root, id, nonce); }, HEARTBEAT_MS);
+  recordOwnerStartId(id, { pid: process.pid, nonce }).catch(() => {});
+  const heartbeat = setInterval(() => { if (existsSync(paths.meta)) beat(id, nonce); }, HEARTBEAT_MS);
   if (heartbeat.unref) heartbeat.unref();
   let signal = null;
   const localStopTriggers = new Set();
@@ -528,12 +530,12 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
     signal = sig;
     log(`received ${sig}; interrupting Codex`);
     fireStopTriggers();
-    try { requestCancel(root, id, { liveOwner: true }); } catch {}
+    try { requestCancel(id, { liveOwner: true }); } catch {}
   };
   for (const s of STOP_SIGNALS) process.on(s, onSignal);
 
   // A force-closed task may have been pruned while its original worker was asleep.
-  const isStopped = () => Boolean(signal) || Boolean(externalStop?.()) || cancelRequested(root, id) || !existsSync(paths.meta);
+  const isStopped = () => Boolean(signal) || Boolean(externalStop?.()) || cancelRequested(id) || !existsSync(paths.meta);
 
   try {
     log(`start ${spec.kind} · ${spec.modelEffort} · ${spec.level}`);
@@ -570,9 +572,10 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
       onEvent: (e) => {
         if (e.kind === "thread") {
           log(`thread ${e.threadId}${e.model ? ` (${e.model})` : ""}`);
-          try { recordJobThread(root, id, nonce, e.threadId); } catch {}
+          try { recordJobThread(id, nonce, e.threadId); } catch {}
         }
         else if (e.kind === "turn_started") log("turn started");
+        else if (e.kind === "interrupt") log("turn/interrupt sent");
         else if (e.kind === "item") log(`${e.type} ${e.state}: ${e.detail}`);
         else if (e.kind === "denied") log(`declined ${e.display_name}: ${e.reason}`);
         else if (e.kind === "retry") log(`retry ${e.attempt}: ${e.reason}`);
@@ -621,11 +624,11 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
         }
       }
       if (hereThreads > 0 && otherThreads > 0) {
-        notes.push(`${hereThreads + otherThreads} tracked Codex thread(s) (${hereThreads} in this workspace, ${otherThreads} in other workspaces) have been inactive for over a week; run \`/codex conversations clean\` (or add \`--scope all\`) to review and remove them`);
+        notes.push(`${hereThreads + otherThreads} tracked Codex thread(s) (${hereThreads} in this workspace, ${otherThreads} in other workspaces) have not been used through the plugin for over a week; run \`/codex conversations clean\` (or add \`--scope all\`) to review and remove them`);
       } else if (hereThreads > 0) {
-        notes.push(`${hereThreads} tracked Codex thread(s) in this workspace have been inactive for over a week; run \`/codex conversations clean\` to review and remove them`);
+        notes.push(`${hereThreads} tracked Codex thread(s) in this workspace have not been used through the plugin for over a week; run \`/codex conversations clean\` to review and remove them`);
       } else if (otherThreads > 0) {
-        notes.push(`${otherThreads} tracked Codex thread(s) in other workspaces have been inactive for over a week; run \`/codex conversations clean --scope all\` to review and remove them`);
+        notes.push(`${otherThreads} tracked Codex thread(s) in other workspaces have not been used through the plugin for over a week; run \`/codex conversations clean --scope all\` to review and remove them`);
       }
 
       let hereStandalone = 0;
@@ -696,7 +699,7 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
     // Build idempotent ledger op to persist inside the atomic terminal meta.json commit.
     const ledgerOp = (tid && spec.kind !== "transfer")
       ? {
-          opId: "job:" + jobKey(root, id) + ":" + nonce,
+          opId: "job:" + id + ":" + nonce,
           type: (!spec.threadId || spec.forkFromThreadId) ? "track" : "touch",
           threadId: tid,
           workspace: root,
@@ -714,7 +717,7 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
     const stagedOut = paths.stagedOut(nonce);
     writeFileSync(stagedOut, fullText, { encoding: "utf8", mode: 0o600, flag: "wx" });
 
-    const finalJob = finishJob(root, id, nonce, {
+    const finalJob = finishJob(id, nonce, {
       status: cancelled ? "cancelled" : (ok ? "done" : "failed"),
       endedAt,
       threadId: tid,
@@ -742,7 +745,7 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
       try { syncPendingLedger({ drainPurges: false }); } catch (e) { log(`ledger sync deferred: ${e.message}`); }
     }
     log(`end ${finalJob ? finalJob.status : "unrecorded"}`);
-    const recorded = finalJob || readJob(root, id);
+    const recorded = finalJob || readJob(id);
     const receipt = recorded ? renderWaitReceipt(recorded, buildJobReceiptData(root, recorded)) : `Job ${id} no longer exists.`;
     return { ok: Boolean(finalJob && finalJob.status === "done"), job: finalJob, receipt, fullText: (finalJob?.cancelNotice || "") + fullText, signal };
   } finally {
@@ -761,35 +764,30 @@ export function spawnDetachedWorker(root, id) {
     windowsHide: true,
   });
   child.on("error", (err) => {
-    try { failQueuedJob(canonRoot, id, `failed to spawn detached worker: ${err.message}`); } catch {}
+    try { failQueuedJob(id, `failed to spawn detached worker: ${err.message}`); } catch {}
   });
   child.unref();
   return child;
 }
 
-/** Resolve a job record by explicit ID (or latest finished job in workspace). */
+/** Resolve a job record by explicit globally unique ID (or latest job in workspace). */
 export function resolveJobRecord(cwd, id = null, { activeOnly = false } = {}) {
   const root = cwd ? resolveWorkspaceRoot(cwd) : null;
   if (id) {
     assertJobId(id);
-    let job;
-    try {
-      job = findJobById(id, { workspace: root });
-    } catch (error) {
-      throw new UserError(error.message);
-    }
+    let job = findJobById(id, { workspace: root });
     if (!job) {
       throw new UserError(root ? `No job ${id} found in workspace ${root}.` : `No job ${id} found.`);
     }
     const jobRoot = job.workspace;
-    job = reconcile(jobRoot, job);
+    job = reconcile(job);
     if (!job) {
       throw new UserError(root ? `No job ${id} found in workspace ${root}.` : `No job ${id} found.`);
     }
     return { root: jobRoot, job };
   }
   const ws = root || resolveWorkspaceRoot(process.cwd());
-  const jobs = listJobs(ws).map((j) => reconcile(ws, j)).filter(Boolean);
+  const jobs = listJobs(ws).map((j) => reconcile(j)).filter(Boolean);
   const hit = activeOnly ? jobs.find(isActive) : jobs[0];
   if (!hit) {
     throw new UserError(activeOnly ? "No active Codex jobs in this workspace." : "No Codex jobs in this workspace yet.");
@@ -803,7 +801,7 @@ export function buildJobReceiptData(root, job, { waitTimedOut = false } = {}) {
   let outputPresent = false;
   if (terminal) {
     try {
-      const stat = lstatSync(jobOutputPath(root, job));
+      const stat = lstatSync(jobOutputPath(job));
       outputPresent = stat.isFile();
       if (outputPresent) outputBytes = stat.size;
     } catch (error) {
@@ -847,7 +845,7 @@ export function buildJobReceiptData(root, job, { waitTimedOut = false } = {}) {
   };
 }
 
-export function getJobReceipt(root, id, job = readJob(root, id)) {
+export function getJobReceipt(root, id, job = readJob(id)) {
   if (!job) throw new UserError("No job " + id + " in " + root + ".");
   const data = buildJobReceiptData(root, job);
   return { job, data, receipt: renderWaitReceipt(job, data) };
@@ -900,7 +898,7 @@ export async function getJobResult({ cwd = null, id = null, mode = "full", start
   requireResultJobId(id);
   const { root, job } = resolveJobRecord(cwd, id);
   if (isActive(job)) return { ready: false, job, text: "Job " + job.id + " is still " + job.status + "." };
-  const path = jobOutputPath(root, job);
+  const path = jobOutputPath(job);
   if (mode === "full") {
     const raw = (job.cancelNotice || "") + (existsSync(path) ? readFileSync(path, "utf8") : noOutput(job));
     return { ready: true, job, totalLines: raw.replace(/\r?\n$/, "").split(/\r?\n/).length,
@@ -1042,7 +1040,7 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
     throw new UserError(`Refusing to export to unsafe path: ${rawTarget}`);
   }
 
-  const outputPath = jobOutputPath(root, job);
+  const outputPath = jobOutputPath(job);
   if (!existsSync(outputPath)) throw new UserError(`Job ${job.id} has no saved output file.`);
   const raw = (job.cancelNotice || "") + readFileSync(outputPath, "utf8");
   const buf = Buffer.from(raw, "utf8");
@@ -1129,9 +1127,9 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
   };
 }
 
-function lastLogLine(root, id) {
+function lastLogLine(id) {
   try {
-    const lines = readFileSync(jobPaths(root, id).log, "utf8").trim().split(/\r?\n/);
+    const lines = readFileSync(jobPaths(id).log, "utf8").trim().split(/\r?\n/);
     return lines[lines.length - 1].replace(/^\[[^\]]+\]\s*/, "");
   } catch { return ""; }
 }
@@ -1164,12 +1162,12 @@ export async function statusCommand({
   if (lines !== undefined && (!Number.isSafeInteger(lines) || lines < 1)) throw new ArgError("lines must be a positive integer.");
   if (id != null) {
     const record = resolveJobRecord(cwd, id);
-    let job = await reconcileJobAsync(record.root, record.job);
+    let job = await reconcileJobAsync(record.job);
     if (wait) {
       const deadline = performance.now() + (maxWaitSec ?? STATUS_WAIT_SEC) * 1000;
       while (isActive(job) && performance.now() < deadline) {
         await sleep(Math.max(1, Math.min(1000, deadline - performance.now())), undefined, signal ? { signal } : undefined);
-        job = await reconcileJobAsync(record.root, readJob(record.root, id));
+        job = await reconcileJobAsync(readJob(id));
       }
     }
     throwIfAborted(signal);
@@ -1181,7 +1179,7 @@ export async function statusCommand({
 
     let note = "";
     if (job.status === "stalled") {
-      const staleSec = Math.round(heartbeatAge(job.workspace, job.id) / 1000);
+      const staleSec = Math.round(heartbeatAge(job.id) / 1000);
       const age = Number.isFinite(staleSec) ? staleSec + "s" : "age unknown";
       note = job.cancelRequested
         ? " (cancel requested, worker state unconfirmed)"
@@ -1189,7 +1187,7 @@ export async function statusCommand({
     } else if (job.cancelRequested) {
       note = " (cancelling)";
     }
-    const latest = lastLogLine(job.workspace, id);
+    const latest = lastLogLine(id);
     const data = { ...buildJobReceiptData(record.root, job, { waitTimedOut: Boolean(wait) }),
       preview: job.preview || "", latest };
     const out = [[job.id, job.kind, job.level, job.status + note, data.elapsed].join("  ")];
@@ -1200,7 +1198,6 @@ export async function statusCommand({
     return { job, text: out.join("\n"), data };
   }
 
-  try { syncPendingLedger({ drainPurges: false }); } catch {}
   const normalizedThread = threadId ? threadId.toLowerCase() : null;
   const effectiveScope = scope ?? (normalizedThread ? "all" : "workspace");
   const effectiveState = state ?? "all";
@@ -1209,12 +1206,13 @@ export async function statusCommand({
     ? (cwd ? resolveWorkspaceRoot(cwd) : null)
     : resolveWorkspaceRoot(cwd || process.cwd());
   const rawJobs = effectiveScope === "all" ? listAllJobs() : listJobs(ws);
-  const trackedSet = new Set(ledger.list().map((c) => c.id));
+  const { data: snapshot } = ledger.readSnapshotWithPending();
+  const trackedSet = new Set(Object.keys(snapshot.conversations));
   const matched = [];
   for (const stored of rawJobs) {
     throwIfAborted(signal);
     if (normalizedThread && normalizeThreadId(stored.threadId) !== normalizedThread) continue;
-    const job = isActive(stored) ? await reconcileJobAsync(stored.workspace, stored) : stored;
+    const job = isActive(stored) ? await reconcileJobAsync(stored) : stored;
     if (!job) continue;
     if (effectiveState === "finished" && !isTerminal(job)) continue;
     if (effectiveState === "active" && !isActive(job)) continue;
@@ -1248,7 +1246,7 @@ export async function statusCommand({
     const suffix = tags.length ? " [" + tags.join(", ") + "]" : "";
     rows.push([j.id, String(j.kind || "").padEnd(18), String(j.level || "").padEnd(5), String(j.status || "").padEnd(9),
       data.jobs[index].elapsed.padStart(7), (j.preview || "") + suffix].join("  "));
-    if (isActive(j) && (j.workspace || ws)) rows.push("    latest: " + lastLogLine(j.workspace || ws, j.id));
+    if (isActive(j)) rows.push("    latest: " + lastLogLine(j.id));
   }
   const emptyText = effectiveScope === "all"
     ? "No matching Codex jobs across workspaces."
@@ -1260,16 +1258,16 @@ export async function cancelCommand({ cwd = null, id = null, all = false, force 
   validateCancelArgs({ id, all, force });
   if (all) {
     const root = resolveWorkspaceRoot(cwd || process.cwd());
-    const active = (await Promise.all(listJobs(root).map((job) => reconcileJobAsync(root, job)))).filter(isActive);
+    const active = (await Promise.all(listJobs(root).map((job) => reconcileJobAsync(job)))).filter(isActive);
     const cancelled = [];
-    for (const job of active) if (requestCancel(root, job.id)) cancelled.push(job.id);
+    for (const job of active) if (requestCancel(job.id)) cancelled.push(job.id);
     return { cancelled, text: "Cancel requested for " + cancelled.length + " job(s)." };
   }
   const record = resolveJobRecord(cwd, id, { activeOnly: !id });
-  const job = await reconcileJobAsync(record.root, record.job);
+  const job = await reconcileJobAsync(record.job);
   if (force && job?.status !== "stalled") throw new UserError("Force requires a stalled job whose heartbeat has not recovered.");
   if (!isActive(job)) return { cancelled: [], text: "Job " + record.job.id + " is already " + (job?.status || "gone") + "." };
-  const result = requestCancel(record.root, job.id, { force });
+  const result = requestCancel(job.id, { force });
   if (!result) return { cancelled: [], text: "Job " + job.id + " has already ended." };
   return { cancelled: [job.id], text: force
     ? "Force-closed job " + job.id + " locally; Codex process cleanup unconfirmed."
@@ -1372,7 +1370,7 @@ function formatAge(ms) {
 
 function syncPendingLedger({ drainPurges = true } = {}) {
   ledger.syncJobOps(listAllJobs().filter((job) => job.ledgerOp));
-  if (drainPurges && ledger.hasPendingJobPurges()) {
+  if (drainPurges) {
     try { ledger.drainPendingJobPurges(); } catch {}
   }
 }
@@ -1380,19 +1378,24 @@ function syncPendingLedger({ drainPurges = true } = {}) {
 async function reconcileAllActiveJobs(signal = null, strict = false) {
   for (const job of strict ? scanActiveJobsStrict() : listAllJobs().filter(isActive)) {
     throwIfAborted(signal);
-    try { await reconcileJobAsync(job.workspace, job); } catch {}
+    try { await reconcileJobAsync(job); } catch {}
   }
   throwIfAborted(signal);
 }
 
-function collectOccupiedThreadsReadOnly(strict = true) {
+function collectOccupiedThreadsFromJobs(jobs) {
   const occupied = new Map();
-  for (const job of strict ? scanActiveJobsStrict() : listAllJobs().filter(isActive)) {
+  for (const job of jobs) {
+    if (!isActive(job)) continue;
     for (const id of [job.threadId, job.forkedFromThreadId].map(normalizeThreadId).filter(Boolean)) {
       if (!occupied.has(id) || job.status === "stalled") occupied.set(id, job);
     }
   }
   return occupied;
+}
+
+function collectOccupiedThreadsReadOnly(strict = true) {
+  return collectOccupiedThreadsFromJobs(strict ? scanActiveJobsStrict() : listAllJobs().filter(isActive));
 }
 
 function occupancyMessage(job) {
@@ -1502,24 +1505,118 @@ async function extendActiveAncestry(exe, cp, byId, occupied, signal) {
   }
 }
 
+/**
+ * Deterministically order explicitly selected delete targets child-before-parent for known
+ * fork dependencies (`forkedFromId` / `forkedFrom`) strictly within `ids`.
+ * Always chooses the runnable target with the earliest input position; detects conflicting
+ * fork parent metadata and cycles before dispatching any delete RPC.
+ */
+function orderDeleteTargets(ids, byId, ledgerMap) {
+  const indexById = new Map(ids.map((id, idx) => [id, idx]));
+  const targetSet = new Set(ids);
+  const failed = [];
+  const conflicted = new Set();
+  const forkParent = new Map();
+
+  for (const id of ids) {
+    const remoteParent = normalizeThreadId(byId.get(id)?.forkedFromId);
+    const ledgerParent = normalizeThreadId(ledgerMap[id]?.forkedFrom);
+    if (remoteParent && ledgerParent && remoteParent !== ledgerParent) {
+      conflicted.add(id);
+      failed.push({ id, error: `Conflicting fork parent metadata (Codex: ${remoteParent}, ledger: ${ledgerParent}).` });
+      continue;
+    }
+    const parent = remoteParent || ledgerParent;
+    if (parent && parent === id) {
+      conflicted.add(id);
+      failed.push({ id, error: "Cyclic fork metadata (thread references itself)." });
+      continue;
+    }
+    if (parent) forkParent.set(id, parent);
+  }
+
+  const remaining = ids.filter((id) => !conflicted.has(id));
+  const unlocks = new Map(remaining.map((id) => [id, []]));
+  const inDegree = new Map(remaining.map((id) => [id, 0]));
+  for (const id of remaining) {
+    const parent = forkParent.get(id);
+    if (parent && targetSet.has(parent) && !conflicted.has(parent)) {
+      unlocks.get(id).push(parent);
+      inDegree.set(parent, inDegree.get(parent) + 1);
+    }
+  }
+
+  const ordered = [];
+  const placed = new Set();
+  for (;;) {
+    let pick = null;
+    for (const id of remaining) {
+      if (!placed.has(id) && inDegree.get(id) === 0) {
+        if (pick === null || indexById.get(id) < indexById.get(pick)) pick = id;
+      }
+    }
+    if (pick === null) break;
+    placed.add(pick);
+    ordered.push(pick);
+    for (const parent of unlocks.get(pick)) {
+      inDegree.set(parent, inDegree.get(parent) - 1);
+    }
+  }
+
+  for (const id of remaining) {
+    if (!placed.has(id)) {
+      failed.push({ id, error: "Cyclic fork dependency within delete batch." });
+    }
+  }
+  return { ordered, failed };
+}
+
+function commitAndDrainThread(targetId) {
+  const errors = [];
+  const warnings = [];
+  let purged = 0;
+  let retired = 0;
+  let commit;
+  try {
+    commit = ledger.commitThreadRemoval(targetId);
+  } catch (error) {
+    return { purged, retired, warnings, errors: ["ledger: " + error.message] };
+  }
+  for (const err of commit.errors) errors.push(err);
+  const queuedIds = commit.queued.map((e) => e.id);
+  if (queuedIds.length) {
+    try {
+      const drained = ledger.drainPendingJobPurges(queuedIds);
+      purged += drained.purged;
+      retired += drained.retired;
+      for (const warn of drained.warnings) warnings.push(warn);
+      for (const err of drained.errors) errors.push(err);
+      if (drained.deferred > 0) {
+        errors.push("jobs: " + drained.deferred + " active job(s) deferred for purge until terminal");
+      }
+    } catch (error) {
+      errors.push("jobs: " + error.message);
+    }
+  }
+  return { purged, retired, warnings, errors };
+}
+
 function releaseThreadBatch(ids, signal) {
   const released = [];
   const skipped = [];
   const localSyncFailed = [];
+  const warnings = [];
   let purgedJobs = 0;
+  let retiredJobs = 0;
 
   for (const id of ids) {
     throwIfAborted(signal);
     const commit = ledger.commitThreadRemoval(id, {
-      checkBeforeRemove: (data) => {
+      checkBeforeRemove: (data, allJobs) => {
         if (!Object.hasOwn(data.conversations, id)) return "not tracked or already released";
-        try {
-          const occupied = collectOccupiedThreadsReadOnly(true);
-          const job = occupied.get(id);
-          return job ? occupancyMessage(job) : null;
-        } catch (error) {
-          return "could not verify local occupancy: " + error.message;
-        }
+        const occupied = collectOccupiedThreadsFromJobs(allJobs || []);
+        const job = occupied.get(id);
+        return job ? occupancyMessage(job) : null;
       },
     });
     if (commit.skipped) {
@@ -1527,11 +1624,13 @@ function releaseThreadBatch(ids, signal) {
       continue;
     }
     const errors = [...commit.errors];
-    const keys = commit.queued.map((e) => jobKey(e.workspace, e.id));
-    if (keys.length) {
+    const queuedIds = commit.queued.map((e) => e.id);
+    if (queuedIds.length) {
       try {
-        const drained = ledger.drainPendingJobPurges(keys);
+        const drained = ledger.drainPendingJobPurges(queuedIds);
         purgedJobs += drained.purged;
+        retiredJobs += drained.retired;
+        for (const warn of drained.warnings) warnings.push(warn);
         for (const err of drained.errors) errors.push(err);
         if (drained.deferred > 0) {
           errors.push("jobs: " + drained.deferred + " active job(s) deferred for purge until terminal");
@@ -1544,13 +1643,16 @@ function releaseThreadBatch(ids, signal) {
     else released.push(id);
   }
 
-  const lines = [`Released: ${released.length}. Purged jobs: ${purgedJobs}.`];
+  const header = `Released: ${released.length}. Purged jobs: ${purgedJobs}.` +
+    (retiredJobs > 0 ? ` Retired (pending disk cleanup): ${retiredJobs}.` : "");
+  const lines = [header];
   for (const id of released) lines.push("Released: " + id + " (remains saved in Codex)");
   for (const entry of skipped) lines.push("Skipped: " + entry.id + " (" + entry.reason + ")");
   for (const entry of localSyncFailed) {
     lines.push("Local sync failed: " + entry.id + " (released: " + entry.errors.join("; ") + ")");
   }
-  return { released, skipped, localSyncFailed, purgedJobs, text: lines.join("\n") };
+  for (const warn of warnings) lines.push("Note: " + warn);
+  return { released, skipped, localSyncFailed, purgedJobs, retiredJobs, warnings, text: lines.join("\n") };
 }
 
 async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
@@ -1560,15 +1662,20 @@ async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
   const byId = new Map(codexList.map);
   await extendActiveAncestry(exe, cp, byId, collectOccupiedThreadsReadOnly(), signal);
   const cascade = buildCascadeMap([...byId.values()]);
+  const { data: ledgerSnap } = ledger.readSnapshotWithPending();
+  const { ordered, failed: orderFailed } = orderDeleteTargets(ids, byId, ledgerSnap.conversations);
   const deleted = [];
   const already_absent = [];
-  const failed = [];
+  const failed = [...orderFailed];
   const skipped = [];
   const localSyncFailed = [];
+  const retainedDescendants = [];
+  const warnings = [];
   let purgedJobs = 0;
+  let retiredJobs = 0;
   let cancelled = false;
 
-  for (const id of ids) {
+  for (const id of ordered) {
     if (signal?.aborted) { cancelled = true; break; }
     const beforeDispatch = () => {
       try {
@@ -1602,46 +1709,63 @@ async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
       continue;
     }
     const outcome = result.ok ? "deleted" : "already_absent";
-    const removeIds = [id];
-    const descendants = cascade.get(id) || [];
-    if (descendants.length) {
-      let localJobs = [];
-      try { localJobs = listAllJobs(); } catch {}
-      const localJobThreads = new Set(localJobs.map((j) => normalizeThreadId(j.threadId)).filter(Boolean));
-      for (const descId of descendants) {
-        if (!ledger.isTracked(descId) && !localJobThreads.has(descId)) continue;
-        try {
-          const check = await cp.readThread(exe, descId);
-          if (check?.state === "not_found") removeIds.push(descId);
-        } catch {}
-      }
+    // Commit root immediately before independently verifying cascade descendants.
+    const rootCommit = commitAndDrainThread(id);
+    purgedJobs += rootCommit.purged;
+    retiredJobs += rootCommit.retired;
+    for (const warn of rootCommit.warnings) warnings.push(warn);
+    if (rootCommit.errors.length) {
+      localSyncFailed.push({ id, outcome, errors: rootCommit.errors, retryable: true });
+    } else {
+      (result.ok ? deleted : already_absent).push(id);
     }
 
-    const errors = [];
-    for (const targetId of removeIds) {
-      let commit;
-      try { commit = ledger.commitThreadRemoval(targetId); }
-      catch (error) { errors.push("ledger: " + error.message); continue; }
-      for (const err of commit.errors) errors.push(err);
-      const keys = commit.queued.map((e) => jobKey(e.workspace, e.id));
-      if (keys.length) {
+    const descendants = cascade.get(id) || [];
+    if (descendants.length) {
+      let localJobThreads = new Set();
+      try {
+        localJobThreads = new Set(listAllJobs().map((j) => normalizeThreadId(j.threadId)).filter(Boolean));
+      } catch (error) {
+        warnings.push(`descendant scan for ${id} failed: ${error.message}`);
+      }
+      for (const descId of descendants) {
         try {
-          const drained = ledger.drainPendingJobPurges(keys);
-          purgedJobs += drained.purged;
-          for (const err of drained.errors) errors.push(err);
-          if (drained.deferred > 0) {
-            errors.push("jobs: " + drained.deferred + " active job(s) deferred for purge until terminal");
+          const tracked = ledger.isTracked(descId);
+          if (!tracked && !localJobThreads.has(descId)) continue;
+          const check = await cp.readThread(exe, descId);
+          if (check?.state === "not_found") {
+            const descCommit = commitAndDrainThread(descId);
+            purgedJobs += descCommit.purged;
+            retiredJobs += descCommit.retired;
+            for (const warn of descCommit.warnings) warnings.push(warn);
+            if (descCommit.errors.length) {
+              retainedDescendants.push({
+                id: descId,
+                parentId: id,
+                reason: `local sync failed: ${descCommit.errors.join("; ")} (manage ${descId} directly)`,
+              });
+            }
+          } else {
+            retainedDescendants.push({
+              id: descId,
+              parentId: id,
+              reason: `remote state is ${check?.state || "unknown"}; local record retained (manage ${descId} directly)`,
+            });
           }
         } catch (error) {
-          errors.push("jobs: " + error.message);
+          retainedDescendants.push({
+            id: descId,
+            parentId: id,
+            reason: `${error.message}; local record retained (manage ${descId} directly)`,
+          });
         }
       }
     }
-    if (errors.length) localSyncFailed.push({ id, outcome, errors, retryable: true });
-    else (result.ok ? deleted : already_absent).push(id);
   }
 
-  const lines = [`Deleted: ${deleted.length}. Already absent: ${already_absent.length}. Purged jobs: ${purgedJobs}.`];
+  const header = `Deleted: ${deleted.length}. Already absent: ${already_absent.length}. Purged jobs: ${purgedJobs}.` +
+    (retiredJobs > 0 ? ` Retired (pending disk cleanup): ${retiredJobs}.` : "");
+  const lines = [header];
   for (const id of deleted) lines.push("Deleted: " + id);
   for (const id of already_absent) lines.push("Already absent: " + id);
   for (const entry of skipped) lines.push("Skipped: " + entry.id + " (" + entry.reason + ")");
@@ -1649,8 +1773,12 @@ async function deleteThreadBatch(exe, cp, ids, codexList, signal) {
   for (const entry of localSyncFailed) {
     lines.push("Local sync failed: " + entry.id + " (" + entry.outcome + ": " + entry.errors.join("; ") + ")");
   }
+  for (const entry of retainedDescendants) {
+    lines.push(`Retained descendant: ${entry.id} (from ${entry.parentId}: ${entry.reason})`);
+  }
+  for (const warn of warnings) lines.push("Note: " + warn);
   if (cancelled) lines.push("Cancelled before dispatching the remaining deletions.");
-  return { deleted, already_absent, skipped, failed, localSyncFailed, purgedJobs, cancelled, text: lines.join("\n") };
+  return { deleted, already_absent, skipped, failed, localSyncFailed, retainedDescendants, purgedJobs, retiredJobs, warnings, cancelled, text: lines.join("\n") };
 }
 
 function threadRow(thread, occupied) {
@@ -1762,13 +1890,17 @@ export async function conversationsCommand(
   const ownCp = !controlPlane;
 
   try {
-    syncPendingLedger({ drainPurges: action === "release" || action === "delete" });
+    const isWriteAction = action === "release" || action === "delete";
+    if (isWriteAction) {
+      syncPendingLedger({ drainPurges: true });
+    }
+    const readSnapshot = isWriteAction ? null : ledger.readSnapshotWithPending().data;
 
     if (action === "show") {
       if (idList.length !== 1) throw new UserError("Specify exactly one full thread UUID to inspect.");
-      const { ids: matched, errors } = ledger.resolveIds(idList);
+      const { ids: matched, errors } = ledger.resolveIds(idList, { snapshot: readSnapshot });
       if (errors.length) throw new UserError(errors[0]);
-      const entry = ledger.get(matched[0]);
+      const entry = ledger.get(matched[0], { snapshot: readSnapshot });
       const lines = [
         `Thread: ${entry.id}`,
         `Kind: ${entry.kind}${entry.forkedFrom ? ` (forked from ${entry.forkedFrom})` : ""}`,
@@ -1799,15 +1931,17 @@ export async function conversationsCommand(
         throw new UserError("Could not list Codex threads: " + (codexList?.detail || "Codex unavailable or incomplete listing"));
       }
       if (targets) {
-        const { ids: matched, errors } = ledger.resolveIds(targets);
+        const { ids: matched, errors } = ledger.resolveIds(targets, { snapshot: readSnapshot });
         if (errors.length) throw new UserError(errors.join("\n"));
-        const entries = matched.map((id) => ledger.get(id)).filter(Boolean);
+        const entries = matched.map((id) => ledger.get(id, { snapshot: readSnapshot })).filter(Boolean);
         const missing = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
         const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds: missing });
         return { ...deletionPreview(annotated, codexList, { signal }), scope: null };
       }
       const cleanScope = scope ?? "workspace";
-      const entries = cleanScope === "all" ? ledger.list() : ledger.list({ workspace: root });
+      const entries = cleanScope === "all"
+        ? ledger.list({ snapshot: readSnapshot })
+        : ledger.list({ workspace: root, snapshot: readSnapshot });
       const missing = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
       const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds: missing });
       const preview = deletionPreview(annotated, codexList, {
@@ -1820,10 +1954,10 @@ export async function conversationsCommand(
     const effectiveScope = scope ?? "session";
     const displayScope = effectiveScope === "session" && !activeHostSession ? "workspace" : effectiveScope;
     const filter = displayScope === "all"
-      ? {}
+      ? { snapshot: readSnapshot }
       : displayScope === "workspace"
-        ? { workspace: root }
-        : { workspace: root, hostSession: activeHostSession };
+        ? { workspace: root, snapshot: readSnapshot }
+        : { workspace: root, hostSession: activeHostSession, snapshot: readSnapshot };
     const entries = ledger.list(filter);
     const verifiedMissingIds = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
     const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds });
@@ -1844,15 +1978,25 @@ export async function conversationsCommand(
   }
 }
 
-function resolveJobAcrossWorkspaces(id, preferredRoot, allJobs) {
-  const hits = allJobs.filter((j) => j.id === id);
-  if (!hits.length) return { job: null, reason: "not found" };
-  if (hits.length === 1) return { job: hits[0], reason: null };
-  if (preferredRoot) {
-    const scoped = hits.filter((j) => j.workspace === preferredRoot);
-    if (scoped.length === 1) return { job: scoped[0], reason: null };
+function lookupJobStrict(id, workspaceRoot) {
+  const paths = jobPaths(id);
+  if (!existsSync(paths.dir)) {
+    return { job: null, reason: workspaceRoot ? `not found in workspace ${workspaceRoot}` : "not found", error: null };
   }
-  return { job: null, reason: "job ID exists in multiple workspaces; specify workspace" };
+  let strict;
+  try {
+    strict = readJsonStrict(paths.meta);
+  } catch (error) {
+    return { job: null, reason: null, error: "jobs: " + error.message };
+  }
+  if (!strict.exists || !strict.data || strict.data.id !== id) {
+    return { job: null, reason: null, error: "jobs: missing or invalid metadata for job " + id };
+  }
+  const job = strict.data;
+  if (workspaceRoot && (!job.workspace || canonicalPath(job.workspace) !== canonicalPath(workspaceRoot))) {
+    return { job: null, reason: `not found in workspace ${workspaceRoot}`, error: null };
+  }
+  return { job, reason: null, error: null };
 }
 
 function standaloneJobEligibility(job, trackedMap) {
@@ -1935,9 +2079,9 @@ export async function jobsCommand(
   const root = cleanScope === "workspace" ? (preferredRoot || resolveWorkspaceRoot(process.cwd())) : preferredRoot;
 
   if (action === "clean") {
-    syncPendingLedger({ drainPurges: false });
     await reconcileAllActiveJobs(signal, true);
-    const trackedMap = Object.fromEntries(ledger.list().map((c) => [c.id, c]));
+    const { data: snapshot } = ledger.readSnapshotWithPending();
+    const trackedMap = snapshot.conversations;
     const trackedSet = new Set(Object.keys(trackedMap));
     const candidates = [];
     const skipped = [];
@@ -1945,7 +2089,7 @@ export async function jobsCommand(
     const showWorkspace = Boolean(targets || cleanScope === "all");
 
     const addCandidate = (job) => {
-      const hasTranscript = existsSync(jobPaths(job.workspace, job.id).transcriptDir);
+      const hasTranscript = existsSync(jobPaths(job.id).transcriptDir);
       candidates.push({
         jobId: job.id,
         kind: job.kind ?? null,
@@ -1963,10 +2107,10 @@ export async function jobsCommand(
     };
 
     if (targets) {
-      const allJobs = listAllJobs({ strict: true });
       for (const id of targets) {
         throwIfAborted(signal);
-        const { job, reason } = resolveJobAcrossWorkspaces(id, preferredRoot, allJobs);
+        const { job, reason, error } = lookupJobStrict(id, preferredRoot);
+        if (error) throw new UserError(error);
         if (!job) {
           skipped.push({ id, reason });
           rows.push("  " + id + " - skipped. " + reason);
@@ -1974,7 +2118,7 @@ export async function jobsCommand(
         }
         const elig = standaloneJobEligibility(job, trackedMap);
         if (!elig.ok) {
-          const hasTranscript = existsSync(jobPaths(job.workspace, job.id).transcriptDir);
+          const hasTranscript = existsSync(jobPaths(job.id).transcriptDir);
           skipped.push({ id, reason: elig.reason });
           rows.push(standaloneJobRow(job, { showWorkspace, hasTranscript }) + " - skipped. " + elig.reason);
           continue;
@@ -1991,7 +2135,7 @@ export async function jobsCommand(
         if (!all && (updatedMs == null || nowMs - updatedMs < maxAgeMs)) continue;
         const elig = standaloneJobEligibility(job, trackedMap);
         if (!elig.ok) {
-          const hasTranscript = existsSync(jobPaths(job.workspace, job.id).transcriptDir);
+          const hasTranscript = existsSync(jobPaths(job.id).transcriptDir);
           skipped.push({ id: job.id, reason: elig.reason });
           rows.push(standaloneJobRow(job, { showWorkspace, hasTranscript }) + " - skipped. " + elig.reason);
           continue;
@@ -2012,20 +2156,19 @@ export async function jobsCommand(
   syncPendingLedger({ drainPurges: false });
   await reconcileAllActiveJobs(signal, true);
   const deleted = [];
+  const retired = [];
   const skipped = [];
   const failed = [];
 
   for (const id of targets) {
     throwIfAborted(signal);
     const check = ledger.withSyncedLedgerLock((data) => {
-      let allJobs;
-      try { allJobs = listAllJobs({ strict: true }); }
-      catch (error) { return { error: "jobs: " + error.message }; }
-      const { job, reason } = resolveJobAcrossWorkspaces(id, preferredRoot, allJobs);
+      const { job, reason, error } = lookupJobStrict(id, preferredRoot);
+      if (error) return { error };
       if (!job) return { skip: reason };
       const elig = standaloneJobEligibility(job, data.conversations);
       if (!elig.ok) return { skip: elig.reason };
-      return { target: { workspace: job.workspace, id: job.id } };
+      return { target: { id: job.id, workspace: job.workspace } };
     });
     if (check.error) {
       failed.push({ id, error: check.error });
@@ -2035,10 +2178,13 @@ export async function jobsCommand(
       skipped.push({ id, reason: check.skip });
       continue;
     }
-    const res = purgeStandaloneJobDir(check.target.workspace, check.target.id);
+    const res = purgeStandaloneJobDir(check.target);
     if (res.status === "purged" || res.status === "gone") {
-      try { ledger.clearPendingJobPurge(check.target.workspace, check.target.id); } catch {}
+      try { ledger.clearPendingJobPurge(check.target.id); } catch {}
       deleted.push(id);
+    } else if (res.status === "retired") {
+      try { ledger.clearPendingJobPurge(check.target.id); } catch {}
+      retired.push({ id, warning: res.warning });
     } else if (res.status === "deferred") {
       skipped.push({ id, reason: res.reason });
     } else {
@@ -2047,11 +2193,14 @@ export async function jobsCommand(
   }
   try { ledger.drainPendingJobPurges(); } catch {}
 
-  const lines = [`Deleted: ${deleted.length}.`];
+  const header = `Deleted: ${deleted.length}.` +
+    (retired.length > 0 ? ` Retired (pending disk cleanup): ${retired.length}.` : "");
+  const lines = [header];
   for (const id of deleted) lines.push("Deleted: " + id);
+  for (const entry of retired) lines.push("Retired: " + entry.id + (entry.warning ? " (" + entry.warning + ")" : ""));
   for (const entry of skipped) lines.push("Skipped: " + entry.id + " (" + entry.reason + ")");
   for (const entry of failed) lines.push("Failed: " + entry.id + " (" + entry.error + ")");
-  return { deleted, skipped, failed, text: lines.join("\n") };
+  return { deleted, retired, skipped, failed, text: lines.join("\n") };
 }
 
 export async function setupCommand(

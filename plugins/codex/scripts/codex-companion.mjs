@@ -49,7 +49,7 @@ function printHelp() {
     "agy-codex companion CLI",
     "",
     "Run commands:   ask | plan | research | review | adversarial-review | rescue | transfer",
-    "Job commands:   status [jobId] | result <jobId> [--mode <full|range> --start-line <n> --max-lines <n>]",
+    "Job commands:   status [jobId] | result <jobId> [--mode <full|summary|slice> --start-line <n> --max-lines <n>]",
     "                result <jobId> --save-to <path> [--overwrite] | cancel [jobId|--all|--force]",
     "                jobs <clean|delete>",
     "Status list:    --scope <workspace|all> --state <all|active|finished>",

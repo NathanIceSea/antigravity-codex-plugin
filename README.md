@@ -272,9 +272,10 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
 - **Releasing and interactive thread deletion:**
   - `/codex conversations list` (default `--scope session`, falling back to `workspace`) and
     `/codex conversations clean` (either explicit `<uuid...>` or filtered by `--scope workspace|all`,
-    default `workspace`, with `--older-than 7d` or `--all`) are 100% read-only previews: threads
-    removed externally in Codex are marked `[missing in Codex]` rather than silently dropped, and
-    no confirmation state or deletions are written.
+    default `workspace`, with `--older-than 7d` or `--all`) keep the thread ledger, `ledger.ack`,
+    and job directories strictly read-only (active-job liveness checks may still reconcile
+    `meta.json`): threads removed externally in Codex are marked `[missing in Codex]` rather than
+    silently dropped, and no confirmation state or deletions are written.
   - `/codex conversations release <uuid...>` removes tracked thread(s) from plugin management and
     purges their associated plugin jobs, logs, and unexported outputs while keeping the thread saved
     in Codex (export first with `/codex export` if you want to keep an output).
@@ -315,10 +316,10 @@ omits answer excerpts so export can be used without loading the answer into cont
 When launched by Antigravity, plugin data is stored under `${PLUGIN_DATA}`. In standalone CLI mode
 it defaults to `~/.agy-codex` (overridable via `AGY_CODEX_HOME`):
 
-- `jobs/<workspace-key>/<job-id>/` - `meta.json`, `spec.json`, `progress.log`, immutable
-  `output.<nonce>.md`, `ledger.ack`, and private `transcript/` copies for handoffs (retained until
-  cleared via `conversations release/delete` for tracked-thread jobs, or `jobs delete` for
-  standalone jobs).
+- `jobs/<job-id>/` - globally unique job directories containing `meta.json`, `spec.json`,
+  `progress.log`, immutable `output.<nonce>.md`, `ledger.ack`, and private `transcript/` copies for
+  handoffs (retained until cleared via `conversations release/delete` for tracked-thread jobs, or
+  `jobs delete` for standalone jobs; atomic directory retirement uses `jobs/.purging/`).
 - `conversations.json` - tracked thread ledger.
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` metadata (`0600`).
 - `config.json`, `models.json`, `state.json`, and `runtime/wait-server-<pid>-<nonce>.json`.
@@ -330,17 +331,21 @@ it defaults to `~/.agy-codex` (overridable via `AGY_CODEX_HOME`):
 npm test
 
 # Live smoke test against your real local Codex CLI
-# Default: zero-model command probe + one read-only turn
+# Default: zero-model probe, live models, real MCP + WaitServer IPC read-only turn, --resume, and cleanup checks
 CODEX_SMOKE=1 npm run smoke
 
-# Add workspace-write and git-commit approval checks
+# Add workspace-write rescue edit and live git-commit approval-guard probe
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 npm run smoke
+
+# Add full protocol coverage (structured review outputSchema, --native-review, --fork + release, transfer + jobs, live cancel)
+CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 CODEX_SMOKE_FULL=1 npm run smoke
 ```
 
 In Windows PowerShell:
 
 ```powershell
 $env:CODEX_SMOKE = '1'; npm run smoke
+$env:CODEX_SMOKE = '1'; $env:CODEX_SMOKE_WRITE = '1'; $env:CODEX_SMOKE_FULL = '1'; npm run smoke
 ```
 
 Architecture, invariants, and maintainer guidance are documented in

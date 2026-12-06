@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { isJobId } from "../plugins/codex/scripts/lib/args.mjs";
 import { COMPANION, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 function runCompanion(args, env, cwd) {
@@ -74,8 +75,8 @@ describe("CLI companion end-to-end", () => {
       assert.match(duplicate.stderr, /--prompt was given more than once/);
       assert.equal(existsSync(dupPath), false);
 
-      const jobId = /\bjob (\d{8}-\d{6}-[a-z0-9]{4})\b/.exec(exact.stdout)?.[1];
-      assert.ok(jobId);
+      const jobId = /\bjob (\S+)\b/.exec(exact.stdout)?.[1];
+      assert.ok(isJobId(jobId), `expected valid jobId, got: ${jobId}`);
       const threadId = /\bthread ([0-9a-f-]{36})\b/i.exec(exact.stdout)?.[1];
       assert.ok(threadId);
       assert.notEqual(runCompanion(["result"], env, repo).status, 0);
@@ -125,8 +126,8 @@ describe("CLI companion end-to-end", () => {
       // Transfer standalone job lifecycle through CLI `jobs clean <id>` and `jobs delete <id>`
       const transfer = runCompanion(["transfer", "--prompt", "handoff summary"], env, repo);
       assert.equal(transfer.status, 0, transfer.stderr);
-      const transferJobId = /\bjob (\d{8}-\d{6}-[a-z0-9]{4})\b/.exec(transfer.stdout)?.[1];
-      assert.ok(transferJobId);
+      const transferJobId = /\bjob (\S+)\b/.exec(transfer.stdout)?.[1];
+      assert.ok(isJobId(transferJobId), `expected valid transfer jobId, got: ${transferJobId}`);
       const cliJobsCleanOne = runCompanion(["jobs", "clean", transferJobId], env, repo);
       assert.equal(cliJobsCleanOne.status, 0, cliJobsCleanOne.stderr);
       assert.ok(cliJobsCleanOne.stdout.includes(transferJobId));

@@ -188,7 +188,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
   - 续聊、分叉和线程管理（`show` / `release` / `clean` / `delete`）的显式线程 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID。
   - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
 - **释放与交互删除**：
-  - `/codex conversations list`（默认 `--scope session`，无宿主会话回退 `workspace`）和 `/codex conversations clean`（支持按显式 `<uuid...>` 预览，或按 `--scope workspace|all`（默认 `workspace`）配合 `--older-than 7d` / `--all` 筛选预览）均为 100% 只读：在 Codex 端已缺失的受管线程会标为 `[missing in Codex]`，不自动删台账或清理任务，也不写确认状态。
+  - `/codex conversations list`（默认 `--scope session`，无宿主会话回退 `workspace`）和 `/codex conversations clean`（支持按显式 `<uuid...>` 预览，或按 `--scope workspace|all`（默认 `workspace`）配合 `--older-than 7d` / `--all` 筛选预览）对线程台账、`ledger.ack` 与任务清理队列严格只读（活跃任务存活状态仍可按需对账 `meta.json`）：在 Codex 端已缺失的受管线程会标为 `[missing in Codex]`，不自动删台账或清理任务，也不写确认状态。
   - `/codex conversations release <uuid...>` 将线程移出插件管理，并级联清除其关联的插件任务、日志与未导出结果（Codex 端对话仍完整保留；如需留存某次输出请先用 `/codex export` 导出）。
   - 删除时，Antigravity 会列明子代理级联影响及本地任务清理范围并让用户选择，再提交确认过的完整 UUID。插件工作流面向交互式 Antigravity 会话，不支持无头模式。
   - 手工使用独立 CLI 时，可先预览，再运行 `codex-companion.mjs conversations delete <uuid...>`，删除 Codex 远端线程并级联清除关联的插件任务与未导出结果。
@@ -208,7 +208,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 
 在 Antigravity 内运行时数据保存在宿主分配的 `${PLUGIN_DATA}` 目录；独立 CLI 运行时默认保存在 `~/.agy-codex`（可用 `AGY_CODEX_HOME` 覆盖）：
 
-- `jobs/<workspace-key>/<job-id>/` - `meta.json`、`spec.json`、`progress.log`、不可变输出 `output.<nonce>.md`、`ledger.ack` 及交接私有 `transcript/` 副本（受管对话任务随 `conversations release/delete` 清除；独立任务经 `jobs delete` 手动清除，不再自动滚删）。
+- `jobs/<job-id>/` - 全局唯一任务目录，包含 `meta.json`、`spec.json`、`progress.log`、不可变输出 `output.<nonce>.md`、`ledger.ack` 及交接私有 `transcript/` 副本（受管对话任务随 `conversations release/delete` 清除；独立任务经 `jobs delete` 手动清除，不再自动滚删；目录删除先原子退役至 `jobs/.purging/` 再物理清除）。
 - `conversations.json` - 插件线程台账。
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` 钩子静默记录的宿主会话信息（权限 `0600`）。
 - `config.json`、`models.json`、`state.json` 与 `runtime/wait-server-<pid>-<nonce>.json`。
@@ -220,17 +220,21 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 npm test
 
 # 针对本机真实 codex CLI 的实弹冒烟测试
-# 默认运行：零模型调用的只读命令探针 + 一条只读回合
+# 默认档：只读探针、实时模型列表、真实 MCP + WaitServer IPC 只读回合、--resume 与清理闭环断言
 CODEX_SMOKE=1 npm run smoke
 
-# 附加工作区写入与 git commit 审批拦截检查
+# 写入档：附加工作区改文件与真实 git commit 审批拦截探针
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 npm run smoke
+
+# 全协议档：附加结构化 review（真实 outputSchema）、--native-review、--fork + release、transfer + jobs 与实时中断取消
+CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 CODEX_SMOKE_FULL=1 npm run smoke
 ```
 
 Windows PowerShell：
 
 ```powershell
 $env:CODEX_SMOKE = '1'; npm run smoke
+$env:CODEX_SMOKE = '1'; $env:CODEX_SMOKE_WRITE = '1'; $env:CODEX_SMOKE_FULL = '1'; npm run smoke
 ```
 
 完整架构、核心不变量与维护指南见 [docs/design.md](docs/design.md)。

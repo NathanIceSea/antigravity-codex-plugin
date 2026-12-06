@@ -717,6 +717,12 @@ async function handleRequest(msg) {
         }
       }
     }
+    for (const t of Object.values(st.threads)) {
+      if (!toRemove.has(t.id) && t.forkedFromId && toRemove.has(t.forkedFromId)) {
+        send({ id, error: { code: -32600, message: `cannot delete thread ${params.threadId}: forked history still references it` } });
+        return;
+      }
+    }
     if (process.env.FAKE_CODEX_DELETE_UNKNOWN === "1") {
       const descendant = [...toRemove].find((target) => target !== params.threadId);
       if (descendant) { delete st.threads[descendant]; saveState(st); }

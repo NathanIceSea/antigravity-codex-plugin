@@ -295,8 +295,10 @@ queued -> cancelled | failed
 
 - Workers write to an immutable owner-scoped file `output.<nonce>.md` (`O_EXCL`) and publish
   `outputFile`, terminal `status`, optional `cancelNotice` (when a late cancel coerces `done` to
-  `cancelled`), and a globally unique `ledgerOp.opId` (`job:<workspaceKey>:<id>:<nonce>`) inside
-  one atomic `meta.json` replacement. Legacy `output.md` remains readable.
+  `cancelled`), and a globally unique `ledgerOp.opId` (`job:<id>:<nonce>`) inside one atomic
+  `meta.json` replacement under flat `<dataDir>/jobs/<job-id>/` (allocated exclusively with a
+  cryptographic 16-hex 64-bit suffix lexically disjoint from 36-char thread UUIDs). Legacy
+  `output.md` remains readable.
 - `ledger.syncJobOps` replays unacknowledged ops in `conversations.lock`, applying `track` before
   `touch`, persisting `conversations.json` with `appliedOps[opId]`, writing per-job `ledger.ack`,
   and then draining `appliedOps[opId]`. Jobs are never auto-pruned by a rolling count cap; instead,
@@ -367,35 +369,47 @@ code-based exception** for `codex app-server`:
 
 - **Strict ledger loading without permanent tombstones:** corrupted `conversations.json` throws
   rather than silently wiping state. The ledger stores only currently managed threads
-  (`conversations`), in-flight `appliedOps`, and a normally empty `pendingJobPurges` retry queue
-  for exact snapshotted job directories. Legacy `released` / `deletedThreads` fields are ignored
-  on read and never written back. `lastUsedAt` advances monotonically; activity calculation keeps
+  (`conversations`), monotonic `revision`, in-flight `appliedOps`, and a normally empty
+  `pendingJobPurges` retry queue for exact snapshotted job directories (`{ id, workspace,
+  threadId }`). `lastUsedAt` advances monotonically; activity calculation keeps
   `max(codexAt, lastUsedAt)` when both timestamps are finite and falls back cleanly when either is
   missing.
-- **Read-only listing and previews (zero ledger/job deletion):** listing queries both
-  `archived: false` and `archived: true` with `modelProviders: []` and all 10 `sourceKinds`
-  (falling back cleanly if an older Codex rejects `sourceKinds`). Entries absent from `thread/list`
-  are individually verified via `thread/read` and marked `missing` (`[missing in Codex]`) without
-  removing them from the ledger or purging their jobs. `codex_conversations(action="clean")`
-  unifies explicit UUID previews (`ids=[...]`) and filter previews (`scope="workspace"|"all"`,
-  default `"workspace"`, `olderThan` default `"7d"` or `all: true`), returning candidates
-  (including verified missing threads), skipped entries, and known descendant UUIDs without storing
-  confirmation state or deleting threads.
+- **Read-only listing and previews (zero ledger/ACK/purge writes):** read-only views (`status`
+  list, `conversations list`/`show`/`clean`, `jobs clean`) read one in-memory snapshot overlaying
+  unacknowledged `ledgerOp`s via `revision`-checked reads without acquiring `conversations.lock` or
+  writing `conversations.json`, `ledger.ack`, or `pendingJobPurges` (active-job liveness checks may
+  still update `meta.json`). Listing queries both `archived: false` and `archived: true` with
+  `modelProviders: []` and all 10 `sourceKinds` (falling back cleanly if an older Codex rejects
+  `sourceKinds`). Entries absent from `thread/list` are individually verified via `thread/read` and
+  marked `missing` (`[missing in Codex]`) without removing them from the ledger or purging their
+  jobs. `codex_conversations(action="clean")` unifies explicit UUID previews (`ids=[...]`) and
+  filter previews (`scope="workspace"|"all"`, default `"workspace"`, `olderThan` default `"7d"` or
+  `all: true`), returning candidates (including verified missing threads), skipped entries, and
+  known descendant UUIDs without storing confirmation state or deleting threads.
 - **Unified cascading `release` and `delete`:**
   - Both validate and deduplicate the full UUID batch first and guard against global active
     occupancy (both `job.threadId` and active `job.forkedFromThreadId`; `delete` also checks
     spawned subagent descendants and requires complete archive/source coverage and verified active
-    ancestry).
-  - Under a single `conversations.lock` transaction (never nesting `meta.lock`), each eligible
-    thread settles pending `ledgerOp` acknowledgements, leaves `conversations`, and enqueues its
-    exact associated job directories (`job.threadId === id`, never forked child threads) into
-    `pendingJobPurges`. Outside the lock, exact snapshotted terminal & acknowledged job directories
-    are deleted and removed from `pendingJobPurges` (`updateJob`, `finishJob`, `beat`, `appendLog`,
-    and `ledger.ack` never recreate deleted job directories). Failures (such as locked files on
-    Windows) or jobs active during a remote `delete` RPC remain in `pendingJobPurges` for exact
-    retry and are reported in `localSyncFailed` without re-scanning by thread UUID.
-  - Both return structured outcomes including `purgedJobs` (`release` keeps the Codex thread saved
-    in Codex; `delete` removes it in Codex too). Users should export any result they want to keep
+    ancestry). For `delete`, known fork dependencies (`forkedFromId` / `forkedFrom`) strictly within
+    the explicit target set are deterministically ordered child-before-parent (picking the earliest
+    input position among runnable items; conflicting parent metadata or cycles fail closed before
+    dispatch, and unselected forks are never added).
+  - Inside a single `conversations.lock` transaction (never nesting `meta.lock`), `commitThreadRemoval`
+    runs strict job scanning first so a corrupted job fails closed with zero ledger writes, then
+    replays pending `ledgerOp`s, checks preconditions, removes the thread from `conversations`, and
+    enqueues its exact associated job directories (`job.threadId === id`, never forked child threads)
+    into `pendingJobPurges`. Outside the lock, each verified terminal & acknowledged directory is
+    atomically retired under `meta.lock` via `renameSync` into `<jobsRoot>/.purging/` (missing
+    `meta.json` fails closed) and physically removed outside the lock (`updateJob`, `finishJob`,
+    `beat`, `appendLog`, `requestCancel`, and `ledger.ack` never recreate deleted directories).
+    Write paths sweep any deferred `.purging/` entries boundedly.
+  - Both return structured outcomes separating `purgedJobs` (physically removed) from `retiredJobs`
+    (atomically removed from live state with physical cleanup deferred to `.purging/`). `release`
+    keeps the Codex thread saved in Codex; `delete` commits root local state before independently
+    verifying and committing any confirmed `not_found` subagent descendants (any unconfirmed or
+    unsynced descendant is reported separately in `retainedDescendants` by its own UUID so callers
+    manage it directly rather than retrying the already-removed root). Users should export any
+    result they want to keep with `codex_export_result` before releasing or deleting a thread.
     with `codex_export_result` before releasing or deleting a thread.
 - **Selection and dispatch for `delete`:** the plugin workflow supports interactive Antigravity
   sessions only. The host agent follows the SKILL and uses `ask_question` to obtain the user's
@@ -421,9 +435,9 @@ code-based exception** for `codex app-server`:
     and deleted explicitly via `codex_jobs(action="delete", ids=[...])` after interactive
     confirmation. Active jobs and tracked-thread jobs are always skipped by `codex_jobs`.
 - **Unified 7-day soft nudges (`>= 1` stale item):** at the end of a run, the footer notes any
-  tracked threads inactive for > 7 days and any terminal standalone jobs whose last update
-  (`updatedAt || endedAt || createdAt`) is > 7 days old, tailoring the command hint to the current
-  workspace vs `--scope all` when stale items exist only in other workspaces.
+  tracked threads not used through the plugin for > 7 days and any terminal standalone jobs whose
+  last update (`updatedAt || endedAt || createdAt`) is > 7 days old, tailoring the command hint to
+  the current workspace vs `--scope all` when stale items exist only in other workspaces.
 - **Unified `scope` / `--scope` naming:** `conversations list` defaults to `session` (falling back
   to `workspace`); `status` list (without `threadId`), `conversations clean` (without `ids`), and
   `jobs clean` (without `ids`) all default to `workspace`. `--all` means only "all active jobs in
@@ -471,10 +485,18 @@ fingerprint, and exposes `supportedReasoningEfforts`, `defaultReasoningEffort`, 
   RPC/runtime retries, jobs/locks/ledger/transcript, MCP `2025-06-18` + WaitServer E2E, P1
   parent-kill and cleanup races, and closing contracts.
 - **Live smoke test (`CODEX_SMOKE=1 npm run smoke`):** runs against the real local `codex` binary
-  in an isolated temp git repo and cleans up its created Codex threads on exit. Default mode checks
-  the zero-model `setup --probe` and one read-only turn (verifying disk content and `HEAD`
-  unchanged); setting `CODEX_SMOKE_WRITE=1` adds a `rescue` edit, `git commit` approval interception
-  in `meta.json`, and `HEAD` invariance.
+  in an isolated temp git repo with explicit remote/local cleanup assertions:
+  - Default (`CODEX_SMOKE=1`): zero-model `setup --probe`, live `models --refresh`, real MCP server
+    handshake (`initialize`, `tools/list`, `codex_setup`, `codex_models`), a read-only turn via MCP
+    `codex_start` + `WaitServer` IPC + `codex_result`/`codex_export_result`, a CLI `--resume` turn
+    with `status --thread-id`, disk/`HEAD` invariance, and explicit `conversations list`/`clean`/`delete`
+    cascade verification.
+  - Write (`CODEX_SMOKE_WRITE=1`): adds a `rescue` workspace edit, a live programmatic approval-guard
+    probe verifying real `item/commandExecution/requestApproval` decline of `git commit`, and `HEAD`
+    invariance.
+  - Full (`CODEX_SMOKE_FULL=1`): adds structured `review` (real `outputSchema` validation),
+    `--native-review` (`review/start`), `--fork` + `conversations release`, `transfer` + `jobs clean`/
+    `delete` (with private transcript copy), and live MCP `codex_cancel` (`turn/interrupt`).
 - **When changing protocol or lifecycle code:**
   1. Keep all wire framing and `codex app-server` quirks isolated in `lib/codex-rpc.mjs` and
      `lib/codex-runtime.mjs`.

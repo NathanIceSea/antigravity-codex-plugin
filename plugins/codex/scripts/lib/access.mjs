@@ -233,9 +233,11 @@ function hitsDotGit(targetPath, dotGit, root = null) {
 function commandActionsTargetDotGit(actions, cwd, dotGit, root = null) {
   if (!Array.isArray(actions) || !dotGit) return null;
   for (const a of actions) {
+    const action = a?.type || "access";
+    if (action === "read" || action === "listFiles") continue;
     if (a?.path) {
       const abs = resolve(cwd, a.path);
-      if (hitsDotGit(abs, dotGit, root)) return { action: a.type || "access", path: abs };
+      if (hitsDotGit(abs, dotGit, root)) return { action, path: abs };
     }
   }
   return null;
@@ -320,7 +322,7 @@ export function evaluateApproval(method, params = {}, guard) {
         return deny("command", label, "running commands outside the workspace is blocked at the write level");
       }
       const gitHit = commandActionsTargetDotGit(params.commandActions, cwd, guard.dotGit, guard.root);
-      if (gitHit && gitHit.action !== "read" && gitHit.action !== "listFiles") {
+      if (gitHit) {
         return deny("command", label, "modifying .git is blocked at the write level");
       }
     }

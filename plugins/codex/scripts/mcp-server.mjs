@@ -460,7 +460,7 @@ export class CodexMcpServer {
       );
 
       if (this.closing || signal?.aborted) {
-        failQueuedJob(prep.root, prep.id, "cancelled before worker started", { cancelled: true });
+        failQueuedJob(prep.id, "cancelled before worker started", { cancelled: true });
         if (signal?.aborted) throw Object.assign(new Error("Tool call cancelled."), { code: "ABORT_ERR" });
         throw new UserError("Codex MCP server is shutting down; cancelled queued job.");
       }

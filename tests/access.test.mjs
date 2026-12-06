@@ -166,6 +166,27 @@ describe("access levels & programmatic approval engine", () => {
       }, writeCfg.guard);
       assert.equal(rGitAction.response.decision, "decline");
 
+      const rMixedGitActions = evaluateApproval("item/commandExecution/requestApproval", {
+        command: "node script.mjs",
+        cwd: root,
+        commandActions: [
+          { type: "read", path: ".git/HEAD" },
+          { type: "listFiles", path: ".git" },
+          { type: "write", path: ".git/config" },
+        ],
+      }, writeCfg.guard);
+      assert.equal(rMixedGitActions.response.decision, "decline", "a preceding .git read must not mask a later .git write");
+
+      const rReadOnlyGitActions = evaluateApproval("item/commandExecution/requestApproval", {
+        command: "node script.mjs",
+        cwd: root,
+        commandActions: [
+          { type: "read", path: ".git/HEAD" },
+          { type: "listFiles", path: ".git" },
+        ],
+      }, writeCfg.guard);
+      assert.equal(rReadOnlyGitActions.response.decision, "accept");
+
       const rNetWrite = evaluateApproval("item/commandExecution/requestApproval", {
         command: "curl https://example.com", cwd: root, networkApprovalContext: { host: "example.com" },
       }, writeCfg.guard);

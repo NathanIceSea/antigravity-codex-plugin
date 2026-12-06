@@ -692,6 +692,7 @@ async function runCodexTurnOnce(exe, opts, hooks, budget, stop, initializeRetry 
     const turnId = activeTurnId || observedStart;
     if (!activeThreadId || !turnId || client.closed) return;
     interruptSent = true;
+    hooks.onEvent?.({ kind: "interrupt", turnId });
     client.request("turn/interrupt", { threadId: activeThreadId, turnId }, { timeoutMs: INTERRUPT_GRACE_MS })
       .catch(() => {});
   };

@@ -4,14 +4,17 @@
 //   - Strict JSON reading (corrupted ledger throws rather than wiping state);
 //   - Zero permanent tombstones: only currently managed threads live in `conversations`,
 //     with a normally empty `pendingJobPurges` queue for crash/EBUSY retry of exact
-//     snapshotted job directories;
+//     snapshotted job directories (`{ id, workspace, threadId }`);
+//   - Pure read-only snapshot overlay (`readSnapshotWithPending`) with revision consistency
+//     checks so queries never write `conversations.json` or `ledger.ack`;
 //   - Idempotent job op replay (`appliedOps`) with monotonic `lastUsedAt`;
 //   - Short ledger transactions and durable acknowledgement of applied job operations.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isThreadId } from "./args.mjs";
 import {
-  JOB_ID_RE, jobKey, jobLedgerAcknowledged, listAllJobs, purgeJobDir, readJob, withLock, writeJobLedgerAck,
+  JOB_ID_RE, jobLedgerAcknowledged, listAllJobs, purgeJobDir, readJob, sweepPurgingDirs,
+  withLock, writeJobLedgerAck,
 } from "./jobs.mjs";
 import { dataDir, ensureDir, normalizeThreadId, readJsonStrict, writeJson } from "./paths.mjs";
 
@@ -24,6 +27,7 @@ function lockFile() { return join(dataDir(), "conversations.lock"); }
 function emptyLedger() {
   return {
     version: VERSION,
+    revision: 0,
     conversations: {},
     appliedOps: {},
     pendingJobPurges: [],
@@ -40,10 +44,9 @@ function normalizePurgeQueue(rawQueue) {
     const id = typeof item.id === "string" ? item.id : "";
     const threadId = normalizeThreadId(item.threadId);
     if (!workspace || !JOB_ID_RE.test(id) || !threadId) continue;
-    const key = jobKey(workspace, id);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ workspace, id, threadId });
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, workspace, threadId });
   }
   return out;
 }
@@ -62,9 +65,9 @@ function normalizeLedgerData(raw) {
     const { deleting: _legacyReservation, ...thread } = v;
     conversations[id] = { ...thread, id };
   }
-  // Legacy `released` and `deletedThreads` maps (if present on disk) are ignored on read and never written back.
   return {
     version: VERSION,
+    revision: Number.isInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0,
     conversations,
     appliedOps: raw.appliedOps && typeof raw.appliedOps === "object" && !Array.isArray(raw.appliedOps) ? { ...raw.appliedOps } : {},
     pendingJobPurges: normalizePurgeQueue(raw.pendingJobPurges),
@@ -77,7 +80,24 @@ function loadStrict() {
   return normalizeLedgerData(data);
 }
 
-function saveUnlocked(data) { writeJson(file(), data); }
+function saveUnlocked(data) {
+  data.revision = (Number.isInteger(data.revision) && data.revision >= 0 ? data.revision : 0) + 1;
+  writeJson(file(), data);
+}
+
+function cloneLedger(data) {
+  const conversations = {};
+  for (const [k, v] of Object.entries(data.conversations)) {
+    conversations[k] = { ...v, jobIds: Array.isArray(v.jobIds) ? [...v.jobIds] : [] };
+  }
+  return {
+    version: data.version,
+    revision: data.revision,
+    conversations,
+    appliedOps: { ...data.appliedOps },
+    pendingJobPurges: data.pendingJobPurges.map((e) => ({ ...e })),
+  };
+}
 
 function maxIso(a, b) {
   const ta = Date.parse(a);
@@ -151,7 +171,7 @@ function syncJobOpsUnlocked(data, jobs) {
   const pending = [];
   const acknowledged = [];
   for (const job of jobs) {
-    const current = readJob(job.workspace, job.id);
+    const current = readJob(job.id);
     if (!current?.ledgerOp) continue;
     if (jobLedgerAcknowledged(current)) {
       acknowledged.push(current.ledgerOp.opId);
@@ -181,7 +201,7 @@ function syncJobOpsUnlocked(data, jobs) {
   }
   saveUnlocked(data);
   for (const job of settled) {
-    writeJobLedgerAck(job.workspace, job.id, job.ledgerOp.opId);
+    writeJobLedgerAck(job.id, job.ledgerOp.opId);
     delete data.appliedOps[job.ledgerOp.opId];
   }
   saveUnlocked(data);
@@ -192,6 +212,35 @@ function syncJobOpsUnlocked(data, jobs) {
 export function syncJobOps(jobs) {
   if (!jobs?.length && !existsSync(file())) return 0;
   return withLedgerLock(() => syncJobOpsUnlocked(loadStrict(), jobs));
+}
+
+/**
+ * Pure read-only ledger snapshot overlaying any unacknowledged `job.ledgerOp` in memory.
+ * Never acquires `conversations.lock` and never writes `conversations.json` or `ledger.ack`.
+ * Uses `revision` consistency checks across the job scan; retries boundedly if a concurrent
+ * writer commits mid-scan, falling back cleanly to the persisted ledger view.
+ */
+export function readSnapshotWithPending({ maxAttempts = 3 } = {}) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const before = loadStrict();
+    const pending = listAllJobs().filter((job) => job.ledgerOp && !jobLedgerAcknowledged(job));
+    const after = loadStrict();
+    const same = before.revision === after.revision &&
+      Object.keys(before.conversations).length === Object.keys(after.conversations).length &&
+      Object.keys(before.appliedOps).length === Object.keys(after.appliedOps).length;
+    if (!same) continue;
+    if (!pending.length) return { data: after, consistent: true };
+    const overlay = cloneLedger(after);
+    pending.sort((a, b) => Number(a.ledgerOp.type === "touch") - Number(b.ledgerOp.type === "touch"));
+    for (const job of pending) {
+      const op = job.ledgerOp;
+      const id = normalizeThreadId(op.threadId);
+      if (!op.opId || !id || !["track", "touch"].includes(op.type)) continue;
+      applyOpUnlocked(overlay, op);
+    }
+    return { data: overlay, consistent: true };
+  }
+  return { data: loadStrict(), consistent: false };
 }
 
 /** Execute a critical section under `conversations.lock` after settling all pending job ledger ops. */
@@ -238,14 +287,16 @@ export function touch(id, { jobId = null, at = new Date().toISOString() } = {}) 
   });
 }
 
-export function isTracked(id) {
+export function isTracked(id, { snapshot = null } = {}) {
   const tid = normalizeThreadId(id);
-  return Boolean(tid && loadStrict().conversations[tid]);
+  const data = snapshot || loadStrict();
+  return Boolean(tid && data.conversations[tid]);
 }
 
-export function get(id) {
+export function get(id, { snapshot = null } = {}) {
   const tid = normalizeThreadId(id);
-  return tid ? (loadStrict().conversations[tid] || null) : null;
+  const data = snapshot || loadStrict();
+  return tid ? (data.conversations[tid] || null) : null;
 }
 
 export function remove(ids) {
@@ -261,46 +312,55 @@ export function remove(ids) {
 }
 
 /**
- * Atomically settle pending ledger ops, optionally check preconditions, remove `id`
- * from `conversations`, and enqueue its exact job directories into `pendingJobPurges`
- * inside a single `conversations.lock` critical section (never nesting `meta.lock`).
+ * Inside a single `conversations.lock` critical section (never nesting `meta.lock`):
+ *   1. Run strict job scan FIRST so any corrupted job fails closed with ZERO ledger writes;
+ *   2. Replay pending job ledger ops from that scan (preserving save-op-then-ack order);
+ *   3. Check preconditions (`checkBeforeRemove(data, allJobs)`);
+ *   4. Atomically remove `id` from `conversations` and enqueue exact job directories
+ *      (`{ id, workspace, threadId }`) into `pendingJobPurges` in one save.
  */
 export function commitThreadRemoval(id, { checkBeforeRemove = null, scanJobs = () => listAllJobs({ strict: true }) } = {}) {
   const tid = normalizeThreadId(id);
   if (!tid) return { ok: false, skipped: true, reason: "invalid thread id", removed: false, queued: [], errors: [] };
   return withLedgerLock(() => {
+    let allJobs = null;
+    if (scanJobs) {
+      try {
+        allJobs = scanJobs();
+      } catch (error) {
+        return { ok: false, skipped: false, removed: false, queued: [], errors: ["jobs: " + error.message] };
+      }
+    }
     const data = loadStrict();
-    const withOps = listAllJobs().filter((j) => j.ledgerOp);
-    if (withOps.length) syncJobOpsUnlocked(data, withOps);
+    const opJobs = (allJobs || listAllJobs()).filter((j) => j.ledgerOp);
+    if (opJobs.length || Object.keys(data.appliedOps).length) syncJobOpsUnlocked(data, opJobs);
+
     if (checkBeforeRemove) {
-      const reason = checkBeforeRemove(data);
+      const reason = checkBeforeRemove(data, allJobs);
       if (reason) return { ok: false, skipped: true, reason, removed: false, queued: [], errors: [] };
     }
     const removed = Boolean(data.conversations[tid]);
     if (removed) delete data.conversations[tid];
 
     const queued = [];
-    const errors = [];
-    if (scanJobs) {
-      try {
-        const allJobs = scanJobs();
-        const existingKeys = new Set(data.pendingJobPurges.map((e) => jobKey(e.workspace, e.id)));
-        for (const job of allJobs) {
-          if (normalizeThreadId(job.threadId) !== tid) continue;
-          const entry = { workspace: job.workspace, id: job.id, threadId: tid };
-          const key = jobKey(entry.workspace, entry.id);
-          queued.push(entry);
-          if (!existingKeys.has(key)) {
-            existingKeys.add(key);
-            data.pendingJobPurges.push(entry);
-          }
+    if (allJobs) {
+      const existingIds = new Set(data.pendingJobPurges.map((e) => e.id));
+      for (const job of allJobs) {
+        if (normalizeThreadId(job.threadId) !== tid) continue;
+        const entry = {
+          id: job.id,
+          workspace: job.workspace,
+          threadId: tid,
+        };
+        queued.push(entry);
+        if (!existingIds.has(entry.id)) {
+          existingIds.add(entry.id);
+          data.pendingJobPurges.push(entry);
         }
-      } catch (error) {
-        errors.push("jobs: " + error.message);
       }
     }
     saveUnlocked(data);
-    return { ok: errors.length === 0, skipped: false, removed, queued, errors };
+    return { ok: true, skipped: false, removed, queued, errors: [] };
   });
 }
 
@@ -312,15 +372,14 @@ export function listPendingJobPurges() {
   return [...loadStrict().pendingJobPurges];
 }
 
-/** Remove one completed job key from `pendingJobPurges` if it happened to be queued. */
-export function clearPendingJobPurge(workspace, id) {
-  if (!existsSync(file())) return false;
-  const target = jobKey(workspace, id);
+/** Remove one completed globally unique job ID from `pendingJobPurges` if it happened to be queued. */
+export function clearPendingJobPurge(id) {
+  if (!existsSync(file()) || !JOB_ID_RE.test(String(id || ""))) return false;
   return withLedgerLock(() => {
     const data = loadStrict();
     const before = data.pendingJobPurges.length;
     if (!before) return false;
-    data.pendingJobPurges = data.pendingJobPurges.filter((e) => jobKey(e.workspace, e.id) !== target);
+    data.pendingJobPurges = data.pendingJobPurges.filter((e) => e.id !== id);
     if (data.pendingJobPurges.length === before) return false;
     saveUnlocked(data);
     return true;
@@ -329,29 +388,34 @@ export function clearPendingJobPurge(workspace, id) {
 
 /**
  * Drain queued job directory purges outside `conversations.lock`, then remove every
- * completed entry from `pendingJobPurges` under the lock. When `targetKeys` is given,
- * returned counts and errors are scoped to those exact keys while all pending entries
- * are retried opportunistically.
+ * retired/purged/gone entry from `pendingJobPurges` under the lock and sweep `<jobsRoot>/.purging/`.
+ * `purged` counts only physically removed directories; `retired` counts directories atomically
+ * retired from live jobs whose physical removal was deferred to `.purging/`.
  */
-export function drainPendingJobPurges(targetKeys = null) {
-  if (!existsSync(file())) return { purged: 0, deferred: 0, errors: [] };
-  const entries = withLedgerLock(() => [...loadStrict().pendingJobPurges]);
-  if (!entries.length) return { purged: 0, deferred: 0, errors: [] };
-  const targetSet = targetKeys ? new Set(targetKeys) : null;
-  const doneKeys = new Set();
+export function drainPendingJobPurges(targetIds = null) {
+  const entries = existsSync(file()) ? withLedgerLock(() => [...loadStrict().pendingJobPurges]) : [];
+  const targetSet = targetIds ? new Set(targetIds) : null;
+  const doneIds = new Set();
   let purged = 0;
+  let retired = 0;
   let deferred = 0;
   const errors = [];
+  const warnings = [];
 
   for (const entry of entries) {
-    const key = jobKey(entry.workspace, entry.id);
-    const isTarget = !targetSet || targetSet.has(key);
+    const isTarget = !targetSet || targetSet.has(entry.id);
     const res = purgeJobDir(entry);
     if (res.status === "purged") {
-      doneKeys.add(key);
+      doneIds.add(entry.id);
       if (isTarget) purged++;
+    } else if (res.status === "retired") {
+      doneIds.add(entry.id);
+      if (isTarget) {
+        retired++;
+        if (res.warning) warnings.push("job " + entry.id + ": " + res.warning);
+      }
     } else if (res.status === "gone") {
-      doneKeys.add(key);
+      doneIds.add(entry.id);
     } else if (res.status === "deferred") {
       if (isTarget) deferred++;
     } else {
@@ -359,25 +423,27 @@ export function drainPendingJobPurges(targetKeys = null) {
     }
   }
 
-  if (doneKeys.size) {
+  if (doneIds.size) {
     withLedgerLock(() => {
       const data = loadStrict();
-      data.pendingJobPurges = data.pendingJobPurges.filter((e) => !doneKeys.has(jobKey(e.workspace, e.id)));
+      data.pendingJobPurges = data.pendingJobPurges.filter((e) => !doneIds.has(e.id));
       saveUnlocked(data);
     });
   }
-  return { purged, deferred, errors };
+  const swept = sweepPurgingDirs();
+  return { purged, retired, deferred, errors, warnings, purgingRemaining: swept.remaining };
 }
 
-export function list({ workspace = null, hostSession = null } = {}) {
-  return Object.values(loadStrict().conversations)
+export function list({ workspace = null, hostSession = null, snapshot = null } = {}) {
+  const data = snapshot || loadStrict();
+  return Object.values(data.conversations)
     .filter((c) => (!workspace || c.workspace === workspace) && (!hostSession || c.hostSession === hostSession))
     .sort((a, b) => String(b.lastUsedAt || "").localeCompare(String(a.lastUsedAt || "")));
 }
 
-/** Resolve full UUIDs strictly against the global tracked thread ledger. */
-export function resolveIds(inputs) {
-  const { conversations } = loadStrict();
+/** Resolve full UUIDs strictly against the global tracked thread ledger (or a single request snapshot). */
+export function resolveIds(inputs, { snapshot = null } = {}) {
+  const { conversations } = snapshot || loadStrict();
   const ids = [];
   const errors = [];
   for (const raw of inputs) {

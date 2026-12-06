@@ -24,8 +24,8 @@ async function main() {
   const { cwd, job: rawId, streamProgress, attached } = parseArgs(process.argv.slice(2));
   const root = resolve(cwd || process.cwd());
   const id = assertJobId(rawId);
-  const job = readJob(root, id);
-  if (!job || job.status !== "queued" || !existsSync(jobPaths(root, id).spec)) {
+  const job = readJob(id, { workspace: root });
+  if (!job || job.status !== "queued" || !existsSync(jobPaths(id).spec)) {
     return 2;
   }
 
@@ -51,7 +51,7 @@ async function main() {
     for (const fn of stopTriggers) {
       try { fn(); } catch {}
     }
-    try { requestCancel(root, id, { liveOwner: true }); } catch {}
+    try { requestCancel(id, { liveOwner: true }); } catch {}
   };
 
   if (attached) {
@@ -79,9 +79,9 @@ async function main() {
     });
     return res.ok ? 0 : 1;
   } catch (e) {
-    const cur = readJob(root, id);
+    const cur = readJob(id);
     if (cur?.owner?.pid === process.pid && ["running", "stalled"].includes(cur.status)) {
-      const p = jobPaths(root, id);
+      const p = jobPaths(id);
       const staged = p.stagedOut(cur.owner.nonce);
       const body = "The worker job failed: " + e.message + "\n";
       let stagedOutputPath = null;
@@ -89,7 +89,7 @@ async function main() {
         writeFileSync(staged, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
         stagedOutputPath = staged;
       } catch {}
-      finishJob(root, id, cur.owner.nonce, {
+      finishJob(id, cur.owner.nonce, {
         status: "failed",
         summary: e.message,
         terminationNote: "Worker failed before publishing a result.",

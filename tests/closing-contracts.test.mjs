@@ -37,24 +37,24 @@ it("keeps a reversed or legacy heartbeat inconclusive and force-closes only a st
   process.env.AGY_CODEX_HOME = join(tmp, "data");
   try {
     const repo = makeGitRepo(join(tmp, "repo"));
-    const id = reserveJobId(repo);
+    const id = reserveJobId();
     createJob(repo, { id });
-    claimJob(repo, id, { pid: process.pid, nonce: "owner" });
-    assert.throws(() => requestCancel(repo, id, { force: true }), /stalled/);
-    const paths = jobPaths(repo, id);
+    claimJob(id, { pid: process.pid, nonce: "owner" });
+    assert.throws(() => requestCancel(id, { force: true }), /stalled/);
+    const paths = jobPaths(id);
     writeFileSync(paths.heartbeat, JSON.stringify({ version: 1, ownerNonce: "owner", uptimeSec: uptime() + 1000 }));
-    assert.equal(reconcile(repo, readJob(repo, id)).status, "stalled");
-    const closed = requestCancel(repo, id, { force: true });
+    assert.equal(reconcile(readJob(id)).status, "stalled");
+    const closed = requestCancel(id, { force: true });
     assert.equal(closed.forcedClose, true);
     assert.equal(closed.treeKillUnconfirmed, true);
     assert.ok(existsSync(paths.cancel));
     assert.match(readFileSync(paths.log, "utf8"), /force-closed/);
     if (process.platform === "linux" && await readProcessStartId(process.pid)) {
-      const reused = reserveJobId(repo);
+      const reused = reserveJobId();
       createJob(repo, { id: reused });
-      claimJob(repo, reused, { pid: process.pid, nonce: "prior", startId: "linux:old:1" });
-      writeFileSync(jobPaths(repo, reused).heartbeat, "");
-      assert.equal((await reconcileJobAsync(repo, readJob(repo, reused))).status, "failed");
+      claimJob(reused, { pid: process.pid, nonce: "prior", startId: "linux:old:1" });
+      writeFileSync(jobPaths(reused).heartbeat, "");
+      assert.equal((await reconcileJobAsync(readJob(reused))).status, "failed");
     }
   } finally {
     if (previous == null) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = previous;
@@ -64,8 +64,8 @@ it("keeps a reversed or legacy heartbeat inconclusive and force-closes only a st
 
 it("uses field 22 after the final comm delimiter and validates native review and force", () => {
   assert.equal(linuxStartTime("22 (has closing ) paren) " + ["S", ...Array(18).fill("0"), "121325"].join(" ")), "121325");
-  assert.throws(() => validateCancelArgs({ force: true, all: true, id: "20261230-000000-abcd" }), /cannot be combined/);
-  assert.throws(() => validateCancelArgs({ force: false, all: true, id: "20261230-000000-abcd" }), /cannot be combined/);
+  assert.throws(() => validateCancelArgs({ force: true, all: true, id: "20261230-000000-0123456789abcdef" }), /cannot be combined/);
+  assert.throws(() => validateCancelArgs({ force: false, all: true, id: "20261230-000000-0123456789abcdef" }), /cannot be combined/);
   assert.throws(() => validateCancelArgs({ force: false, all: false, id: "bad-id" }), /Invalid jobId/);
   assert.throws(() => validateRunFlags("review", { "native-review": true, effort: "high" }), /structured review/);
   assert.throws(() => validateRunFlags("review", { "native-review": true }, "focus"), /structured review/);
@@ -79,14 +79,14 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     const threadId = "12345678-0000-0000-0000-000000000000";
     const jobs = [];
     for (const type of ["touch", "track"]) {
-      const id = reserveJobId(repo);
+      const id = reserveJobId();
       createJob(repo, { id, threadId, createdAt: "2020-01-01T00:00:00.000Z" });
-      claimJob(repo, id, { pid: process.pid, nonce: type });
-      const path = jobPaths(repo, id).stagedOut(type);
+      claimJob(id, { pid: process.pid, nonce: type });
+      const path = jobPaths(id).stagedOut(type);
       writeFileSync(path, "first\nsecond\n", { flag: "wx" });
-      jobs.push(finishJob(repo, id, type, { status: "done", outputLines: 2, outputBytes: 13,
+      jobs.push(finishJob(id, type, { status: "done", outputLines: 2, outputBytes: 13,
         ledgerOp: { type, opId: type + ":" + id, jobId: id, workspace: repo, threadId } }, { stagedOutputPath: path }));
-      assert.equal(existsSync(jobPaths(repo, id).out), false);
+      assert.equal(existsSync(jobPaths(id).out), false);
     }
     assert.equal(listAllJobs().length, 2);
     assert.equal(syncJobOps(jobs), 2);
@@ -94,11 +94,11 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     assert.equal(syncJobOps(jobs), 0);
     assert.equal((await getJobResult({ cwd: repo, id: jobs[0].id, mode: "slice", startLine: 300 })).range, null);
 
-    const id = reserveJobId(repo);
+    const id = reserveJobId();
     createJob(repo, { id });
-    claimJob(repo, id, { pid: process.pid, nonce: "late-cancel" });
-    requestCancel(repo, id, { liveOwner: true });
-    const cancelled = finishJob(repo, id, "late-cancel", {
+    claimJob(id, { pid: process.pid, nonce: "late-cancel" });
+    requestCancel(id, { liveOwner: true });
+    const cancelled = finishJob(id, "late-cancel", {
       status: "failed", turnStatus: "timed_out", turnStopReason: "timeout", timedOut: true,
       changesStatus: "checked", changedFiles: ["existing.txt"], changesCount: 1,
     });
@@ -110,7 +110,7 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     assert.match(receipt.receipt, /hit --timeout limit; no output saved/);
     assert.match(receipt.receipt, /changes \(1 files\).*existing.txt/);
     assert.deepEqual(receipt.data.changedFiles, ["existing.txt"]);
-    const active = reserveJobId(repo);
+    const active = reserveJobId();
     createJob(repo, { id: active, kind: "ask", level: "read", preview: "request only" });
     const finished = await statusCommand({ cwd: repo, state: "finished", lines: 1 });
     assert.equal(finished.data.jobs[0].jobId, id);
@@ -118,7 +118,7 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     assert.equal(timedWait.data.waitTimedOut, true);
     assert.equal(timedWait.data.timedOut, false);
     assert.equal(timedWait.data.terminal, false);
-    const cancelTimer = setTimeout(() => requestCancel(repo, active), 10);
+    const cancelTimer = setTimeout(() => requestCancel(active), 10);
     try {
       const finalStatus = await statusCommand({ cwd: repo, id: active, wait: true, maxWaitSec: 3 });
       assert.equal(finalStatus.data.terminal, true);
@@ -180,15 +180,15 @@ it("a server shutdown ends an MCP wait without cancelling the detached task", as
   process.env.AGY_CODEX_HOME = join(tmp, "data");
   try {
     const repo = makeGitRepo(join(tmp, "repo"));
-    const id = reserveJobId(repo);
+    const id = reserveJobId();
     createJob(repo, { id, detach: true });
-    claimJob(repo, id, { pid: process.pid, nonce: "detached" });
+    claimJob(id, { pid: process.pid, nonce: "detached" });
     const signal = new AbortController();
     const wait = new WaitServer().waitForJob(id, { workspace: repo, cancelOnAbort: true, signal: signal.signal });
     signal.abort("server_shutdown");
     await assert.rejects(wait, { code: "ABORT_ERR" });
-    assert.equal(existsSync(jobPaths(repo, id).cancel), false);
-    assert.equal(readJob(repo, id).status, "running");
+    assert.equal(existsSync(jobPaths(id).cancel), false);
+    assert.equal(readJob(id).status, "running");
   } finally {
     if (previous == null) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = previous;
     cleanDir(tmp);
@@ -201,41 +201,41 @@ it("expires queued jobs across reboot/legacy timestamps and keeps already-acked 
   try {
     const repo = makeGitRepo(join(tmp, "repo"));
     // 1. Queued job with uptime higher than current uptime (e.g. Windows reboot) + old createdAt expires cleanly
-    const idReboot = reserveJobId(repo);
+    const idReboot = reserveJobId();
     createJob(repo, { id: idReboot, createdAt: new Date(Date.now() - 60000).toISOString() });
-    const rebootMeta = readJob(repo, idReboot);
+    const rebootMeta = readJob(idReboot);
     rebootMeta.queuedUptimeSec = uptime() + 50000;
-    writeFileSync(jobPaths(repo, idReboot).meta, JSON.stringify(rebootMeta));
-    assert.equal(reconcile(repo, readJob(repo, idReboot)).status, "failed");
+    writeFileSync(jobPaths(idReboot).meta, JSON.stringify(rebootMeta));
+    assert.equal(reconcile(readJob(idReboot)).status, "failed");
 
     // 2. Legacy queued job missing queuedUptimeSec also expires cleanly
-    const idLegacy = reserveJobId(repo);
+    const idLegacy = reserveJobId();
     createJob(repo, { id: idLegacy, createdAt: new Date(Date.now() - 60000).toISOString() });
-    const legacyMeta = readJob(repo, idLegacy);
+    const legacyMeta = readJob(idLegacy);
     delete legacyMeta.queuedUptimeSec;
-    writeFileSync(jobPaths(repo, idLegacy).meta, JSON.stringify(legacyMeta));
-    assert.equal(reconcile(repo, readJob(repo, idLegacy)).status, "failed");
+    writeFileSync(jobPaths(idLegacy).meta, JSON.stringify(legacyMeta));
+    assert.equal(reconcile(readJob(idLegacy)).status, "failed");
 
     // 3. Touch job whose creator track job was already acknowledged does not stall un-acked if ledger was reset
     const threadId = "99999999-0000-4000-8000-000000000000";
-    const idTrack = reserveJobId(repo);
+    const idTrack = reserveJobId();
     createJob(repo, { id: idTrack, threadId });
-    claimJob(repo, idTrack, { pid: process.pid, nonce: "n-track" });
-    const jTrack = finishJob(repo, idTrack, "n-track", {
+    claimJob(idTrack, { pid: process.pid, nonce: "n-track" });
+    const jTrack = finishJob(idTrack, "n-track", {
       status: "done",
       ledgerOp: { type: "track", opId: "track:" + idTrack, jobId: idTrack, workspace: repo, threadId },
     });
-    writeFileSync(jobPaths(repo, idTrack).ledgerAck, JSON.stringify({ opId: "track:" + idTrack }));
+    writeFileSync(jobPaths(idTrack).ledgerAck, JSON.stringify({ opId: "track:" + idTrack }));
 
-    const idTouch = reserveJobId(repo);
+    const idTouch = reserveJobId();
     createJob(repo, { id: idTouch, threadId });
-    claimJob(repo, idTouch, { pid: process.pid, nonce: "n-touch" });
-    const jTouch = finishJob(repo, idTouch, "n-touch", {
+    claimJob(idTouch, { pid: process.pid, nonce: "n-touch" });
+    const jTouch = finishJob(idTouch, "n-touch", {
       status: "done",
       ledgerOp: { type: "touch", opId: "touch:" + idTouch, jobId: idTouch, workspace: repo, threadId },
     });
     assert.equal(syncJobOps([jTrack, jTouch]), 1);
-    assert.ok(existsSync(jobPaths(repo, idTouch).ledgerAck));
+    assert.ok(existsSync(jobPaths(idTouch).ledgerAck));
 
     // 4. POSIX socket candidate derivation works even when invoked on Windows with { win: false }
     const candidates = expectedSocketPathsForRuntime(join(tmp, "runtime", "wait-server-1234-0123456789abcdef.json"), { win: false });
@@ -301,7 +301,7 @@ it("enforces model slug rules on saved defaults and records overload retries in 
 
     const execRes = await executeJob(prep.root, prep.id);
     assert.equal(execRes.ok, true);
-    assert.match(readFileSync(jobPaths(prep.root, prep.id).log, "utf8"), /retry 1:.*-32001/);
+    assert.match(readFileSync(jobPaths(prep.id).log, "utf8"), /retry 1:.*-32001/);
     assert.match(execRes.fullText, /\[codex\] retried turn\/start once after Codex overload \(-32001\)/);
     assert.match(execRes.fullText, /\[codex\] thread confirmed · gpt-5\.4-codex-medium \(plugin default\)/);
     assert.match(execRes.receipt, /retried turn\/start once after Codex overload/);
@@ -332,7 +332,7 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     assert.doesNotMatch(native.receipt, /Native Codex review/);
     const waiting = await prepareRun("ask", { cwd: repo, text: "TRIGGER_SLOW_TURN" });
     const stopped = await executeJob(waiting.root, waiting.id, { onProgress: (line) => {
-      if (line.startsWith("thread ")) requestCancel(waiting.root, waiting.id, { liveOwner: true });
+      if (line.startsWith("thread ")) requestCancel(waiting.id, { liveOwner: true });
     } });
     assert.equal(stopped.job.changesStatus, "skipped_cancelled");
     assert.match(stopped.receipt, /unchecked \(run cancelled\)/);
@@ -360,20 +360,20 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const staleHereTid = "44444444-4444-4444-8444-444444444444";
     track({ id: staleHereTid, workspace: repo, kind: "ask", at: tenDaysAgo });
     const hereOnlyNudge = await run("ask", "check here-only thread nudge");
-    assert.match(hereOnlyNudge.fullText, /tracked Codex thread\(s\) in this workspace have been inactive for over a week; run `\/codex conversations clean` to review/);
+    assert.match(hereOnlyNudge.fullText, /tracked Codex thread\(s\) in this workspace have not been used through the plugin for over a week; run `\/codex conversations clean` to review/);
     assert.doesNotMatch(hereOnlyNudge.fullText, /conversations clean --scope all/);
 
     // Resuming the sole stale thread must NOT warn about itself before its touch ledgerOp commits
     const resumeStalePrep = await prepareRun("ask", { cwd: repo, flags: { resume: staleHereTid }, text: "wake up" });
     const resumeStaleRes = await executeJob(resumeStalePrep.root, resumeStalePrep.id);
-    assert.doesNotMatch(resumeStaleRes.fullText, /inactive for over a week/, "resumed thread must not trigger stale nudge for itself");
+    assert.doesNotMatch(resumeStaleRes.fullText, /not been used through the plugin for over a week/, "resumed thread must not trigger stale nudge for itself");
 
     track({ id: "55555555-5555-4555-8555-555555555555", workspace: repoOther, kind: "ask", at: tenDaysAgo });
-    const oldStandaloneOther = reserveJobId(repoOther);
+    const oldStandaloneOther = reserveJobId();
     createJob(repoOther, { id: oldStandaloneOther, kind: "transfer", level: "read", createdAt: tenDaysAgo });
-    claimJob(repoOther, oldStandaloneOther, { pid: process.pid, nonce: "so" });
-    finishJob(repoOther, oldStandaloneOther, "so", { status: "done", endedAt: tenDaysAgo });
-    const metaSoPath = jobPaths(repoOther, oldStandaloneOther).meta;
+    claimJob(oldStandaloneOther, { pid: process.pid, nonce: "so" });
+    finishJob(oldStandaloneOther, "so", { status: "done", endedAt: tenDaysAgo });
+    const metaSoPath = jobPaths(oldStandaloneOther).meta;
     const metaSo = JSON.parse(readFileSync(metaSoPath, "utf8"));
     metaSo.updatedAt = tenDaysAgo;
     writeFileSync(metaSoPath, JSON.stringify(metaSo));
@@ -382,11 +382,11 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     assert.match(otherNudge.fullText, /conversations clean --scope all/);
     assert.match(otherNudge.fullText, /jobs clean --scope all/);
 
-    const oldStandaloneHere = reserveJobId(repo);
+    const oldStandaloneHere = reserveJobId();
     createJob(repo, { id: oldStandaloneHere, kind: "ask", level: "read", createdAt: tenDaysAgo });
-    claimJob(repo, oldStandaloneHere, { pid: process.pid, nonce: "sh" });
-    finishJob(repo, oldStandaloneHere, "sh", { status: "failed", endedAt: tenDaysAgo });
-    const metaShPath = jobPaths(repo, oldStandaloneHere).meta;
+    claimJob(oldStandaloneHere, { pid: process.pid, nonce: "sh" });
+    finishJob(oldStandaloneHere, "sh", { status: "failed", endedAt: tenDaysAgo });
+    const metaShPath = jobPaths(oldStandaloneHere).meta;
     const metaSh = JSON.parse(readFileSync(metaShPath, "utf8"));
     metaSh.updatedAt = tenDaysAgo;
     writeFileSync(metaShPath, JSON.stringify(metaSh));
@@ -402,12 +402,12 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     assert.ok(stThreadHere.data.jobs.length >= 1 && stThreadHere.data.jobs.every((j) => j.category === "thread"));
     assert.ok(!stThreadHere.data.jobs.some((j) => j.jobId === oldStandaloneHere));
     // Older-created job with newer updatedAt must sort ahead before slicing `lines: 1`
-    const bumpedJob = reserveJobId(repo);
+    const bumpedJob = reserveJobId();
     const futureIso = new Date(Date.now() + 60000).toISOString();
     createJob(repo, { id: bumpedJob, kind: "ask", level: "read", createdAt: tenDaysAgo });
-    claimJob(repo, bumpedJob, { pid: process.pid, nonce: "bump" });
-    finishJob(repo, bumpedJob, "bump", { status: "failed", endedAt: futureIso });
-    const bumpMetaPath = jobPaths(repo, bumpedJob).meta;
+    claimJob(bumpedJob, { pid: process.pid, nonce: "bump" });
+    finishJob(bumpedJob, "bump", { status: "failed", endedAt: futureIso });
+    const bumpMetaPath = jobPaths(bumpedJob).meta;
     const bumpMeta = JSON.parse(readFileSync(bumpMetaPath, "utf8"));
     bumpMeta.updatedAt = futureIso;
     writeFileSync(bumpMetaPath, JSON.stringify(bumpMeta));
@@ -424,49 +424,66 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     await assert.rejects(() => statusCommand({ cwd: repo, category: "standalone", threadId: oldThread }), /cannot be combined/);
     await assert.rejects(() => statusCommand({ cwd: repo, id: oldStandaloneHere, category: "standalone" }), /only when jobId is omitted/);
 
-    // Standalone jobs clean & delete: age-before-eligibility, explicit ids, unacked ledgerOp, cross-workspace collision
-    const freshActiveTransfer = reserveJobId(repo);
+    // Standalone jobs clean & delete: age-before-eligibility, explicit ids, unacked ledgerOp, strict workspace scoping
+    const freshActiveTransfer = reserveJobId();
     createJob(repo, { id: freshActiveTransfer, kind: "transfer", level: "read" });
-    claimJob(repo, freshActiveTransfer, { pid: process.pid, nonce: "tr" });
+    claimJob(freshActiveTransfer, { pid: process.pid, nonce: "tr" });
     const jCleanLocal = await jobsCommand({ cwd: repo, action: "clean" });
     assert.deepEqual(jCleanLocal.candidates.map((c) => c.jobId), [oldStandaloneHere]);
     assert.equal(jCleanLocal.skipped.length, 0, "fresh active transfer must be excluded by 7d age filter, not clutter skipped");
     const jCleanLocalAll = await jobsCommand({ cwd: repo, action: "clean", all: true });
     assert.ok(jCleanLocalAll.skipped.some((s) => s.id === freshActiveTransfer && /running/.test(s.reason)));
-    finishJob(repo, freshActiveTransfer, "tr", { status: "done" });
+    finishJob(freshActiveTransfer, "tr", { status: "done" });
 
     // Unacknowledged ledgerOp standalone job is deferred by purgeStandaloneJobDir until synced
-    const unackedJob = reserveJobId(repo);
+    const unackedJob = reserveJobId();
     createJob(repo, { id: unackedJob, kind: "ask", level: "read", createdAt: tenDaysAgo });
-    claimJob(repo, unackedJob, { pid: process.pid, nonce: "ua" });
-    finishJob(repo, unackedJob, "ua", {
+    claimJob(unackedJob, { pid: process.pid, nonce: "ua" });
+    finishJob(unackedJob, "ua", {
       status: "failed",
       endedAt: tenDaysAgo,
       ledgerOp: { opId: "job:unacked:ua", type: "touch", threadId: "99999999-9999-4999-8999-999999999999", at: tenDaysAgo },
     });
-    const unackedPurge = purgeStandaloneJobDir(repo, unackedJob);
+    const unackedPurge = purgeStandaloneJobDir(unackedJob);
     assert.equal(unackedPurge.status, "deferred");
     assert.match(unackedPurge.reason, /not yet acknowledged/);
-    assert.equal(existsSync(jobPaths(repo, unackedJob).dir), true);
-    const jCleanExplicit = await jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere, execRes.job.id, "20260101-000000-none"] });
+    assert.equal(existsSync(jobPaths(unackedJob).dir), true);
+
+    // MCP codex_start hitting server shutdown right after prepareRun must cleanly cancel the queued job (1-arg failQueuedJob)
+    const mcpIn = new PassThrough();
+    const mcpOut = new PassThrough();
+    const mcpSrv = new CodexMcpServer({ input: mcpIn, output: mcpOut, startWaitServer: false });
+    const origReadConfig = mcpSrv.controlPlane.readConfig.bind(mcpSrv.controlPlane);
+    mcpSrv.controlPlane.readConfig = async (...args) => {
+      const res = await origReadConfig(...args);
+      mcpSrv.closing = true;
+      return res;
+    };
+    const jobsBeforeShutdown = new Set(listAllJobs().map((j) => j.id));
+    await assert.rejects(
+      () => mcpSrv._callTool("codex_start", { kind: "ask", workspace: repo, prompt: "shutdown mid-start" }),
+      /shutting down; cancelled queued job/,
+    );
+    const createdDuringShutdown = listAllJobs().filter((j) => !jobsBeforeShutdown.has(j.id));
+    assert.equal(createdDuringShutdown.length, 1);
+    assert.equal(createdDuringShutdown[0].status, "cancelled", "queued job cancelled cleanly before worker started");
+    await mcpSrv.shutdown();
+
+    const missingId = "20260101-000000-0000000000000000";
+    const jCleanExplicit = await jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere, execRes.job.id, missingId] });
     assert.equal(jCleanExplicit.scope, null);
     assert.deepEqual(jCleanExplicit.candidates.map((c) => c.jobId), [oldStandaloneHere]);
     assert.ok(jCleanExplicit.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked thread/.test(s.reason)));
-    assert.ok(jCleanExplicit.skipped.some((s) => s.id === "20260101-000000-none" && /not found/.test(s.reason)));
+    assert.ok(jCleanExplicit.skipped.some((s) => s.id === missingId && /not found/.test(s.reason)));
 
-    // Cross-workspace same-jobId disambiguation and UserError wrapping in resolveJobRecord
-    const dupId = "20260101-000000-dupx";
-    createJob(repo, { id: dupId, kind: "transfer", level: "read", createdAt: tenDaysAgo });
-    claimJob(repo, dupId, { pid: process.pid, nonce: "d1" });
-    finishJob(repo, dupId, "d1", { status: "done", endedAt: tenDaysAgo });
-    createJob(repoOther, { id: dupId, kind: "transfer", level: "read", createdAt: tenDaysAgo });
-    claimJob(repoOther, dupId, { pid: process.pid, nonce: "d2" });
-    finishJob(repoOther, dupId, "d2", { status: "done", endedAt: tenDaysAgo });
-    assert.throws(() => resolveJobRecord(null, dupId), (err) => err instanceof UserError && /multiple workspaces/.test(err.message));
-    const dupNoWs = await jobsCommand({ action: "clean", ids: [dupId] });
-    assert.ok(dupNoWs.skipped.some((s) => s.id === dupId && /multiple workspaces/.test(s.reason)));
-    const dupWithWs = await jobsCommand({ cwd: repo, action: "clean", ids: [dupId] });
-    assert.deepEqual(dupWithWs.candidates.map((c) => c.jobId), [dupId]);
+    // Strict workspace scoping: explicit cwd=repo MUST NOT match or delete a job belonging to repoOther
+    assert.throws(() => resolveJobRecord(repo, oldStandaloneOther), (err) => err instanceof UserError && /No job/.test(err.message));
+    const wrongWsClean = await jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneOther] });
+    assert.equal(wrongWsClean.candidates.length, 0);
+    assert.ok(wrongWsClean.skipped.some((s) => s.id === oldStandaloneOther && /not found in workspace/.test(s.reason)));
+    const wrongWsDel = await jobsCommand({ cwd: repo, action: "delete", ids: [oldStandaloneOther] });
+    assert.deepEqual(wrongWsDel.deleted, []);
+    assert.equal(existsSync(jobPaths(oldStandaloneOther).dir), true, "wrong workspace must never delete another workspace's job");
 
     const jCleanAll = await jobsCommand({ cwd: repo, action: "clean", scope: "all" });
     assert.deepEqual(new Set(jCleanAll.candidates.map((c) => c.jobId)), new Set([oldStandaloneHere, oldStandaloneOther]));
@@ -474,14 +491,15 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere], scope: "all" }), /Cannot combine/);
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [] }), (e) => e instanceof ArgError);
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [], scope: "all" }), (e) => e instanceof ArgError);
-    const jDel = await jobsCommand({ cwd: repo, action: "delete", ids: [oldStandaloneHere, oldStandaloneOther, execRes.job.id] });
+    // Global delete (cwd omitted) removes standalone jobs across workspaces while skipping tracked-thread jobs
+    const jDel = await jobsCommand({ action: "delete", ids: [oldStandaloneHere, oldStandaloneOther, execRes.job.id, missingId] });
     assert.deepEqual(new Set(jDel.deleted), new Set([oldStandaloneHere, oldStandaloneOther]));
-    assert.equal(jDel.skipped.length, 1);
-    assert.equal(jDel.skipped[0].id, execRes.job.id);
-    assert.match(jDel.skipped[0].reason, /belongs to tracked thread/);
-    assert.equal(existsSync(jobPaths(repo, oldStandaloneHere).dir), false);
-    assert.equal(existsSync(jobPaths(repoOther, oldStandaloneOther).dir), false);
-    assert.equal(existsSync(jobPaths(repo, execRes.job.id).dir), true);
+    assert.equal(jDel.skipped.length, 2);
+    assert.ok(jDel.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked thread/.test(s.reason)));
+    assert.ok(jDel.skipped.some((s) => s.id === missingId && /not found/.test(s.reason)));
+    assert.equal(existsSync(jobPaths(oldStandaloneHere).dir), false);
+    assert.equal(existsSync(jobPaths(oldStandaloneOther).dir), false);
+    assert.equal(existsSync(jobPaths(execRes.job.id).dir), true);
 
     // cancelCommand rejects empty string jobId instead of cancelling newest active job
     await assert.rejects(() => cancelCommand({ cwd: repo, id: "" }), (e) => e instanceof ArgError && /Invalid jobId/.test(e.message));

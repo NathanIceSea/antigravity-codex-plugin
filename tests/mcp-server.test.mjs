@@ -308,13 +308,19 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       const extraShow = await mcp.callTool("codex_conversations", { workspace: repo, action: "show", ids: [thread1, threadFork] });
       assert.equal(extraShow.isError, true);
       assert.match(extraShow.content[0].text, /exactly one full thread UUID/);
-      const cleaned = await mcp.callTool("codex_conversations", { workspace: repo, action: "delete", ids: [thread1] });
-      assert.deepEqual(cleaned.structuredContent.deleted, [thread1]);
-      assert.ok(cleaned.structuredContent.purgedJobs >= 1);
-      const released = await mcp.callTool("codex_conversations", { workspace: repo, action: "release", ids: [threadFork] });
-      assert.deepEqual(released.structuredContent.released, [threadFork]);
-      assert.equal(released.structuredContent.purgedJobs, 1);
-      // Purged job result is no longer accessible after release
+      // Real Codex refuses deleting a parent thread while a forked child still references its history
+      const blockedParentDel = await mcp.callTool("codex_conversations", { workspace: repo, action: "delete", ids: [thread1] });
+      assert.deepEqual(blockedParentDel.structuredContent.deleted, []);
+      assert.match(blockedParentDel.structuredContent.failed[0].error, /forked history still references it/);
+      // Releasing parent removes it from plugin management and purges its local jobs while keeping it in Codex
+      const released = await mcp.callTool("codex_conversations", { workspace: repo, action: "release", ids: [thread1] });
+      assert.deepEqual(released.structuredContent.released, [thread1]);
+      assert.ok(released.structuredContent.purgedJobs >= 1);
+      // Deleting the forked child removes it remotely and purges its local job
+      const deletedFork = await mcp.callTool("codex_conversations", { workspace: repo, action: "delete", ids: [threadFork] });
+      assert.deepEqual(deletedFork.structuredContent.deleted, [threadFork]);
+      assert.equal(deletedFork.structuredContent.purgedJobs, 1);
+      // Purged job result is no longer accessible after deletion
       const purgedResult = await mcp.callTool("codex_result", { jobId: forked.structuredContent.id, workspace: repo });
       assert.equal(purgedResult.isError, true);
 
@@ -363,18 +369,18 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
   it("enforces strict MCP schema validation, config/read fail-closed, safe export, and literal waitCommand quoting", async () => {
     // 1. formatWaitCommand preserves $ and quotes literally on Windows PowerShell and POSIX
     assert.equal(
-      formatWaitCommand("K:\\tools\\agy-codex-wait.cmd", "C:\\data\\wait.json", "20261203-010203-abcd", { win: true }),
-      "K:\\tools\\agy-codex-wait.cmd --runtime C:\\data\\wait.json 20261203-010203-abcd",
+      formatWaitCommand("K:\\tools\\agy-codex-wait.cmd", "C:\\data\\wait.json", "20261203-010203-0123456789abcdef", { win: true }),
+      "K:\\tools\\agy-codex-wait.cmd --runtime C:\\data\\wait.json 20261203-010203-0123456789abcdef",
     );
     assert.equal(
-      formatWaitCommand("C:\\My $Dir\\O'Brien\\agy-codex-wait.cmd", "C:\\a $env:PATH\\wait.json", "20261203-010203-abcd", { win: true }),
-      "& 'C:\\My $Dir\\O''Brien\\agy-codex-wait.cmd' --runtime 'C:\\a $env:PATH\\wait.json' 20261203-010203-abcd",
+      formatWaitCommand("C:\\My $Dir\\O'Brien\\agy-codex-wait.cmd", "C:\\a $env:PATH\\wait.json", "20261203-010203-0123456789abcdef", { win: true }),
+      "& 'C:\\My $Dir\\O''Brien\\agy-codex-wait.cmd' --runtime 'C:\\a $env:PATH\\wait.json' 20261203-010203-0123456789abcdef",
     );
     assert.equal(
-      formatWaitCommand("/opt/my $dir/o'brien/agy-codex-wait", "/tmp/$HOME/wait.json", "20261203-010203-abcd", { win: false }),
-      "'/opt/my $dir/o'\\''brien/agy-codex-wait' --runtime '/tmp/$HOME/wait.json' 20261203-010203-abcd",
+      formatWaitCommand("/opt/my $dir/o'brien/agy-codex-wait", "/tmp/$HOME/wait.json", "20261203-010203-0123456789abcdef", { win: false }),
+      "'/opt/my $dir/o'\\''brien/agy-codex-wait' --runtime '/tmp/$HOME/wait.json' 20261203-010203-0123456789abcdef",
     );
-    assert.throws(() => formatWaitCommand("a\nb", null, "20261203-010203-abcd", { win: true }), /Unsafe control character/);
+    assert.throws(() => formatWaitCommand("a\nb", null, "20261203-010203-0123456789abcdef", { win: true }), /Unsafe control character/);
 
     const tmp = makeTempDir();
     const repo = makeGitRepo(join(tmp, "repo"));
@@ -454,7 +460,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
           const st = await mcp.callTool("codex_start", { kind: k, workspace: repo, sync: true, prompt });
           assert.equal(st.isError, undefined, `${k} failed: ${st.content?.[0]?.text}`);
           await mcp.callTool("codex_wait", { jobId: st.structuredContent.id, workspace: repo });
-          const spec = JSON.parse(readFileSync(jobPaths(st.structuredContent.workspace, st.structuredContent.id).spec, "utf8"));
+          const spec = JSON.parse(readFileSync(jobPaths(st.structuredContent.id).spec, "utf8"));
           readSpecs.push({ kind: k, codexConfig: spec.codexConfig });
         }
         for (const s of readSpecs.slice(1)) {

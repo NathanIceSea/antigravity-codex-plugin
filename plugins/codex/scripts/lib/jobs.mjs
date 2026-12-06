@@ -2,49 +2,55 @@
 //   queued -> running <-> stalled -> done | failed | cancelled
 //   queued -> cancelled | failed
 //
-// Each job lives under <dataDir>/jobs/<workspace-key>/<job-id>/ with meta.json, spec.json,
-// progress.log, immutable output.<nonce>.md, ledger.ack, heartbeat, cancel.request, and meta.lock.
+// Each job lives under <dataDir>/jobs/<job-id>/ with meta.json, spec.json, progress.log,
+// immutable output.<nonce>.md, ledger.ack, heartbeat, cancel.request, and meta.lock.
+// Global uniqueness is enforced structurally by exclusive mkdirSync under <dataDir>/jobs/
+// with a cryptographic 16-hex (64-bit) suffix lexically disjoint from 36-char thread UUIDs.
 // Terminal states (`done`, `failed`, `cancelled`) are strictly write-once and irreversible.
 // Only the owning worker process stops its Codex child; nothing ever kills by stored PID.
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync,
-  openSync, readdirSync, readFileSync, rmSync, unlinkSync,
+  openSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync,
   writeFileSync, writeSync,
 } from "node:fs";
 import { uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { JOB_ID_RE, isJobId } from "./args.mjs";
 import {
   canonicalPath, dataDir, ensureDir, probeProcessLiveness, normalizeThreadId,
-  readJson, readJsonStrict, workspaceKey, writeJson,
+  readJson, readJsonStrict, writeJson,
 } from "./paths.mjs";
 import { currentBootId, loadBootId, readProcessStartId } from "./process-identity.mjs";
 
-export const JOB_ID_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/;
+export { JOB_ID_RE };
 export const HEARTBEAT_MS = 5000;
 export const STALE_MS = 30000;
 
 const SLEEPER = new Int32Array(new SharedArrayBuffer(4));
 const ACTIVE = new Set(["queued", "running", "stalled"]);
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
+const PURGE_NONCE_RE = /^[0-9a-f]{12}$/;
+
+function isPurgingEntryName(name) {
+  if (typeof name !== "string") return false;
+  const idx = name.lastIndexOf("-");
+  if (idx <= 0) return false;
+  return isJobId(name.slice(0, idx)) && PURGE_NONCE_RE.test(name.slice(idx + 1));
+}
 
 export function jobsRoot() { return join(dataDir(), "jobs"); }
-export function workspaceJobsDir(root) { return join(jobsRoot(), workspaceKey(canonicalPath(root))); }
-
-/** Canonical workspace-scoped key for indexing jobs in memory without cross-workspace collisions. */
-export function jobKey(root, id) {
-  return `${workspaceKey(canonicalPath(root))}:${assertJobId(id)}`;
-}
+export function purgingRoot() { return join(jobsRoot(), ".purging"); }
 
 export function newJobId(now = new Date()) {
   const p = (n) => String(n).padStart(2, "0");
   const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
-  return `${stamp}-${Math.random().toString(36).slice(2, 6).padEnd(4, "0")}`;
+  return `${stamp}-${randomBytes(8).toString("hex")}`;
 }
 
-/** Exclusively allocate a unique job ID directory (retrying on collision). */
-export function reserveJobId(root, maxAttempts = 16) {
-  const base = ensureDir(workspaceJobsDir(root));
+/** Exclusively allocate a globally unique job ID directory (retrying on collision). */
+export function reserveJobId(maxAttempts = 16) {
+  const base = ensureDir(jobsRoot());
   for (let i = 0; i < maxAttempts; i++) {
     const id = newJobId();
     try {
@@ -62,8 +68,8 @@ export function assertJobId(id) {
   return id;
 }
 
-export function jobPaths(root, id) {
-  const dir = join(workspaceJobsDir(root), assertJobId(id));
+export function jobPaths(id) {
+  const dir = join(jobsRoot(), assertJobId(id));
   return {
     dir,
     meta: join(dir, "meta.json"),
@@ -165,7 +171,7 @@ export function withLock(lockPath, fn, { timeoutMs = 10000, staleMs = 30000, cre
 
 export function createJob(root, meta) {
   const canonRoot = canonicalPath(root);
-  const paths = jobPaths(canonRoot, meta.id);
+  const paths = jobPaths(meta.id);
   ensureDir(paths.dir);
   const record = {
     ...meta,
@@ -182,22 +188,22 @@ export function createJob(root, meta) {
   return paths;
 }
 
-export function readJob(root, id) {
+export function readJob(id, { workspace = null } = {}) {
   if (!JOB_ID_RE.test(String(id))) return null;
-  return readJson(jobPaths(root, id).meta, null);
+  const job = readJson(jobPaths(id).meta, null);
+  if (!job) return null;
+  if (workspace && (!job.workspace || canonicalPath(job.workspace) !== canonicalPath(workspace))) return null;
+  return job;
 }
 
-/** Resolve by exact workspace, or reject an ambiguous cross-workspace ID. */
+/** O(1) lookup by globally unique job ID; explicit `workspace` enforces strict workspace ownership. */
 export function findJobById(id, { workspace = null } = {}) {
   assertJobId(id);
-  if (workspace) return readJob(workspace, id);
-  const matches = listAllJobs().filter((job) => job.id === id);
-  if (matches.length > 1) throw new Error("Job " + id + " exists in multiple workspaces; specify the workspace.");
-  return matches[0] || null;
+  return readJob(id, { workspace });
 }
 
-export function updateJob(root, id, patch, { from = null, timeoutMs } = {}) {
-  const paths = jobPaths(root, id);
+export function updateJob(id, patch, { from = null, timeoutMs } = {}) {
+  const paths = jobPaths(id);
   if (!existsSync(paths.dir)) return null;
   return withLock(paths.lock, () => {
     const cur = readJson(paths.meta, null);
@@ -212,19 +218,19 @@ export function updateJob(root, id, patch, { from = null, timeoutMs } = {}) {
 }
 
 /** queued -> running for exactly one owner, recording initial heartbeat atomically. */
-export function claimJob(root, id, owner) {
-  return updateJob(root, id, (cur) => {
-    if (cur.cancelRequested || cancelRequested(root, id)) return null;
-    beat(root, id, owner.nonce);
+export function claimJob(id, owner) {
+  return updateJob(id, (cur) => {
+    if (cur.cancelRequested || cancelRequested(id)) return null;
+    beat(id, owner.nonce);
     return { status: "running", startedAt: new Date().toISOString(), owner };
   }, { from: ["queued"] });
 }
 
 /** Record a newly created or forked Codex thread ID early while the job is still running. */
-export function recordJobThread(root, id, ownerNonce, threadId) {
+export function recordJobThread(id, ownerNonce, threadId) {
   const tid = normalizeThreadId(threadId);
   if (!tid) return null;
-  return updateJob(root, id, (cur) => {
+  return updateJob(id, (cur) => {
     if (!cur.owner || cur.owner.nonce !== ownerNonce) return null;
     if (cur.threadId === tid) return null;
     return { threadId: tid };
@@ -232,9 +238,9 @@ export function recordJobThread(root, id, ownerNonce, threadId) {
 }
 
 /** Close a queued job immediately when spawning failed or shutdown arrived before start. */
-export function failQueuedJob(root, id, summary, { cancelled = false } = {}) {
-  return updateJob(root, id, (cur) => {
-    const status = cancelled || cur.cancelRequested || cancelRequested(root, id) ? "cancelled" : "failed";
+export function failQueuedJob(id, summary, { cancelled = false } = {}) {
+  return updateJob(id, (cur) => {
+    const status = cancelled || cur.cancelRequested || cancelRequested(id) ? "cancelled" : "failed";
     return { status, endedAt: new Date().toISOString(), summary, terminationNote: summary };
   }, { from: ["queued"] });
 }
@@ -243,10 +249,10 @@ export function failQueuedJob(root, id, summary, { cancelled = false } = {}) {
  * Called by WaitServer when an attached worker process exits while meta.json is still
  * non-terminal. Closes the job immediately inside meta.lock without waiting for STALE_MS.
  */
-export function markWorkerExited(root, id, { code = null, signal = null, reason = null } = {}) {
-  return updateJob(root, id, (cur) => {
+export function markWorkerExited(id, { code = null, signal = null, reason = null } = {}) {
+  return updateJob(id, (cur) => {
     const wasStarted = cur.status !== "queued";
-    const isCancelled = Boolean(cur.cancelRequested || cancelRequested(root, id));
+    const isCancelled = Boolean(cur.cancelRequested || cancelRequested(id));
     const detail = reason
       || (signal ? `worker exited on signal ${signal}` : code != null ? `worker exited with code ${code}` : "worker exited unexpectedly");
     return {
@@ -265,8 +271,8 @@ export function markWorkerExited(root, id, { code = null, signal = null, reason 
  * Publish one immutable result reference and terminal state under meta.lock.
  * Only the owning worker can publish an output.
  */
-export function finishJob(root, id, ownerNonce, patch, { stagedOutputPath = null } = {}) {
-  const paths = jobPaths(root, id);
+export function finishJob(id, ownerNonce, patch, { stagedOutputPath = null } = {}) {
+  const paths = jobPaths(id);
   let committed = null;
   let discardUnpublished = false;
   try {
@@ -279,7 +285,7 @@ export function finishJob(root, id, ownerNonce, patch, { stagedOutputPath = null
       const p = typeof patch === "function" ? patch(cur) : patch;
       if (!p) return null;
       const nowIso = new Date().toISOString();
-      const coercedStatus = (cur.cancelRequested || cancelRequested(root, id)) ? "cancelled" : p.status;
+      const coercedStatus = (cur.cancelRequested || cancelRequested(id)) ? "cancelled" : p.status;
       if (!TERMINAL.has(coercedStatus)) {
         throw new Error(`finishJob requires a terminal status, got "${coercedStatus}"`);
       }
@@ -312,16 +318,16 @@ export function finishJob(root, id, ownerNonce, patch, { stagedOutputPath = null
   return committed;
 }
 
-export function jobOutputPath(root, job) {
-  const paths = jobPaths(root, job.id);
+export function jobOutputPath(job) {
+  const paths = jobPaths(job.id);
   if (job.outputFile == null) return paths.out;
   if (job.outputFile !== basename(paths.stagedOut(job.owner?.nonce))) throw new Error("Invalid job output reference");
   return join(paths.dir, job.outputFile);
 }
 
-export function beat(root, id, ownerNonce = readJob(root, id)?.owner?.nonce) {
+export function beat(id, ownerNonce = readJob(id)?.owner?.nonce) {
   if (!ownerNonce) return;
-  const paths = jobPaths(root, id);
+  const paths = jobPaths(id);
   if (!existsSync(paths.dir)) return;
   try {
     writeJson(paths.heartbeat, {
@@ -330,8 +336,8 @@ export function beat(root, id, ownerNonce = readJob(root, id)?.owner?.nonce) {
   } catch {}
 }
 
-function heartbeatFor(root, job, now = uptime()) {
-  const record = readJson(jobPaths(root, job.id).heartbeat);
+function heartbeatFor(job, now = uptime()) {
+  const record = readJson(jobPaths(job.id).heartbeat);
   const boot = currentBootId();
   const valid = record?.version === 1 && record.ownerNonce === job.owner?.nonce &&
     Number.isFinite(record.uptimeSec) && record.uptimeSec >= 0;
@@ -340,25 +346,25 @@ function heartbeatFor(root, job, now = uptime()) {
   return { age, bootChanged, record: valid ? record : null };
 }
 
-export function heartbeatAge(root, id, now = uptime()) {
-  const job = readJob(root, id);
-  return job ? heartbeatFor(root, job, now).age : Infinity;
+export function heartbeatAge(id, now = uptime()) {
+  const job = readJob(id);
+  return job ? heartbeatFor(job, now).age : Infinity;
 }
 
-export async function recordOwnerStartId(root, id, owner) {
+export async function recordOwnerStartId(id, owner) {
   const startId = await readProcessStartId(owner.pid);
   if (!startId) return;
-  updateJob(root, id, (cur) => cur.owner?.nonce === owner.nonce && !cur.owner.startId
+  updateJob(id, (cur) => cur.owner?.nonce === owner.nonce && !cur.owner.startId
     ? { owner: { ...cur.owner, startId } } : null, { from: ["running", "stalled"] });
 }
 
-export function cancelRequested(root, id) {
-  return existsSync(jobPaths(root, id).cancel);
+export function cancelRequested(id) {
+  return existsSync(jobPaths(id).cancel);
 }
 
-function exitedPatch(root, cur, summary) {
+function exitedPatch(cur, summary) {
   return {
-    status: cur.cancelRequested || cancelRequested(root, cur.id) ? "cancelled" : "failed",
+    status: cur.cancelRequested || cancelRequested(cur.id) ? "cancelled" : "failed",
     endedAt: new Date().toISOString(),
     stalledAt: null,
     treeKillUnconfirmed: cur.status !== "queued",
@@ -367,10 +373,10 @@ function exitedPatch(root, cur, summary) {
   };
 }
 
-export function requestCancel(root, id, { liveOwner = false, force = false } = {}) {
-  const paths = jobPaths(root, id);
-  const result = updateJob(root, id, (cur) => {
-    if (force && (cur.status !== "stalled" || heartbeatFor(root, cur).age <= STALE_MS)) {
+export function requestCancel(id, { liveOwner = false, force = false } = {}) {
+  const paths = jobPaths(id);
+  const result = updateJob(id, (cur) => {
+    if (force && (cur.status !== "stalled" || heartbeatFor(cur).age <= STALE_MS)) {
       throw new Error("Force requires a stalled job whose heartbeat has not recovered.");
     }
     if (TERMINAL.has(cur.status)) return null;
@@ -382,11 +388,11 @@ export function requestCancel(root, id, { liveOwner = false, force = false } = {
     }
     if (cur.status === "queued") return { status: "cancelled", endedAt: now, summary: "cancelled before it started", terminationNote: "Cancelled before it started." };
     if (!liveOwner && probeProcessLiveness(cur.owner?.pid) === "dead") {
-      return exitedPatch(root, cur, "Cancelled after worker exit; Codex process cleanup unconfirmed.");
+      return exitedPatch(cur, "Cancelled after worker exit; Codex process cleanup unconfirmed.");
     }
     return { cancelRequested: true, cancelRequestedAt: cur.cancelRequestedAt || now };
   });
-  if (force && result?.forcedClose) appendLog(root, id, result.summary);
+  if (force && result?.forcedClose) appendLog(id, result.summary);
   return result;
 }
 
@@ -399,49 +405,49 @@ function queuedExpired(job, nowUptime) {
 }
 
 /** Fresh running jobs stay lock-free. Dead-owner decisions recheck the committed owner and heartbeat. */
-export function reconcile(root, job, { nowUptime = uptime(), liveOwner = false, ownerExited = false, mismatch = null } = {}) {
+export function reconcile(job, { nowUptime = uptime(), liveOwner = false, ownerExited = false, mismatch = null } = {}) {
   if (!isActive(job)) return job;
   if (!mismatch && job.owner?.startId) {
-    const cached = identityChecks.get(jobKey(root, job.id) + ":" + job.owner.nonce);
+    const cached = identityChecks.get(job.id + ":" + job.owner.nonce);
     if (cached?.identity && cached.identity !== job.owner.startId) {
       mismatch = { nonce: job.owner.nonce, startId: job.owner.startId, heartbeat: cached.heartbeat };
     }
   }
-  if (job.status === "running" && !ownerExited && !mismatch && heartbeatFor(root, job, nowUptime).age <= STALE_MS) return job;
+  if (job.status === "running" && !ownerExited && !mismatch && heartbeatFor(job, nowUptime).age <= STALE_MS) return job;
   if (job.status === "queued" && !ownerExited && (!currentBootId() || !job.bootId || currentBootId() === job.bootId) &&
       (liveOwner || !queuedExpired(job, nowUptime))) return job;
-  const updated = updateJob(root, job.id, (cur) => {
-    const hb = heartbeatFor(root, cur, nowUptime);
-    if (hb.bootChanged) return exitedPatch(root, cur, "System reboot confirmed.");
-    if (ownerExited) return exitedPatch(root, cur, "Worker exited before publishing a result.");
+  const updated = updateJob(job.id, (cur) => {
+    const hb = heartbeatFor(cur, nowUptime);
+    if (hb.bootChanged) return exitedPatch(cur, "System reboot confirmed.");
+    if (ownerExited) return exitedPatch(cur, "Worker exited before publishing a result.");
     if (cur.status === "queued") {
-      if (!liveOwner && queuedExpired(cur, nowUptime)) return exitedPatch(root, cur, "The job never started.");
+      if (!liveOwner && queuedExpired(cur, nowUptime)) return exitedPatch(cur, "The job never started.");
       return null;
     }
     if (hb.age <= STALE_MS) return cur.status === "stalled" ? { status: "running", stalledAt: null } : null;
     const identityMismatch = mismatch && mismatch.nonce === cur.owner?.nonce &&
       mismatch.startId === cur.owner?.startId && mismatch.heartbeat === hb.record?.uptimeSec;
     if (identityMismatch || (!liveOwner && probeProcessLiveness(cur.owner?.pid) === "dead")) {
-      return exitedPatch(root, cur, "Worker exited; Codex process cleanup unconfirmed.");
+      return exitedPatch(cur, "Worker exited; Codex process cleanup unconfirmed.");
     }
     return cur.status === "running" ? { status: "stalled", stalledAt: new Date().toISOString() } : null;
   }, { from: [...ACTIVE], timeoutMs: 500 });
-  return updated || readJob(root, job.id);
+  return updated || readJob(job.id);
 }
 
 const identityChecks = new Map();
 
-export async function reconcileJobAsync(root, job, options = {}) {
+export async function reconcileJobAsync(job, options = {}) {
   await loadBootId();
-  const current = reconcile(root, job, options);
+  const current = reconcile(job, options);
   const owner = current?.owner;
   if (current?.status !== "stalled" || !owner?.startId || options.liveOwner ||
       probeProcessLiveness(owner.pid) !== "alive") return current;
 
-  const key = jobKey(root, current.id) + ":" + owner.nonce;
+  const key = current.id + ":" + owner.nonce;
   let check = identityChecks.get(key);
   if (!check || performance.now() - check.at > HEARTBEAT_MS && check.done) {
-    check = { at: performance.now(), done: false, heartbeat: heartbeatFor(root, current).record?.uptimeSec };
+    check = { at: performance.now(), done: false, heartbeat: heartbeatFor(current).record?.uptimeSec };
     check.promise = readProcessStartId(owner.pid).then((identity) => {
       check.identity = identity;
       return identity;
@@ -457,18 +463,18 @@ export async function reconcileJobAsync(root, job, options = {}) {
   const mismatch = startId && startId !== owner.startId ? {
     nonce: owner.nonce, startId: owner.startId, heartbeat,
   } : null;
-  return reconcile(root, readJob(root, current.id), { ...options, mismatch });
+  return reconcile(readJob(current.id), { ...options, mismatch });
 }
 
-export function appendLog(root, id, line) {
-  const paths = jobPaths(root, id);
+export function appendLog(id, line) {
+  const paths = jobPaths(id);
   if (!existsSync(paths.dir)) return;
   try { appendFileSync(paths.log, `[${new Date().toISOString()}] ${line}\n`, { encoding: "utf8", mode: 0o600 }); } catch {}
 }
 
 /** Write ledger acknowledgement only if the job directory still exists (never recreates purged jobs). */
-export function writeJobLedgerAck(root, id, opId) {
-  const paths = jobPaths(root, id);
+export function writeJobLedgerAck(id, opId) {
+  const paths = jobPaths(id);
   if (!existsSync(paths.dir)) return false;
   try {
     writeJson(paths.ledgerAck, { opId }, { createDir: false });
@@ -479,58 +485,46 @@ export function writeJobLedgerAck(root, id, opId) {
   }
 }
 
-export function listJobs(root) {
-  const dir = workspaceJobsDir(root);
-  if (!existsSync(dir)) return [];
-  const jobs = [];
-  for (const id of readdirSync(dir)) {
-    if (!JOB_ID_RE.test(id)) continue;
-    const m = readJson(join(dir, id, "meta.json"), null);
-    if (m) jobs.push(m);
-  }
-  return jobs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-}
-
 export function listAllJobs({ strict = false } = {}) {
   const base = jobsRoot();
-  let workspaces;
-  try { workspaces = readdirSync(base); }
+  let ids;
+  try { ids = readdirSync(base); }
   catch (error) {
     if (error.code === "ENOENT" || !strict) return [];
     throw error;
   }
   const all = [];
-  for (const ws of workspaces) {
-    let ids = [];
-    try { ids = readdirSync(join(base, ws)); } catch (error) {
-      if (strict && error.code !== "ENOENT") throw error;
-      continue;
-    }
-    for (const id of ids) {
-      if (!JOB_ID_RE.test(id)) continue;
-      const file = join(base, ws, id, "meta.json");
-      if (strict) {
-        const { exists, data } = readJsonStrict(file);
-        if (!exists) continue;
-        if (data?.id !== id || typeof data.workspace !== "string" || !data.workspace ||
-            (!isActive(data) && !isTerminal(data)) ||
-            [data.threadId, data.forkedFromThreadId].some((value) => value != null && typeof value !== "string")) {
-          throw new Error("Invalid job record " + file);
-        }
-        all.push(data);
-      } else {
-        const job = readJson(file);
-        if (job) all.push(job);
+  for (const id of ids) {
+    if (!JOB_ID_RE.test(id)) continue;
+    const file = join(base, id, "meta.json");
+    if (strict) {
+      const { exists, data } = readJsonStrict(file);
+      if (!exists) continue;
+      if (data?.id !== id || typeof data.workspace !== "string" || !data.workspace ||
+          (!isActive(data) && !isTerminal(data)) ||
+          [data.threadId, data.forkedFromThreadId].some((value) => value != null && typeof value !== "string")) {
+        throw new Error("Invalid job record " + file);
       }
+      all.push(data);
+    } else {
+      const job = readJson(file);
+      if (job) all.push(job);
     }
   }
   return all;
 }
 
+export function listJobs(root) {
+  const canon = canonicalPath(root);
+  return listAllJobs()
+    .filter((j) => j.workspace && canonicalPath(j.workspace) === canon)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+
 export function scanActiveJobsStrict() { return listAllJobs({ strict: true }).filter(isActive); }
 
 export function jobLedgerAcknowledged(job) {
-  return !job.ledgerOp || readJson(jobPaths(job.workspace, job.id).ledgerAck)?.opId === job.ledgerOp.opId;
+  return !job.ledgerOp || readJson(jobPaths(job.id).ledgerAck)?.opId === job.ledgerOp.opId;
 }
 
 export function isActive(job) { return Boolean(job && ACTIVE.has(job.status)); }
@@ -570,81 +564,140 @@ export function jobCategory(job, trackedSet = null) {
 }
 
 /**
- * Newest job of this workspace with a Codex thread. When `hostSession`
+ * Newest job of this workspace with a tracked Codex thread. When `hostSession`
  * (Antigravity conversationId) is known, only that conversation's jobs count so
  * parallel conversations never accidentally resume each other's threads.
  */
-export function latestThreadJob(root, { hostSession = null, exclude = null } = {}) {
-  const usable = listJobs(root).filter((j) => j.threadId && (!exclude || !exclude(j)));
+export function latestThreadJob(root, { hostSession = null, trackedIds = null, exclude = null } = {}) {
+  const usable = listJobs(root).filter((j) => {
+    const tid = normalizeThreadId(j.threadId);
+    if (!tid) return false;
+    if (trackedIds && !trackedIds.has(tid)) return false;
+    if (exclude && exclude(j)) return false;
+    return true;
+  });
   return (hostSession ? usable.find((j) => j.hostSession === hostSession) : usable[0]) || null;
 }
 
 /**
- * Remove one exact, previously snapshotted job directory (`{ workspace, id, threadId }`).
- * Re-verifies job identity, thread binding, terminal status, and ledger acknowledgement
- * before deleting, and never re-scans by thread UUID.
+ * Atomically retire a verified live job directory into `<jobsRoot>/.purging/` under `meta.lock`,
+ * then remove the retired directory outside the lock. Missing `meta.json` in a live job directory
+ * fails closed rather than deleting an unverified directory.
  */
-export function purgeJobDir(entry) {
-  const workspace = entry?.workspace;
-  const id = entry?.id;
-  const threadId = normalizeThreadId(entry?.threadId);
-  if (typeof workspace !== "string" || !workspace || !JOB_ID_RE.test(String(id || "")) || !threadId) {
+function retireAndPurgeJobDir({ id, workspace = null, threadId = null, requireThreadId = false }, { renameDir = renameSync, removeDir = rmSync } = {}) {
+  if (!JOB_ID_RE.test(String(id || ""))) {
     return { status: "failed", error: "Invalid purge target." };
   }
-  const paths = jobPaths(workspace, id);
+  const expectedTid = requireThreadId ? normalizeThreadId(threadId) : null;
+  if (requireThreadId && (!expectedTid || typeof workspace !== "string" || !workspace)) {
+    return { status: "failed", error: "Invalid purge target." };
+  }
+  const paths = jobPaths(id);
   if (!existsSync(paths.dir)) return { status: "gone" };
+
+  let lockRes;
   try {
-    const res = withLock(paths.lock, () => {
+    ensureDir(purgingRoot());
+    lockRes = withLock(paths.lock, () => {
       const { exists, data } = readJsonStrict(paths.meta);
-      if (exists) {
-        if (data?.id !== id || normalizeThreadId(data?.threadId) !== threadId) {
-          return { status: "failed", error: "Job metadata no longer matches the queued purge target." };
-        }
-        if (isActive(data)) return { status: "deferred", reason: "job is still active" };
-        if (!isTerminal(data)) return { status: "failed", error: "Job is not in a terminal state." };
-        if (!jobLedgerAcknowledged(data)) return { status: "deferred", reason: "job ledger operation is not yet acknowledged" };
+      if (!exists) {
+        return { status: "failed", error: "Job metadata is missing; refusing to purge unverified directory." };
       }
-      rmSync(paths.dir, { recursive: true, force: true });
-      if (existsSync(paths.dir)) return { status: "failed", error: "Job directory remained after removal." };
-      return { status: "purged" };
+      if (data?.id !== id) {
+        return { status: "failed", error: "Job metadata ID mismatch." };
+      }
+      if (workspace && (!data?.workspace || canonicalPath(data.workspace) !== canonicalPath(workspace))) {
+        return { status: "failed", error: "Job metadata workspace mismatch." };
+      }
+      if (requireThreadId && normalizeThreadId(data?.threadId) !== expectedTid) {
+        return { status: "failed", error: "Job metadata no longer matches the queued purge target." };
+      }
+      if (isActive(data)) return { status: "deferred", reason: "job is still active" };
+      if (!isTerminal(data)) return { status: "failed", error: "Job is not in a terminal state." };
+      if (!jobLedgerAcknowledged(data)) return { status: "deferred", reason: "job ledger operation is not yet acknowledged" };
+
+      const retiredDir = join(purgingRoot(), `${id}-${randomBytes(6).toString("hex")}`);
+      renameDir(paths.dir, retiredDir);
+      return { status: "retired", retiredDir };
     }, { createDir: false, timeoutMs: 500 });
-    return res ?? { status: "gone" };
   } catch (error) {
     if (/^Timed out waiting for lock\b/.test(error.message)) {
       return { status: "deferred", reason: "job metadata is locked" };
     }
     return { status: "failed", error: error.message };
   }
+
+  if (lockRes == null) return { status: "gone" };
+  if (lockRes.status !== "retired") return lockRes;
+
+  try {
+    removeDir(lockRes.retiredDir, { recursive: true, force: true });
+  } catch (error) {
+    return {
+      status: "retired",
+      retiredDir: lockRes.retiredDir,
+      warning: `retired from live jobs; physical cleanup deferred (${error.message})`,
+    };
+  }
+  if (existsSync(lockRes.retiredDir)) {
+    return {
+      status: "retired",
+      retiredDir: lockRes.retiredDir,
+      warning: "retired from live jobs; physical cleanup deferred (directory remained)",
+    };
+  }
+  return { status: "purged" };
 }
 
 /**
- * Remove one exact terminal standalone job directory (`workspace`, `id`).
- * Re-verifies job identity, terminal status, and ledger acknowledgement before deleting.
+ * Remove one exact, previously snapshotted thread job directory (`{ id, workspace, threadId }`).
+ * Re-verifies job identity, workspace, thread binding, terminal status, and ledger
+ * acknowledgement under `meta.lock`, atomically retires it to `.purging/`, and deletes it outside the lock.
  */
-export function purgeStandaloneJobDir(workspace, id) {
-  if (typeof workspace !== "string" || !workspace || !JOB_ID_RE.test(String(id || ""))) {
-    return { status: "failed", error: "Invalid job purge target." };
+export function purgeJobDir(entry, ops) {
+  return retireAndPurgeJobDir({
+    id: entry?.id,
+    workspace: entry?.workspace,
+    threadId: entry?.threadId,
+    requireThreadId: true,
+  }, ops);
+}
+
+/**
+ * Remove one exact terminal standalone job directory (`{ id, workspace }`).
+ */
+export function purgeStandaloneJobDir(target, ops) {
+  const opts = typeof target === "string"
+    ? { id: target }
+    : { id: target?.id, workspace: target?.workspace ?? null };
+  return retireAndPurgeJobDir({ ...opts, requireThreadId: false }, ops);
+}
+
+/** Sweep previously retired directories under `<jobsRoot>/.purging/` (bounded per call). */
+export function sweepPurgingDirs({ limit = 64 } = {}) {
+  const base = purgingRoot();
+  let entries;
+  try { entries = readdirSync(base); }
+  catch (error) {
+    if (error.code === "ENOENT") return { removed: 0, remaining: 0 };
+    return { removed: 0, remaining: 0 };
   }
-  const paths = jobPaths(workspace, id);
-  if (!existsSync(paths.dir)) return { status: "gone" };
-  try {
-    const res = withLock(paths.lock, () => {
-      const { exists, data } = readJsonStrict(paths.meta);
-      if (exists) {
-        if (data?.id !== id) return { status: "failed", error: "Job metadata ID mismatch." };
-        if (isActive(data)) return { status: "deferred", reason: "job is still active" };
-        if (!isTerminal(data)) return { status: "failed", error: "Job is not in a terminal state." };
-        if (!jobLedgerAcknowledged(data)) return { status: "deferred", reason: "job ledger operation is not yet acknowledged" };
-      }
-      rmSync(paths.dir, { recursive: true, force: true });
-      if (existsSync(paths.dir)) return { status: "failed", error: "Job directory remained after removal." };
-      return { status: "purged" };
-    }, { createDir: false, timeoutMs: 500 });
-    return res ?? { status: "gone" };
-  } catch (error) {
-    if (/^Timed out waiting for lock\b/.test(error.message)) {
-      return { status: "deferred", reason: "job metadata is locked" };
+  const valid = entries.filter((name) => isPurgingEntryName(name));
+  let removed = 0;
+  let remaining = 0;
+  for (let i = 0; i < valid.length; i++) {
+    if (i >= limit) {
+      remaining += valid.length - i;
+      break;
     }
-    return { status: "failed", error: error.message };
+    const target = join(base, valid[i]);
+    try {
+      rmSync(target, { recursive: true, force: true });
+      if (existsSync(target)) remaining++;
+      else removed++;
+    } catch {
+      remaining++;
+    }
   }
+  return { removed, remaining };
 }

@@ -116,48 +116,48 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       mkdirSync(root, { recursive: true });
 
       // 1. Stale heartbeat with LIVE worker PID transitions to non-terminal `stalled`
-      const idLive = reserveJobId(root);
+      const idLive = reserveJobId();
       createJob(root, { id: idLive, kind: "ask", level: "read" });
-      claimJob(root, idLive, { pid: process.pid, nonce: "n-live" });
-      writeFileSync(jobPaths(root, idLive).heartbeat, "");
+      claimJob(idLive, { pid: process.pid, nonce: "n-live" });
+      writeFileSync(jobPaths(idLive).heartbeat, "");
 
-      const stalled = reconcile(root, readJob(root, idLive));
+      const stalled = reconcile(readJob(idLive));
       assert.equal(stalled.status, "stalled");
       assert.ok(stalled.stalledAt);
 
       // Cancelling a stalled job with a live PID keeps it active (cancelRequested=true)
-      const afterCancel = requestCancel(root, idLive);
+      const afterCancel = requestCancel(idLive);
       assert.equal(afterCancel.status, "stalled");
       assert.equal(afterCancel.cancelRequested, true);
       assert.ok(afterCancel.cancelRequestedAt);
 
       // Fresh heartbeat recovers stalled -> running
-      beat(root, idLive);
-      const recovered = reconcile(root, readJob(root, idLive));
+      beat(idLive);
+      const recovered = reconcile(readJob(idLive));
       assert.equal(recovered.status, "running");
 
       // Owner committing staged output sees cancelRequested and commits terminal `cancelled`
-      const pLive = jobPaths(root, idLive);
+      const pLive = jobPaths(idLive);
       const stagedGood = pLive.stagedOut("n-live");
       writeTextAtomic(stagedGood, "FINAL GOOD OUTPUT\n");
-      const finished = finishJob(root, idLive, "n-live", { status: "done" }, { stagedOutputPath: stagedGood });
+      const finished = finishJob(idLive, "n-live", { status: "done" }, { stagedOutputPath: stagedGood });
       assert.equal(finished.status, "cancelled");
       assert.equal(readFileSync(stagedGood, "utf8"), "FINAL GOOD OUTPUT\n");
 
       // Late/duplicate worker trying to overwrite terminal job MUST be rejected and NEVER touch output.md
       const stagedBad = pLive.stagedOut("other-owner");
       writeTextAtomic(stagedBad, "CORRUPTED LATE OVERWRITE\n");
-      const late = finishJob(root, idLive, "other-owner", { status: "done" }, { stagedOutputPath: stagedBad });
+      const late = finishJob(idLive, "other-owner", { status: "done" }, { stagedOutputPath: stagedBad });
       assert.equal(late, null, "terminal state must be strictly write-once");
       assert.equal(existsSync(stagedBad), false, "rejected staged output must be cleaned up");
       assert.equal(readFileSync(stagedGood, "utf8"), "FINAL GOOD OUTPUT\n", "the published result must stay intact");
 
       // 2. Stale heartbeat with DEAD worker PID transitions to failed + treeKillUnconfirmed=true
-      const idDead = reserveJobId(root);
+      const idDead = reserveJobId();
       createJob(root, { id: idDead, kind: "ask", level: "read" });
-      claimJob(root, idDead, { pid: 99999999, nonce: "n-dead" });
-      writeFileSync(jobPaths(root, idDead).heartbeat, "");
-      const deadRec = reconcile(root, readJob(root, idDead));
+      claimJob(idDead, { pid: 99999999, nonce: "n-dead" });
+      writeFileSync(jobPaths(idDead).heartbeat, "");
+      const deadRec = reconcile(readJob(idDead));
       assert.equal(deadRec.status, "failed");
       assert.equal(deadRec.treeKillUnconfirmed, true);
 
@@ -166,14 +166,14 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const t1 = "2026-12-01T10:00:00.000Z";
       const t2 = "2026-12-02T10:00:00.000Z";
       assert.equal(ledger.applyJobOp({ opId: "job:1", type: "track", threadId: tid, workspace: root, kind: "ask", at: t1 }), true);
-      assert.equal(ledger.applyJobOp({ opId: "job:2", type: "touch", threadId: tid, jobId: "20261202-000000-aaaa", at: t2 }), true);
+      assert.equal(ledger.applyJobOp({ opId: "job:2", type: "touch", threadId: tid, jobId: "20261202-000000-aaaaaaaaaaaaaaaa", at: t2 }), true);
       // Replaying an older touch op MUST NOT move lastUsedAt backwards
-      assert.equal(ledger.applyJobOp({ opId: "job:old", type: "touch", threadId: tid, jobId: "20261201-000000-bbbb", at: t1 }), true);
+      assert.equal(ledger.applyJobOp({ opId: "job:old", type: "touch", threadId: tid, jobId: "20261201-000000-bbbbbbbbbbbbbbbb", at: t1 }), true);
       assert.equal(ledger.get(tid).lastUsedAt, t2);
       // Removing drops the thread cleanly without writing permanent tombstones, and late touch ops do not resurrect it
       ledger.remove([tid]);
       assert.equal(ledger.isTracked(tid), false);
-      assert.equal(ledger.applyJobOp({ opId: "job:late-touch", type: "touch", threadId: tid, jobId: "20261203-000000-cccc", at: t2 }), true);
+      assert.equal(ledger.applyJobOp({ opId: "job:late-touch", type: "touch", threadId: tid, jobId: "20261203-000000-cccccccccccccccc", at: t2 }), true);
       assert.equal(ledger.isTracked(tid), false);
       const rawLedger = JSON.parse(readFileSync(join(tmp, "data", "conversations.json"), "utf8"));
       assert.equal(rawLedger.released, undefined);
@@ -208,16 +208,16 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const h = { Authorization: `Bearer ${s2.token}` };
       const badPct = await httpOnSocket(i2.socketPath, "/jobs/%E0%A4%A/wait", h);
       assert.equal(badPct.statusCode, 400);
-      const badMax = await httpOnSocket(i2.socketPath, `/jobs/20261204-010203-abcd/wait?maxWaitSec=${MAX_TIMEOUT_SEC + 1}`, h);
+      const badMax = await httpOnSocket(i2.socketPath, `/jobs/20261204-010203-0123456789abcdef/wait?maxWaitSec=${MAX_TIMEOUT_SEC + 1}`, h);
       assert.equal(badMax.statusCode, 400);
 
       // wait-client works with explicit --runtime even when AGY_CODEX_HOME/AGY_CODEX_DATA_DIR are NOT inherited
       const repo = join(tmp, "ws");
       mkdirSync(repo, { recursive: true });
-      const jid = reserveJobId(repo);
+      const jid = reserveJobId();
       createJob(repo, { id: jid, kind: "ask", level: "read" });
-      claimJob(repo, jid, { pid: process.pid, nonce: "done-n" });
-      finishJob(repo, jid, "done-n", { status: "done", summary: "ok" });
+      claimJob(jid, { pid: process.pid, nonce: "done-n" });
+      finishJob(jid, "done-n", { status: "done", summary: "ok" });
 
       const cleanEnv = { ...process.env };
       delete cleanEnv.AGY_CODEX_HOME;
@@ -261,10 +261,10 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const jobId = started.structuredContent.id;
       // Wait briefly until worker claims job as running
       for (let i = 0; i < 30; i++) {
-        if (readJob(repo, jobId)?.status === "running") break;
+        if (readJob(jobId)?.status === "running") break;
         await new Promise((r) => setTimeout(r, 100));
       }
-      assert.equal(readJob(repo, jobId)?.status, "running");
+      assert.equal(readJob(jobId)?.status, "running");
 
       // Hard-kill the MCP server parent process!
       mcp1.child.kill("SIGKILL");
@@ -273,11 +273,11 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       // Attached worker must observe stdin EOF and transition to cancelled on its own
       let finalJob = null;
       for (let i = 0; i < 50; i++) {
-        const cur = readJob(repo, jobId);
+        const cur = readJob(jobId);
         if (cur?.status === "cancelled") { finalJob = cur; break; }
         await new Promise((r) => setTimeout(r, 100));
       }
-      assert.ok(finalJob, `attached worker did not cancel after MCP parent SIGKILL; last status=${readJob(repo, jobId)?.status}`);
+      assert.ok(finalJob, `attached worker did not cancel after MCP parent SIGKILL; last status=${readJob(jobId)?.status}`);
     } finally {
       await mcp1.close();
     }
@@ -293,7 +293,7 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const detId = det.structuredContent.id;
       const runtimeFile = det.structuredContent.runtimeFile;
       for (let i = 0; i < 30; i++) {
-        if (readJob(repo, detId)?.status === "running") break;
+        if (readJob(detId)?.status === "running") break;
         await new Promise((r) => setTimeout(r, 100));
       }
       // Attach a wait client to the detached job (even with default cancelOnAbort=1)
@@ -306,12 +306,12 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       // Gracefully shut down MCP server -> must NOT hang and must NOT cancel the detached job!
       await mcp2.close();
       await watcherClosed;
-      const afterDrain = readJob(repo, detId);
+      const afterDrain = readJob(detId);
       assert.equal(afterDrain.cancelRequested, undefined, "server drain must NOT cancel a detached job");
       // Clean up the detached slow job so temp dir can be removed promptly
-      requestCancel(repo, detId);
+      requestCancel(detId);
       for (let i = 0; i < 40; i++) {
-        if (readJob(repo, detId)?.status === "cancelled") break;
+        if (readJob(detId)?.status === "cancelled") break;
         await new Promise((r) => setTimeout(r, 100));
       }
     } finally {
@@ -442,11 +442,11 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       assert.ok(listed.entries.some((e) => e.id === tArchived && e.archived === true), "archived thread must be preserved & tagged");
 
       // 2. Queued resume in repoB protects tCrossWs from cleanup invoked in repoA
-      const qCross = reserveJobId(repoB);
+      const qCross = reserveJobId();
       createJob(repoB, { id: qCross, kind: "ask", level: "read", threadId: tCrossWs });
 
       // 3. Active job on subagent descendant in repoB protects tParent from deletion in repoA
-      const qSub = reserveJobId(repoB);
+      const qSub = reserveJobId();
       createJob(repoB, { id: qSub, kind: "ask", level: "read", threadId: tSubagent });
 
       const preview1 = await conversationsCommand({ cwd: repoA, action: "clean", scope: "all", all: true }, { controlPlane: cp });
@@ -460,8 +460,8 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       assert.equal(previewRepoB.candidates.length, 0);
 
       // Once the subagent job finishes, the preview describes the cascade and deletion removes both threads.
-      claimJob(repoB, qSub, { pid: process.pid, nonce: "sub-done" });
-      finishJob(repoB, qSub, "sub-done", { status: "done" });
+      claimJob(qSub, { pid: process.pid, nonce: "sub-done" });
+      finishJob(qSub, "sub-done", { status: "done" });
       const prevParent = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tParent] }, { controlPlane: cp });
       assert.match(prevParent.text, /subagent descendant/);
       assert.deepEqual(prevParent.candidates[0].descendants, [tSubagent]);
@@ -470,11 +470,11 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const stAfterCascade = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
       assert.equal(stAfterCascade.threads[tParent], undefined);
       assert.equal(stAfterCascade.threads[tSubagent], undefined, "cascade subagent descendant deleted");
-      assert.equal(existsSync(jobPaths(repoB, qSub).dir), false, "descendant job dir must be purged on cascade delete");
+      assert.equal(existsSync(jobPaths(qSub).dir), false, "descendant job dir must be purged on cascade delete");
 
       const boundary = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tArchived] }, { controlPlane: cp });
       assert.equal(boundary.candidates[0].id, tArchived);
-      const archivedJob = reserveJobId(repoB);
+      const archivedJob = reserveJobId();
       createJob(repoB, { id: archivedJob, kind: "ask", threadId: tArchived });
       const guardedRel = await conversationsCommand({ cwd: repoA, action: "release", ids: [tArchived] });
       assert.equal(guardedRel.released.length, 0);
@@ -482,7 +482,35 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       const guarded = await conversationsCommand({ cwd: repoA, action: "delete", ids: [tArchived] }, { controlPlane: cp });
       assert.equal(guarded.deleted.length, 0);
       assert.match(guarded.skipped[0].reason, /queued/);
-      requestCancel(repoB, archivedJob);
+      requestCancel(archivedJob);
+
+      // 4. Forked threads: fake-codex enforces fork reference protection, and batch delete orders child before parent
+      const tForkParent = "77777777-aaaa-4777-8777-777777777777";
+      const tForkChild = "88888888-bbbb-4888-8888-888888888888";
+      const tUnrelated = "99999999-cccc-4999-8999-999999999999";
+      const stFork = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
+      stFork.threads[tForkParent] = { id: tForkParent, cwd: repoA, model: "gpt-6.2-astra", name: "fp", preview: "fp", archived: false, createdAt: oldSec, updatedAt: oldSec };
+      stFork.threads[tForkChild] = { id: tForkChild, cwd: repoA, model: "gpt-6.2-astra", name: "fc", preview: "fc", forkedFromId: tForkParent, archived: false, createdAt: oldSec, updatedAt: oldSec };
+      stFork.threads[tUnrelated] = { id: tUnrelated, cwd: repoA, model: "gpt-6.2-astra", name: "un", preview: "un", archived: false, createdAt: oldSec, updatedAt: oldSec };
+      writeFileSync(env.FAKE_CODEX_STATE, JSON.stringify(stFork, null, 2));
+      ledger.track({ id: tForkParent, workspace: repoA, kind: "ask", at: oldIso });
+      ledger.track({ id: tForkChild, workspace: repoA, kind: "ask", forkedFrom: tForkParent, at: oldIso });
+      ledger.track({ id: tUnrelated, workspace: repoA, kind: "ask", at: oldIso });
+
+      // Deleting parent alone without selecting child fails closed and leaves child untouched
+      const parentAlone = await conversationsCommand({ cwd: repoA, action: "delete", ids: [tForkParent] }, { controlPlane: cp });
+      assert.deepEqual(parentAlone.deleted, []);
+      assert.match(parentAlone.failed[0].error, /forked history still references it/);
+      assert.equal(ledger.isTracked(tForkParent), true);
+      assert.equal(ledger.isTracked(tForkChild), true);
+
+      // Passing [parent, unrelated, child] deterministically deletes [unrelated, child, parent]
+      const batchOrder = await conversationsCommand({ cwd: repoA, action: "delete", ids: [tForkParent, tUnrelated, tForkChild] }, { controlPlane: cp });
+      assert.deepEqual(batchOrder.deleted, [tUnrelated, tForkChild, tForkParent]);
+      assert.equal(batchOrder.failed.length, 0);
+      assert.equal(ledger.isTracked(tForkParent), false);
+      assert.equal(ledger.isTracked(tForkChild), false);
+      assert.equal(ledger.isTracked(tUnrelated), false);
 
       // An uncertain remote deletion keeps its root in the ledger.
       // Spawn a fresh ControlPlane after setting env so the child fake-codex inherits FAKE_CODEX_DELETE_UNKNOWN=1
@@ -554,7 +582,7 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     list.sourceCoverageComplete = false;
     await assert.rejects(() => run([root]), /source coverage/);
     list.sourceCoverageComplete = true;
-    const active = reserveJobId(repo);
+    const active = reserveJobId();
     createJob(repo, { id: active, kind: "ask", level: "read", threadId: child });
     await assert.rejects(() => run([root]), /unverified ancestry/);
     controlPlane.readThread = async () => ({ state: "exists", thread: { id: child, parentThreadId: root } });
@@ -562,7 +590,7 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     assert.equal(occupied.skipped[0].id, root);
     assert.match(occupied.skipped[0].reason, new RegExp(active));
     assert.deepEqual(calls, []);
-    requestCancel(repo, active);
+    requestCancel(active);
 
     const mixed = await run([external, gone.toUpperCase(), gone, uncertain]);
     assert.deepEqual(mixed.already_absent, [gone]);
@@ -570,6 +598,25 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     assert.deepEqual(mixed.failed, [{ id: uncertain, error: "storage error" }]);
     assert.equal(ledger.isTracked(uncertain), true);
     assert.deepEqual(calls, [gone, uncertain]);
+
+    // Conflicting fork parent metadata and fork cycles fail closed BEFORE dispatching delete RPCs
+    const [cycA, cycB, confT] = [
+      "a0000000-0000-4000-8000-000000000001",
+      "a0000000-0000-4000-8000-000000000002",
+      "a0000000-0000-4000-8000-000000000003",
+    ];
+    ledger.track({ id: cycA, workspace: repo, kind: "ask", forkedFrom: cycB });
+    ledger.track({ id: cycB, workspace: repo, kind: "ask", forkedFrom: cycA });
+    ledger.track({ id: confT, workspace: repo, kind: "ask", forkedFrom: cycA });
+    list.map.set(confT, { id: confT, forkedFromId: cycB });
+    const callsBeforeConflict = calls.length;
+    const conflictRes = await run([cycA, cycB, confT]);
+    assert.equal(calls.length, callsBeforeConflict, "conflicted/cyclic targets must fail before RPC dispatch");
+    assert.ok(conflictRes.failed.some((f) => f.id === confT && /Conflicting fork parent/.test(f.error)));
+    assert.ok(conflictRes.failed.some((f) => f.id === cycA && /Cyclic fork/.test(f.error)));
+    assert.ok(conflictRes.failed.some((f) => f.id === cycB && /Cyclic fork/.test(f.error)));
+    ledger.remove([cycA, cycB, confT]);
+    list.map.delete(confT);
 
     const abort = new AbortController();
     controlPlane.deleteThread = async (_exe, id) => {
@@ -593,12 +640,12 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     ];
     const oldIso = new Date(Date.now() - 60000).toISOString();
     for (const id of [relRoot, relChild, relMissing]) ledger.track({ id, workspace: repo, kind: "ask", at: oldIso });
-    const rootJob = reserveJobId(repo);
+    const rootJob = reserveJobId();
     createJob(repo, { id: rootJob, kind: "ask", level: "read", threadId: relRoot });
-    claimJob(repo, rootJob, { pid: process.pid, nonce: "rj" });
-    finishJob(repo, rootJob, "rj", { status: "done" });
+    claimJob(rootJob, { pid: process.pid, nonce: "rj" });
+    finishJob(rootJob, "rj", { status: "done" });
 
-    const forkJob = reserveJobId(repo);
+    const forkJob = reserveJobId();
     createJob(repo, { id: forkJob, kind: "ask", level: "read", forkedFromThreadId: relRoot });
     const blockedRel = await conversationsCommand({ cwd: repo, action: "release", ids: [relRoot, external] });
     assert.deepEqual(blockedRel.released, []);
@@ -606,29 +653,29 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     assert.match(blockedRel.skipped.find((s) => s.id === relRoot).reason, new RegExp(forkJob));
     assert.match(blockedRel.skipped.find((s) => s.id === external).reason, /not tracked/);
     assert.equal(ledger.isTracked(relRoot), true);
-    assert.equal(existsSync(jobPaths(repo, rootJob).dir), true);
+    assert.equal(existsSync(jobPaths(rootJob).dir), true);
 
-    claimJob(repo, forkJob, { pid: process.pid, nonce: "fj" });
-    finishJob(repo, forkJob, "fj", { status: "done", threadId: relChild });
+    claimJob(forkJob, { pid: process.pid, nonce: "fj" });
+    finishJob(forkJob, "fj", { status: "done", threadId: relChild });
 
     const doneRel = await conversationsCommand({ cwd: repo, action: "release", ids: [relRoot] });
     assert.deepEqual(doneRel.released, [relRoot]);
     assert.equal(doneRel.purgedJobs, 1);
     assert.equal(ledger.isTracked(relRoot), false);
-    assert.equal(existsSync(jobPaths(repo, rootJob).dir), false, "released thread job dir must be purged");
-    assert.equal(existsSync(jobPaths(repo, forkJob).dir), true, "forked child thread job dir must be preserved");
+    assert.equal(existsSync(jobPaths(rootJob).dir), false, "released thread job dir must be purged");
+    assert.equal(existsSync(jobPaths(forkJob).dir), true, "forked child thread job dir must be preserved");
     assert.equal(ledger.hasPendingJobPurges(), false);
 
     // Late writes to a purged job directory must never recreate it
-    appendLog(repo, rootJob, "late log");
-    beat(repo, rootJob, "rj");
-    assert.equal(requestCancel(repo, rootJob), null);
-    assert.equal(finishJob(repo, rootJob, "rj", { status: "done" }, { stagedOutputPath: jobPaths(repo, rootJob).stagedOut("rj") }), null);
-    assert.equal(writeJobLedgerAck(repo, rootJob, "late:op"), false);
-    assert.equal(updateJob(repo, rootJob, { summary: "late" }), null);
-    assert.equal(existsSync(jobPaths(repo, rootJob).dir), false);
+    appendLog(rootJob, "late log");
+    beat(rootJob, "rj");
+    assert.equal(requestCancel(rootJob), null);
+    assert.equal(finishJob(rootJob, "rj", { status: "done" }, { stagedOutputPath: jobPaths(rootJob).stagedOut("rj") }), null);
+    assert.equal(writeJobLedgerAck(rootJob, "late:op"), false);
+    assert.equal(updateJob(rootJob, { summary: "late" }), null);
+    assert.equal(existsSync(jobPaths(rootJob).dir), false);
 
-    // Read-only list / cleanup mark verified missing threads without mutating the ledger
+    // Read-only commands must NEVER write conversations.json, ledger.ack, or drain pendingJobPurges
     const readMissingCp = {
       listThreads: async () => ({ ok: true, complete: true, sourceCoverageComplete: true, map: new Map([[relChild, { id: relChild, updatedAtMs: Date.now() }]]), threads: [{ id: relChild, updatedAtMs: Date.now() }] }),
       readThread: async (_exe, id) => id === relMissing ? { state: "not_found" } : { state: "exists", thread: { id } },
@@ -642,7 +689,7 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     assert.equal(ledger.isTracked(relMissing), true, "read-only clean preview must keep missing entry in ledger");
 
     // Concurrent active job during delete RPC window is queued in pendingJobPurges and purged once terminal
-    const concJob = reserveJobId(repo);
+    const concJob = reserveJobId();
     controlPlane.deleteThread = async () => {
       createJob(repo, { id: concJob, kind: "ask", level: "read", threadId: relChild });
       return { ok: true };
@@ -652,60 +699,110 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     assert.match(delDeferred.localSyncFailed[0].errors[0], /deferred/);
     assert.equal(ledger.isTracked(relChild), false);
     assert.equal(ledger.hasPendingJobPurges(), true);
-    assert.equal(existsSync(jobPaths(repo, concJob).dir), true);
-    assert.equal(existsSync(jobPaths(repo, forkJob).dir), false, "already-terminal job dir purged immediately");
-    requestCancel(repo, concJob);
-    // Read-only commands must NEVER drain pendingJobPurges or purge queued dirs
-    await statusCommand({ cwd: repo, scope: "all" });
-    await conversationsCommand({ cwd: repo, action: "list", scope: "all" }, { controlPlane: readMissingCp });
-    await conversationsCommand({ cwd: repo, action: "clean", all: true }, { controlPlane: readMissingCp });
-    await jobsCommand({ cwd: repo, action: "clean", all: true });
+    assert.equal(existsSync(jobPaths(concJob).dir), true);
+    assert.equal(existsSync(jobPaths(forkJob).dir), false, "already-terminal job dir purged immediately");
+    requestCancel(concJob);
+
+    // Seed an unacknowledged pending track op alongside pendingJobPurges and prove read-only commands
+    // expose it via in-memory overlay WITHOUT modifying conversations.json, ledger.ack, or pendingJobPurges!
+    const pendingTrackTid = "55555555-5555-4555-8555-555555555555";
+    const pendingTrackJid = reserveJobId();
+    createJob(repo, { id: pendingTrackJid, kind: "ask", level: "read", threadId: pendingTrackTid });
+    claimJob(pendingTrackJid, { pid: process.pid, nonce: "pt" });
+    finishJob(pendingTrackJid, "pt", {
+      status: "done",
+      ledgerOp: { opId: "job:" + pendingTrackJid + ":pt", type: "track", threadId: pendingTrackTid, workspace: repo, kind: "ask", jobId: pendingTrackJid, at: oldIso },
+    });
+    const ledgerPath = join(tmp, "agy", "conversations.json");
+    const ledgerBeforeReads = readFileSync(ledgerPath, "utf8");
+    const stRo = await statusCommand({ cwd: repo, scope: "all" });
+    assert.ok(stRo.data.jobs.some((j) => j.jobId === pendingTrackJid && j.category === "thread"));
+    const listRo = await conversationsCommand({ cwd: repo, action: "list", scope: "all" }, { controlPlane: readMissingCp });
+    assert.ok(listRo.entries.some((e) => e.id === pendingTrackTid));
+    const showRo = await conversationsCommand({ cwd: repo, action: "show", ids: [pendingTrackTid] });
+    assert.equal(showRo.entry.id, pendingTrackTid);
+    const cleanRo = await conversationsCommand({ cwd: repo, action: "clean", all: true }, { controlPlane: readMissingCp });
+    assert.ok(cleanRo.candidates.some((c) => c.id === pendingTrackTid));
+    const jobsCleanRo = await jobsCommand({ cwd: repo, action: "clean", all: true });
+    assert.ok(!jobsCleanRo.candidates.some((c) => c.jobId === pendingTrackJid));
     await getJobResult({ cwd: repo, id: concJob });
+    assert.equal(readFileSync(ledgerPath, "utf8"), ledgerBeforeReads, "read-only commands must never write conversations.json");
+    assert.equal(existsSync(jobPaths(pendingTrackJid).ledgerAck), false, "read-only commands must never write ledger.ack");
     assert.equal(ledger.hasPendingJobPurges(), true, "read-only commands must preserve pendingJobPurges");
-    assert.equal(existsSync(jobPaths(repo, concJob).dir), true, "read-only commands must not purge queued dirs");
+    assert.equal(existsSync(jobPaths(concJob).dir), true, "read-only commands must not purge queued dirs");
 
     // Purge helpers defer cleanly when meta.lock is held by a live holder
-    writeFileSync(jobPaths(repo, concJob).lock, JSON.stringify({ pid: process.pid, token: "busy", at: Date.now() }));
-    const lockedRes = purgeStandaloneJobDir(repo, concJob);
+    writeFileSync(jobPaths(concJob).lock, JSON.stringify({ pid: process.pid, token: "busy", at: Date.now() }));
+    const lockedRes = purgeStandaloneJobDir(concJob);
     assert.equal(lockedRes.status, "deferred");
     assert.match(lockedRes.reason, /locked/);
-    assert.equal(existsSync(jobPaths(repo, concJob).dir), true);
-    unlinkSync(jobPaths(repo, concJob).lock);
+    assert.equal(existsSync(jobPaths(concJob).dir), true);
+    unlinkSync(jobPaths(concJob).lock);
 
     // Explicit `jobs delete` deletes the unattached job and clears its pendingJobPurges entry
     const manualDel = await jobsCommand({ cwd: repo, action: "delete", ids: [concJob] });
     assert.deepEqual(manualDel.deleted, [concJob]);
-    assert.equal(existsSync(jobPaths(repo, concJob).dir), false);
+    assert.equal(existsSync(jobPaths(concJob).dir), false);
     assert.equal(ledger.hasPendingJobPurges(), false);
 
     // Automatic draining of pendingJobPurges on write action (`conversations release`)
     const drainThread = "44444444-4444-4444-8444-444444444444";
     ledger.track({ id: drainThread, workspace: repo, kind: "ask", at: oldIso });
-    const drainJob = reserveJobId(repo);
+    const drainJob = reserveJobId();
     controlPlane.deleteThread = async () => {
       createJob(repo, { id: drainJob, kind: "ask", level: "read", threadId: drainThread });
       return { ok: true };
     };
     await run([drainThread]);
     assert.equal(ledger.hasPendingJobPurges(), true);
-    requestCancel(repo, drainJob);
+    requestCancel(drainJob);
     const relDrain = await conversationsCommand({ cwd: repo, action: "release", ids: [relMissing] });
     assert.deepEqual(relDrain.released, [relMissing]);
-    assert.equal(existsSync(jobPaths(repo, drainJob).dir), false, "write command must drain prior pendingJobPurges");
+    assert.equal(existsSync(jobPaths(drainJob).dir), false, "write command must drain prior pendingJobPurges");
     assert.equal(ledger.hasPendingJobPurges(), false);
 
-    const terminal = reserveJobId(repo);
+    // Strict scan failure inside commitThreadRemoval MUST NOT remove the thread from conversations.json,
+    // allowing retry via `already_absent` once the corrupted job record is repaired!
+    const terminal = reserveJobId();
     createJob(repo, { id: terminal, kind: "ask", level: "read", threadId: local });
-    claimJob(repo, terminal, { pid: process.pid, nonce: "terminal" });
-    finishJob(repo, terminal, "terminal", { status: "done" });
+    claimJob(terminal, { pid: process.pid, nonce: "terminal" });
+    const validTerminalMeta = finishJob(terminal, "terminal", { status: "done" });
     controlPlane.deleteThread = async () => {
-      writeFileSync(jobPaths(repo, terminal).meta, "{broken");
+      writeFileSync(jobPaths(terminal).meta, "{broken");
       return { ok: true };
     };
     const sync = await run([local]);
     assert.equal(sync.localSyncFailed[0].id, local);
     assert.equal(sync.localSyncFailed[0].outcome, "deleted");
     assert.match(sync.localSyncFailed[0].errors[0], /jobs/);
+    assert.equal(ledger.isTracked(local), true, "failed strict scan must retain ledger entry for retry");
+
+    writeFileSync(jobPaths(terminal).meta, JSON.stringify(validTerminalMeta));
+    controlPlane.deleteThread = async () => ({ ok: false, outcome: "not_found" });
+    const retrySync = await run([local]);
+    assert.deepEqual(retrySync.already_absent, [local]);
+    assert.equal(retrySync.purgedJobs, 1);
+    assert.equal(ledger.isTracked(local), false);
+    assert.equal(existsSync(jobPaths(terminal).dir), false);
+
+    // When root deletes cleanly but a tracked descendant's remote state is unknown, root stays in `deleted`
+    // and the descendant is reported separately in `retainedDescendants` by its own UUID (never falsely retrying root).
+    const descRoot = "77777777-7777-4777-8777-777777777777";
+    const descChild = "88888888-8888-4888-8888-888888888888";
+    ledger.track({ id: descRoot, workspace: repo, kind: "ask", at: oldIso });
+    ledger.track({ id: descChild, workspace: repo, kind: "ask", at: oldIso });
+    list.map.set(descRoot, { id: descRoot, parentThreadId: null });
+    list.map.set(descChild, { id: descChild, parentThreadId: descRoot });
+    controlPlane.deleteThread = async () => ({ ok: true });
+    controlPlane.readThread = async (_exe, id) => id === descChild ? { state: "unknown" } : { state: "not_found" };
+    const descRes = await run([descRoot]);
+    assert.deepEqual(descRes.deleted, [descRoot], "root deletion must still report succeeded");
+    assert.deepEqual(descRes.localSyncFailed, [], "root must not be falsely flagged retryable when only descendant check failed");
+    assert.equal(descRes.retainedDescendants.length, 1);
+    assert.equal(descRes.retainedDescendants[0].id, descChild);
+    assert.match(descRes.retainedDescendants[0].reason, new RegExp(descChild));
+    assert.equal(ledger.isTracked(descRoot), false);
+    assert.equal(ledger.isTracked(descChild), true, "unverified descendant remains tracked for direct follow-up");
   } finally {
     if (prevHome === undefined) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = prevHome;
     if (prevBin === undefined) delete process.env.CODEX_BIN; else process.env.CODEX_BIN = prevBin;

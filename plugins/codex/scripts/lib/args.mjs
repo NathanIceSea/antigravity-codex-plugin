@@ -5,6 +5,7 @@
 export class ArgError extends Error {}
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const JOB_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{16}$/;
 const TRANSPORT_OPTIONS = new Set(["cwd", "input", "job", "session", "runtime"]);
 const FLAG_RE = /^--([a-z][a-z0-9-]*)(?:=([\s\S]*))?$/;
 
@@ -22,6 +23,10 @@ const RUN_FORKABLE = {
 
 export function isThreadId(token) {
   return typeof token === "string" && token.length === 36 && UUID_RE.test(token);
+}
+
+export function isJobId(token) {
+  return typeof token === "string" && JOB_ID_RE.test(token);
 }
 
 /**
@@ -214,10 +219,10 @@ export function validateCancelArgs({ id, all, force }) {
   if (all && id != null) {
     throw new ArgError("--all cannot be combined with a job ID.");
   }
-  if (id != null && !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(String(id))) {
+  if (id != null && !isJobId(String(id))) {
     throw new ArgError("Invalid jobId.");
   }
-  if (force && (all || !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(id || ""))) {
+  if (force && (all || !isJobId(id))) {
     throw new ArgError("--force requires one explicit job ID and cannot be combined with --all.");
   }
 }
