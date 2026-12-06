@@ -7,6 +7,7 @@
 //   - Short ledger transactions and durable acknowledgement of applied job operations.
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { isThreadId } from "./args.mjs";
 import { jobLedgerAcknowledged, jobPaths, readJob, withLock } from "./jobs.mjs";
 import { dataDir, ensureDir, normalizeThreadId, readJson, readJsonStrict, writeJson } from "./paths.mjs";
 
@@ -253,21 +254,19 @@ export function list({ workspace = null, hostSession = null } = {}) {
     .sort((a, b) => String(b.lastUsedAt).localeCompare(String(a.lastUsedAt)));
 }
 
-/**
- * Resolve full or 6+-char unique ID prefixes against the tracked ledger.
- * Returns `{ ids, errors }`.
- */
-export function resolveIds(inputs) {
-  const all = Object.keys(loadStrict().conversations);
+/** Resolve full UUIDs. Only resume and fork can name threads outside the ledger. */
+export function resolveIds(inputs, { allowExternal = false } = {}) {
+  const { conversations } = loadStrict();
   const ids = [];
   const errors = [];
   for (const raw of inputs) {
-    const p = String(raw).toLowerCase();
-    if (p.length < 6) { errors.push(`"${raw}" is too short; give at least 6 characters of the thread id`); continue; }
-    const hits = all.filter((id) => id.toLowerCase().startsWith(p));
-    if (hits.length === 1) ids.push(hits[0]);
-    else if (!hits.length) errors.push(`no tracked thread starts with "${raw}"`);
-    else errors.push(`"${raw}" matches ${hits.length} threads; give more of the id`);
+    if (!isThreadId(raw)) {
+      errors.push(`Invalid thread id ${JSON.stringify(raw)}. Use a full UUID.`);
+      continue;
+    }
+    const id = raw.toLowerCase();
+    if (allowExternal || Object.hasOwn(conversations, id)) ids.push(id);
+    else errors.push(`No tracked thread has id ${id}.`);
   }
   return { ids: [...new Set(ids)], errors };
 }

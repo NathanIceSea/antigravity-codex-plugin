@@ -4,16 +4,17 @@
 //   - Warm per-generation ControlPlane app-server (in-flight refcount, dual-partition
 //     thread listing with cursor validation, thread/read verification, cascade-aware delete)
 //   - Hermetic per-job execution (`runCodexTurn`) with single absolute deadline,
-//     separate `stopRequested` vs `interruptSent`, strict side-effect retry boundary,
+//     separate stop reason and interrupt dispatch, strict side-effect retry boundary,
 //     explicit `-32001` overload handling, and strict sandbox/MCP verification.
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { homedir, release } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { join, resolve as resolvePath } from "node:path";
 import { evaluateApproval } from "./access.mjs";
-import { MAX_TIMEOUT_SEC } from "./args.mjs";
+import { isThreadId, MAX_TIMEOUT_SEC } from "./args.mjs";
 import { CodexRpcClient, RpcError, codexCommand } from "./codex-rpc.mjs";
-import { cacheIsFresh, normalizeModelEntry, readModelCache, writeModelCache } from "./models.mjs";
+import { cacheIsFresh, modelSlug, normalizeModelEntry, readModelCache, validateModelEffort, writeModelCache } from "./models.mjs";
 import {
   IS_WIN, findOnPath, isFullyAbsolute, isRegularFile, normalizeThreadId, readState, writeState,
 } from "./paths.mjs";
@@ -25,6 +26,7 @@ const CONTROL_IDLE_MS = 60000;
 const INTERRUPT_GRACE_MS = 4000;
 const CLOSE_GRACE_MS = 2500;
 const OVERLOAD_CODE = -32001;
+const MAX_TOTAL_RETRIES = 1;
 
 const ALL_SOURCE_KINDS = [
   "cli", "vscode", "exec", "appServer",
@@ -134,7 +136,7 @@ export function saveSandboxProbe(available, detail, exe = null) {
 // ---------------------------------------------------------------------------
 
 function normalizeThreadRecord(t, forcedArchived = null) {
-  if (!t || typeof t.id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(t.id)) return null;
+  if (!isThreadId(t?.id)) return null;
   const id = normalizeThreadId(t.id);
   if (!id) return null;
   const updatedAtMs = typeof t.updatedAt === "number"
@@ -527,10 +529,8 @@ export class ControlPlane {
 // Hermetic Per-Job Turn Execution
 // ---------------------------------------------------------------------------
 
-function isTransientStartupError(err) {
-  if (err?.code === OVERLOAD_CODE) return true;
-  const msg = String(err?.message ?? err ?? "");
-  return /ECONNRESET|broken pipe|temporarily unavailable|initialized by another/i.test(msg);
+function isOverloadRpcError(err) {
+  return err instanceof RpcError && err.code === OVERLOAD_CODE;
 }
 
 /**
@@ -538,9 +538,9 @@ function isTransientStartupError(err) {
  * starting any thread or turn. Fails closed if an external MCP server remained enabled
  * in a restricted level (`read` or `write`).
  */
-async function verifyEffectiveConfig(client, cwd, verification, { timeoutMs = 15000 } = {}) {
+async function verifyEffectiveConfig(client, cwd, verification, requestOptions) {
   if (!verification?.requireNoEnabledMcp) return;
-  const res = await client.request("config/read", { cwd, includeLayers: false }, { timeoutMs });
+  const res = await client.request("config/read", { cwd, includeLayers: false }, requestOptions);
   const cfg = res?.config;
   if (!cfg || typeof cfg !== "object") {
     throw new Error("Could not verify effective Codex config before starting turn (config/read returned an empty payload).");
@@ -556,22 +556,70 @@ async function verifyEffectiveConfig(client, cwd, verification, { timeoutMs = 15
   }
 }
 
-async function abortableSleep(ms, { shouldStop = null, deadlineMs = null } = {}) {
-  const end = Math.min(performance.now() + ms, deadlineMs ?? Infinity);
-  while (performance.now() < end) {
-    if (shouldStop?.()) return false;
-    const step = Math.min(100, Math.max(1, end - performance.now()));
-    await new Promise((r) => setTimeout(r, step));
-  }
-  return !shouldStop?.() && (deadlineMs == null || performance.now() < deadlineMs);
+function observeStop(deadline, hooks, now) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort("cancel");
+  const unregister = hooks.registerStopTrigger?.(cancel);
+  const remaining = () => deadline == null ? Infinity : deadline - now();
+  const refresh = () => {
+    if (!controller.signal.aborted) {
+      if (hooks.shouldStop?.()) cancel();
+      else if (remaining() <= 0) controller.abort("timeout");
+    }
+    return controller.signal.reason ?? null;
+  };
+  const timer = deadline == null ? null : setTimeout(() => controller.abort("timeout"), Math.max(0, remaining()));
+  const poller = hooks.shouldStop ? setInterval(refresh, 100) : null;
+  timer?.unref?.();
+  poller?.unref?.();
+  return {
+    signal: controller.signal,
+    refresh,
+    remaining,
+    close() {
+      clearTimeout(timer);
+      clearInterval(poller);
+      unregister?.();
+    },
+  };
 }
 
-async function runCodexTurnOnce(exe, opts, hooks = {}) {
+async function prepareOverloadRetry(method, error, budget, stop, hooks) {
+  if (!isOverloadRpcError(error) || budget.used >= budget.max || stop.refresh()) return null;
+  const base = budget.delays[budget.used] ?? 1500;
+  const jitter = base > 0 ? Math.floor(Math.random() * Math.min(250, base)) : 0;
+  const waitMs = base + jitter;
+  if (stop.remaining() - waitMs < budget.minAttemptMs) return null;
+  hooks.onEvent?.({ kind: "retry_wait", method, waitMs });
+  try {
+    await sleep(waitMs, undefined, { signal: stop.signal });
+  } catch (error) {
+    if (!stop.signal.aborted) throw error;
+  }
+  if (stop.refresh() || stop.remaining() < budget.minAttemptMs) return null;
+  return {
+    beforeSend() {
+      if (stop.refresh()) throw new Error("Run stopped before retry dispatch.");
+      if (stop.remaining() < budget.minAttemptMs) throw new Error("Too little time left to retry " + method + ".");
+    },
+    onSent() {
+      const attempt = ++budget.used;
+      budget.records.push({ method, attempt, code: OVERLOAD_CODE, reason: error.message });
+      hooks.onEvent?.({
+        kind: "retry", attempt, method, code: OVERLOAD_CODE,
+        reason: `server overloaded (${OVERLOAD_CODE}); sent retry for ${method}`,
+      });
+    },
+  };
+}
+
+async function runCodexTurnOnce(exe, opts, hooks, budget, stop, initializeRetry = null) {
   const {
     cwd,
     codexConfig,
     model = null,
     effort = null,
+    effortCatalog = null,
     threadId = null,
     forkFromThreadId = null,
     threadName = null,
@@ -579,11 +627,8 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
     outputSchema = null,
     nativeReview = null,
     ephemeral = false,
-    deadline = null,
-    timeoutSec = null,
   } = opts;
 
-  const deadlineMs = deadline ?? (timeoutSec ? performance.now() + Math.min(timeoutSec, MAX_TIMEOUT_SEC) * 1000 : null);
   const client = new CodexRpcClient(exe, {
     cwd,
     cliOverrides: codexConfig.cliOverrides || [],
@@ -594,7 +639,10 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
   let activeTurnId = null;
   let actualModel = null;
   let threadEffort = null;
+  let threadConfirmed = false;
+  let turnAccepted = false;
   let reroutedModel = null;
+  let reroutedFromModel = null;
   let reviewText = null;
   let observedStart = null;
   const bufferedEvents = [];
@@ -607,15 +655,13 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
   let lastFailedMethod = null;
   let sideEffectSubmitted = false;
   let turnStarted = false;
-  let timedOut = false;
-  let cancelled = false;
-  let stopRequested = false;
+  let stopReason = null;
   let interruptSent = false;
   let phase = "pre_submit"; // "pre_submit" | "submitting" | "running" | "closing"
   let graceTimer = null;
 
   client.setServerRequestHandler((method, params) => {
-    if (stopRequested || phase === "closing") {
+    if (stopReason || phase === "closing") {
       if (method === "item/permissions/requestApproval") return { permissions: {}, scope: "turn" };
       if (method === "item/tool/requestUserInput") return { answers: {} };
       if (method === "mcpServer/elicitation/request") return { action: "decline", content: null };
@@ -635,7 +681,7 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
   const turnDone = new Promise((r) => { resolveTurn = r; });
 
   const maybeSendInterrupt = () => {
-    if (!stopRequested || interruptSent) return;
+    if (!stopReason || interruptSent) return;
     const turnId = activeTurnId || observedStart;
     if (!activeThreadId || !turnId || client.closed) return;
     interruptSent = true;
@@ -643,11 +689,9 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
       .catch(() => {});
   };
 
-  const triggerStop = (kind) => {
-    if (kind === "cancel") cancelled = true;
-    else if (kind === "timeout") timedOut = true;
-    if (stopRequested) return;
-    stopRequested = true;
+  const triggerStop = () => {
+    if (stopReason || phase === "closing") return;
+    stopReason = stop.signal.reason;
     if (phase === "pre_submit") {
       // Nothing submitted yet: abort any pending startup/config/thread RPC immediately.
       client.close({ graceMs: 1000 }).catch(() => {});
@@ -667,6 +711,7 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
       hooks.onEvent?.({ kind: "turn_started", turnId: activeTurnId });
     } else if (method === "model/rerouted" && typeof params.toModel === "string") {
       reroutedModel = params.toModel;
+      reroutedFromModel = typeof params.fromModel === "string" ? params.fromModel : null;
     } else if (method === "item/agentMessage/delta" && typeof params.delta === "string") {
       streamedText += params.delta;
     } else if (method === "item/started" && params.item) {
@@ -736,86 +781,73 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
   });
 
   const stepTimeout = (capMs) => {
-    if (deadlineMs == null) return capMs;
-    const left = deadlineMs - performance.now();
-    if (left <= 0) {
-      triggerStop("timeout");
-      return 0;
-    }
-    return Math.max(1, Math.min(capMs, left));
+    if (stop.refresh()) throw new Error("Run stopped before the next RPC.");
+    return Math.max(1, Math.min(capMs, stop.remaining()));
   };
-
-  let backstop = null;
-  let poller = null;
-  let unregisterStop = null;
+  const beforeSend = () => {
+    if (stop.refresh()) throw new Error("Run stopped before RPC dispatch.");
+  };
+  const getRetry = (method, error) => prepareOverloadRetry(method, error, budget, stop, hooks);
+  stop.signal.addEventListener("abort", triggerStop);
+  if (stop.signal.aborted) triggerStop();
   try {
-    // Phase 0: install cancellation & absolute deadline watchers BEFORE spawning Codex.
-    if (hooks.shouldStop?.()) {
-      cancelled = true;
-      return {
-        threadId: activeThreadId, actualModel, text: "", status: "cancelled", error: null,
-        errorCode: null, errorIsRpc: false, failedMethod: null, sideEffectSubmitted: false,
-        denied, toolEvents, turnStarted: false, timedOut: false, cancelled: true,
-        mainExited: true, treeConfirmed: true, stderr: "",
-      };
-    }
-    if (deadlineMs != null) {
-      const left = deadlineMs - performance.now();
-      if (left <= 0) {
-        timedOut = true;
-        return {
-          threadId: activeThreadId, actualModel, text: "", status: "timed_out", error: "deadline expired before startup",
-          errorCode: null, errorIsRpc: false, failedMethod: null, sideEffectSubmitted: false,
-          denied, toolEvents, turnStarted: false, timedOut: true, cancelled: false,
-          mainExited: true, treeConfirmed: true, stderr: "",
-        };
-      }
-      backstop = setTimeout(() => triggerStop("timeout"), left);
-      if (backstop.unref) backstop.unref();
-    }
-    if (hooks.registerStopTrigger) {
-      unregisterStop = hooks.registerStopTrigger(() => triggerStop("cancel"));
-    }
-    if (hooks.shouldStop) {
-      poller = setInterval(() => {
-        if (!cancelled && hooks.shouldStop()) triggerStop("cancel");
-      }, 250);
-      if (poller.unref) poller.unref();
-    }
-
-    const startCap = stepTimeout(30000);
-    if (stopRequested || startCap === 0) throw new Error(cancelled ? "cancelled before startup" : "timed out before startup");
     lastFailedMethod = "initialize";
-    await client.start({ timeoutMs: startCap });
+    await client.start({ timeoutMs: stepTimeout(30000), beforeSend, ...initializeRetry });
 
-    // 0. Verify effective parsed config inside this exact app-server before opening any thread/turn.
-    const cfgCap = stepTimeout(15000);
-    if (stopRequested || cfgCap === 0) throw new Error(cancelled ? "cancelled before config check" : "timed out before config check");
-    lastFailedMethod = "config/read";
-    await verifyEffectiveConfig(client, cwd, codexConfig.verification, { timeoutMs: cfgCap });
+    // 0. Verify effective parsed config in this app-server before opening any thread or turn.
+    let configRetry = null;
+    for (;;) {
+      lastFailedMethod = "config/read";
+      try {
+        await verifyEffectiveConfig(client, cwd, codexConfig.verification, {
+          timeoutMs: stepTimeout(15000), beforeSend, ...configRetry,
+        });
+        break;
+      } catch (error) {
+        configRetry = await getRetry("config/read", error);
+        if (!configRetry) throw error;
+      }
+    }
 
-    // 1. Open, resume, or fork thread
-    const threadCap = stepTimeout(30000);
-    if (stopRequested || threadCap === 0) throw new Error(cancelled ? "cancelled before thread open" : "timed out before thread open");
+    // 1. Open, resume, or fork thread (side effect begins once accepted; -32001 rejects at ingress before execution)
     const baseThreadParams = {
       ...codexConfig.threadParams,
       ...(model ? { model } : {}),
       ...(ephemeral ? { ephemeral: true } : { ephemeral: false }),
     };
+    const threadMethod = forkFromThreadId ? "thread/fork" : threadId ? "thread/resume" : "thread/start";
+    const threadParams = forkFromThreadId
+      ? { ...baseThreadParams, threadId: forkFromThreadId }
+      : threadId
+        ? { ...baseThreadParams, threadId }
+        : baseThreadParams;
     let threadRes;
-    if (forkFromThreadId) {
-      lastFailedMethod = "thread/fork";
-      sideEffectSubmitted = true;
-      threadRes = await client.request("thread/fork", { ...baseThreadParams, threadId: forkFromThreadId }, { timeoutMs: threadCap });
-    } else if (threadId) {
-      lastFailedMethod = "thread/resume";
-      sideEffectSubmitted = true;
-      threadRes = await client.request("thread/resume", { ...baseThreadParams, threadId }, { timeoutMs: threadCap });
-    } else {
-      lastFailedMethod = "thread/start";
-      sideEffectSubmitted = true;
-      threadRes = await client.request("thread/start", baseThreadParams, { timeoutMs: threadCap });
+    let threadRetry = null;
+    lastFailedMethod = threadMethod;
+    for (;;) {
+      try {
+        threadRes = await client.request(threadMethod, threadParams, {
+          timeoutMs: stepTimeout(30000), beforeSend, ...threadRetry,
+        });
+        sideEffectSubmitted = true;
+        break;
+      } catch (error) {
+        if (!isOverloadRpcError(error)) sideEffectSubmitted = true;
+        threadRetry = await getRetry(threadMethod, error);
+        if (!threadRetry) throw error;
+      }
     }
+
+    const returnedId = (threadRes?.thread || threadRes)?.id;
+    if (!isThreadId(returnedId)) throw new Error("Codex app-server did not return a full thread UUID.");
+    if (threadMethod === "thread/resume" && normalizeThreadId(returnedId) !== activeThreadId) {
+      throw new Error("Codex app-server confirmed a different thread than the requested UUID.");
+    }
+    activeThreadId = normalizeThreadId(returnedId);
+    actualModel = threadRes?.model || null;
+    threadEffort = threadRes?.reasoningEffort || null;
+    threadConfirmed = true;
+    hooks.onEvent?.({ kind: "thread", threadId: activeThreadId, model: actualModel });
 
     // Strict fail-closed verification: require `sandbox.type` to be present AND match expected level.
     if (codexConfig.verification?.expectedSandboxType) {
@@ -827,15 +859,14 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
         );
       }
     }
-    const threadObj = threadRes?.thread || threadRes;
-    if (threadObj?.id) activeThreadId = normalizeThreadId(threadObj.id);
-    actualModel = threadRes?.model || null;
-    threadEffort = threadRes?.reasoningEffort || null;
-    if (!activeThreadId) throw new Error("codex app-server did not return a thread id");
-    hooks.onEvent?.({ kind: "thread", threadId: activeThreadId, model: actualModel });
+    if (effort && !model && !nativeReview && effortCatalog && (threadId || forkFromThreadId)) {
+      const confirmedSlug = modelSlug(actualModel, effortCatalog);
+      const entry = effortCatalog.find((candidate) => candidate.slug === confirmedSlug);
+      if (entry) validateModelEffort(effort, entry);
+    }
 
     // 2. Assign human-readable title on newly created / forked threads (best-effort)
-    if (threadName && (!threadId || forkFromThreadId) && !stopRequested) {
+    if (threadName && (!threadId || forkFromThreadId) && !stopReason) {
       const nameCap = stepTimeout(10000);
       if (nameCap > 0) {
         try {
@@ -861,18 +892,14 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
       // it off right at deadlineMs so late turn.id responses can still trigger turn/interrupt.
       const submitTimeoutMs = 60000;
 
-      for (let overloadAttempt = 0; overloadAttempt <= 1; overloadAttempt++) {
-        if (stopRequested || (deadlineMs != null && performance.now() >= deadlineMs)) {
-          if (deadlineMs != null && performance.now() >= deadlineMs) triggerStop("timeout");
-          return false;
-        }
+      let retry = null;
+      for (;;) {
+        if (stop.refresh()) return false;
         phase = "submitting";
         lastFailedMethod = method;
         sideEffectSubmitted = true;
 
-        const submitPromise = client.request(method, params, { timeoutMs: submitTimeoutMs });
-        let submitResult = null;
-        let submitError = null;
+        const submitPromise = client.request(method, params, { timeoutMs: submitTimeoutMs, beforeSend, ...retry });
         const outcome = await Promise.race([
           submitPromise.then((res) => ({ kind: "res", res }), (err) => ({ kind: "err", err })),
           turnDone.then(() => ({ kind: "done" })),
@@ -880,28 +907,20 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
         ]);
 
         if (outcome.kind === "err") {
-          submitError = outcome.err;
-          // Explicit server overload rejection (-32001): retry ONCE on the SAME thread without duplicating thread/start.
-          if (
-            overloadAttempt === 0 &&
-            submitError instanceof RpcError &&
-            submitError.code === OVERLOAD_CODE &&
-            !turnStarted && !observedStart &&
-            toolEvents.length === 0 &&
-            !stopRequested
-          ) {
-            hooks.onEvent?.({ kind: "retry", attempt: 1, reason: `server overloaded (${OVERLOAD_CODE}); retrying ${method} on same thread` });
-            const canContinue = await abortableSleep(1500, { shouldStop: () => stopRequested || Boolean(hooks.shouldStop?.()), deadlineMs });
-            if (canContinue) { bufferedEvents.length = 0; continue; }
-            triggerStop(hooks.shouldStop?.() ? "cancel" : "timeout");
-            return false;
+          if (!turnStarted && !observedStart && !toolEvents.length) {
+            if (isOverloadRpcError(outcome.err)) phase = "pre_submit";
+            retry = await getRetry(method, outcome.err);
+            if (retry) {
+              bufferedEvents.length = 0;
+              continue;
+            }
           }
-          throw submitError;
+          throw outcome.err;
         }
         if (outcome.kind === "res") {
-          submitResult = outcome.res;
-          activeTurnId = submitResult?.turn?.id;
+          activeTurnId = outcome.res?.turn?.id;
           if (typeof activeTurnId !== "string" || !activeTurnId) throw new Error("Codex did not return a turn ID");
+          turnAccepted = true;
           phase = "running";
           for (const event of bufferedEvents.splice(0)) {
             if (event.turnId === activeTurnId) handleTurnEvent(event.method, event.params);
@@ -909,14 +928,13 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
           maybeSendInterrupt();
           return true;
         }
-        // Grace timer or client close fired while submitPromise was still in flight; suppress unhandled rejection.
-        submitPromise.catch(() => {});
+        // Stop or transport close won the race. The request may have reached Codex.
+        if (outcome.kind === "closed" && !stopReason) throw new Error("Codex transport closed before confirming the turn.");
         return false;
       }
-      return false;
     };
 
-    if (!stopRequested) {
+    if (!stopReason) {
       const submitted = await submitTurn();
       if (submitted) {
         await Promise.race([turnDone, client._closePromise]);
@@ -926,13 +944,11 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
     lastErrorIsRpc = err instanceof RpcError;
     lastErrorCode = err instanceof RpcError ? err.code : null;
     if (!turnError) turnError = err.message;
-    if (!turnStatus) turnStatus = cancelled ? "interrupted" : "failed";
+    if (!turnStatus) turnStatus = stopReason === "cancel" ? "interrupted" : "failed";
   } finally {
     phase = "closing";
     if (graceTimer) clearTimeout(graceTimer);
-    if (backstop) clearTimeout(backstop);
-    if (poller) clearInterval(poller);
-    if (unregisterStop) try { unregisterStop(); } catch {}
+    stop.signal.removeEventListener("abort", triggerStop);
   }
 
   const closeRes = await client.close({ graceMs: CLOSE_GRACE_MS });
@@ -941,17 +957,17 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
     turnError = "Codex completed native review without an exitedReviewMode review result.";
   }
   const text = (nativeReview ? reviewText || "" : finalMessages.at(-1) || streamedText).trim();
-  const effectiveStatus = cancelled
-    ? "cancelled"
-    : timedOut
-      ? "timed_out"
-      : turnStatus || (turnError ? "failed" : "no_result");
+  const effectiveStatus = stopReason === "cancel" ? "cancelled"
+    : stopReason === "timeout" ? "timed_out" : turnStatus || (turnError ? "failed" : "no_result");
 
   return {
     threadId: activeThreadId,
     actualModel,
     threadModel: actualModel,
     threadEffort,
+    threadConfirmed,
+    turnAccepted,
+    reroutedFromModel,
     reroutedModel,
     text,
     status: effectiveStatus,
@@ -963,61 +979,62 @@ async function runCodexTurnOnce(exe, opts, hooks = {}) {
     denied,
     toolEvents,
     turnStarted,
-    timedOut,
-    cancelled,
+    stopReason,
+    timedOut: stopReason === "timeout",
+    cancelled: stopReason === "cancel",
     mainExited: closeRes.mainExited,
     treeConfirmed: closeRes.treeConfirmed,
     processExit: closeRes.processExit,
+    retries: [...budget.records],
     stderr: client.stderr,
   };
 }
 
 /**
- * Execute one Codex turn with strict bounded retries:
- * - Never retries after work started, succeeded, cancelled, timed out, or after an
- *   ambiguous transport drop on a side-effecting request (`thread/start`, `thread/fork`,
- *   `turn/start`, `review/start`).
- * - Retries transient pre-side-effect startup failures or explicit `-32001` overload rejections.
+ * Execute one Codex turn under the strict retry contract documented in docs/design.md:
+ * - Only explicit JSON-RPC error code `-32001` (ingress queue overload before execution)
+ *   is ever retried. Zero message-text heuristics are used.
+ * - One shared retry budget across the entire run (`maxRetries <= 1`, i.e., at most 2 total
+ *   attempts; outer `initialize` and inner RPC retries never stack).
+ * - Once any thread is created or opened, no second app-server or thread is ever created.
+ * - Backoff respects `--timeout` and cancellation; every retry is recorded in `result.retries`.
  */
-export async function runCodexTurn(exe, opts, hooks = {}, { retries = 1, delays = [1500] } = {}) {
-  const deadlineMs = opts.deadline ?? (opts.timeoutSec ? performance.now() + Math.min(opts.timeoutSec, MAX_TIMEOUT_SEC) * 1000 : null);
-  let last = null;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    if (hooks.shouldStop?.()) {
-      return last ? { ...last, cancelled: true, status: "cancelled" } : {
-        threadId: normalizeThreadId(opts.threadId), actualModel: opts.model || null, text: "", status: "cancelled",
-        error: null, errorCode: null, errorIsRpc: false, failedMethod: null, sideEffectSubmitted: false,
-        denied: [], toolEvents: [], turnStarted: false, timedOut: false, cancelled: true,
-        mainExited: true, treeConfirmed: true, stderr: "",
-      };
+export async function runCodexTurn(exe, opts, hooks = {}, {
+  retries = MAX_TOTAL_RETRIES, delays = [1500], minAttemptMs = MIN_ATTEMPT_SEC * 1000, now = () => performance.now(),
+} = {}) {
+  const deadline = opts.deadline ?? (opts.timeoutSec ? now() + Math.min(opts.timeoutSec, MAX_TIMEOUT_SEC) * 1000 : null);
+  const max = Math.min(Math.max(0, Math.floor(Number(retries) || 0)), MAX_TOTAL_RETRIES);
+  const budget = { used: 0, max, delays, minAttemptMs, records: [] };
+  const stop = observeStop(deadline, hooks, now);
+  const stopped = (last, reason) => ({
+    ...last,
+    status: reason === "cancel" ? "cancelled" : "timed_out",
+    stopReason: reason,
+    cancelled: reason === "cancel",
+    timedOut: reason === "timeout",
+    retries: [...budget.records],
+  });
+  try {
+    const reason = stop.refresh();
+    if (reason || stop.remaining() < Math.min(5000, minAttemptMs)) {
+      const early = stopped({
+        threadId: normalizeThreadId(opts.threadId), threadConfirmed: false, turnAccepted: false, text: "",
+        error: reason === "cancel" ? null : "no time left before --timeout deadline",
+        errorCode: null, errorIsRpc: false, failedMethod: null, sideEffectSubmitted: false,
+        denied: [], toolEvents: [], turnStarted: false, mainExited: true, treeConfirmed: true, stderr: "",
+      }, reason ?? "timeout");
+      if (!reason) early.status = "not_started";
+      return early;
     }
-    const leftMs = deadlineMs != null ? deadlineMs - performance.now() : null;
-    const minNeededMs = (attempt === 0 ? 5 : MIN_ATTEMPT_SEC) * 1000;
-    if (leftMs != null && leftMs < minNeededMs) {
-      if (last) break;
-      return {
-        threadId: normalizeThreadId(opts.threadId), actualModel: opts.model || null, text: "", status: "not_started",
-        error: "no time left before --timeout deadline", errorCode: null, errorIsRpc: false, failedMethod: null,
-        sideEffectSubmitted: false, denied: [], toolEvents: [], turnStarted: false,
-        timedOut: true, cancelled: false, mainExited: true, treeConfirmed: true, stderr: "",
-      };
-    }
-
-    last = await runCodexTurnOnce(exe, { ...opts, deadline: deadlineMs }, hooks);
-
-    // Hard invariants: never retry once work started, succeeded, cancelled, or timed out.
-    if (last.status === "completed" || last.cancelled || last.timedOut || last.turnStarted || last.toolEvents.length > 0) break;
-    if (attempt === retries) break;
-
-    const preSideEffectTransient = !last.sideEffectSubmitted && isTransientStartupError({ message: last.error, code: last.errorCode });
-    if (last.sideEffectSubmitted || !preSideEffectTransient) break;
-
-    hooks.onEvent?.({ kind: "retry", attempt: attempt + 1, reason: last.error });
-    const waitMs = (delays[attempt] ?? 1500) + Math.floor(Math.random() * 250);
-    const okWait = await abortableSleep(waitMs, { shouldStop: hooks.shouldStop, deadlineMs });
-    if (!okWait) return hooks.shouldStop?.()
-      ? { ...last, cancelled: true, status: "cancelled" }
-      : { ...last, timedOut: true, status: "timed_out" };
+    const last = await runCodexTurnOnce(exe, opts, hooks, budget, stop);
+    if (last.stopReason || last.sideEffectSubmitted || last.failedMethod !== "initialize" ||
+        !last.errorIsRpc || last.errorCode !== OVERLOAD_CODE) return last;
+    const retry = await prepareOverloadRetry("initialize", new RpcError(last.error, { code: last.errorCode }), budget, stop, hooks);
+    const retryStop = stop.refresh();
+    if (retryStop) return stopped(last, retryStop);
+    if (!retry) return last;
+    return await runCodexTurnOnce(exe, opts, hooks, budget, stop, retry);
+  } finally {
+    stop.close();
   }
-  return last;
 }

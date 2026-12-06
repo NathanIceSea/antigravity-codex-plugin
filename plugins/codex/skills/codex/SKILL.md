@@ -35,13 +35,23 @@ always attribute Codex's output clearly to Codex and apply your own judgment.
 | `models` / `model` | List live Codex models & reasoning efforts; get/set default model | - | - |
 | `setup` | Check Node, Codex CLI, auth, live models, sandbox readiness (`--probe`, `--doctor`) | - | - |
 
+## Request Text
+
+- A final `--prompt <text>` means the user wants that text forwarded verbatim. Put only options
+  before `--prompt`. Pass its body directly to `codex_start.prompt` without rewriting it.
+- Without `--prompt`, read the user's message as instructions for Antigravity, then write a
+  self-contained request or brief for Codex. Choose one mode per run.
+- In the standalone CLI, use the final `--prompt` marker for request text. Put all options
+  before it. Use one quoted argument or an input file for exact whitespace. Multiple arguments
+  after the marker are joined with one space.
+
 ## Standard Execution Protocol (All Run Commands)
 
 1. **Always pass host identity**: include your `conversationId` (from `<user_information>`) and
    `workspace` (active workspace root) on `codex_start`, `codex_conversations`, `codex_export_result`,
    and `codex_setup`.
 2. **Start the job (`codex_start`)**: returns immediately with `jobId`, `startLine`, and `waitCommand`.
-   Show `startLine` so the user sees the exact model, effort, and access level before waiting.
+   Show `startLine` to report the requested model settings and access level before waiting.
 3. **Choose waiting mode**:
    - **Attached (default)**: run the exact literal `waitCommand` returned by `codex_start` using
      `run_command` with `BypassSandbox: true` and `WaitMsBeforeAsync: 5000` (no variable expansions,
@@ -87,8 +97,8 @@ Admin commands (`status`, `result`, `export`, `cancel`, `conversations`, `cleanu
     plan misses) and let the user decide.
 - **`review` / `adversarial-review`**:
   - Always `read`-only. Supports uncommitted changes (default), `base: "<ref>"`, or `commit: "<sha>"`.
-  - Any trailing user text is passed as `prompt` (review focus). Follow-ups after fixes can reuse
-    the same Codex thread via `resume: true` (or explicit ID).
+  - Use the request text rules for review focus. Follow-ups after fixes can reuse the same Codex
+    thread via `resume: true` or a full UUID.
   - `nativeReview: true` is allowed only on a fresh `review` with a standard target (no focus text,
     explicit `effort`, `resume`, or `fork`); use the default structured review otherwise.
 - **`rescue` (Delegated Edit)**:
@@ -111,9 +121,16 @@ Admin commands (`status`, `result`, `export`, `cancel`, `conversations`, `cleanu
     the Codex UI, `/permissions`, or `codex resume <threadId> -s workspace-write`.
 - **Multi-turn `--resume` & `--fork`**:
   - Bare `resume: true` requires a bound Antigravity conversation and selects its latest Codex thread
-    (never another conversation's thread, never a handoff thread). Pass a full thread UUID, 6+ char
-    prefix from `codex_conversations`, or `jobId` to resume across sessions, or `fork: "<id>"` to
-    branch a thread without mutating the original.
+    (never another conversation's thread, never a handoff thread).
+  - Use full UUIDs for explicit `resume`, `fork`, and `codex_conversations` actions
+    `show`, `release`, and `clean`. Copy the full UUID from the list. Only resume and fork
+    accept external threads.
+- **Model names (`model`)**:
+  - Pass only a canonical model slug (from `codex_models`) or a family alias (`codex`, `gpt`,
+    `mini`, `spark`, `o3`, `o4`). Use the slug shown by the model list when a display name is supplied.
+  - Saving a different default model can adjust the saved effort to the closest supported lower
+    setting or, if needed, the closest higher setting. Report the adjustment from the command.
+  - Preserve the model segment and its source or reroute note when presenting a receipt.
 - **Stalled Jobs & Thread Cleanup**:
   - If a job is `stalled`, ask the user to verify its worker process before calling `codex_cancel`
     with an explicit `jobId` and `force: true`. Force-closing settles only the local job record and

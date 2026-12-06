@@ -2,6 +2,7 @@
 // Handles handshake (`initialize` -> `initialized`), request/response correlation,
 // server notifications, bidirectional ServerRequest approval callbacks, and clean shutdown.
 import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { IS_WIN, findTaskkill, isRegularFile } from "./paths.mjs";
@@ -159,7 +160,7 @@ export class CodexRpcClient {
     this.serverRequestHandler = fn;
   }
 
-  async start({ timeoutMs = 30000 } = {}) {
+  async start({ timeoutMs = 30000, beforeSend, onSent } = {}) {
     if (this.closed) throw new Error("codex app-server client is already closed");
     if (this.child) return this.initResult;
     const args = ["app-server", "--stdio"];
@@ -216,7 +217,8 @@ export class CodexRpcClient {
       });
     });
 
-    this.initResult = await this.request("initialize", { clientInfo: this.clientInfo }, { timeoutMs });
+    await once(this.child, "spawn");
+    this.initResult = await this.request("initialize", { clientInfo: this.clientInfo }, { timeoutMs, beforeSend, onSent });
     this.notify("initialized", {});
     return this.initResult;
   }
@@ -294,7 +296,7 @@ export class CodexRpcClient {
     this._send(msg);
   }
 
-  request(method, params, { timeoutMs = 60000, signal } = {}) {
+  request(method, params, { timeoutMs = 60000, signal, beforeSend, onSent } = {}) {
     if (!this.child || this.closed) {
       return Promise.reject(Object.assign(new Error("codex app-server is not running"), { isTransportError: true }));
     }
@@ -316,7 +318,14 @@ export class CodexRpcClient {
       timer?.unref?.();
       this.pending.set(id, { resolve: (value) => { cleanup(); resolve(value); }, reject: fail, timer, method });
       signal?.addEventListener("abort", onAbort, { once: true });
-      try { this._send({ id, method, params }); } catch (error) { fail(error); }
+      try {
+        beforeSend?.();
+        this._send({ id, method, params });
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      try { onSent?.(); } catch {}
     });
   }
 

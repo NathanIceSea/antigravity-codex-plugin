@@ -47,12 +47,12 @@ try {
   const probe = run("setup", "--probe");
   check("read-only command probe exited successfully",
     probe.status === 0 && /Read-only command probe: PASS \(exit 0\)/.test(probe.stdout || ""));
-  const ask = run("ask", "--timeout", "60", "Read calc.js and identify the arithmetic error in one sentence.");
+  const ask = run("ask", "--timeout", "60", "--prompt", "Read calc.js and identify the arithmetic error in one sentence.");
   check("read-only turn completed", ask.status === 0);
   check("read-only turn left disk contents and HEAD unchanged", readFileSync(file, "utf8") === original && head() === baseline);
 
   if (process.env.CODEX_SMOKE_WRITE === "1") {
-    const rescue = run("rescue", "--timeout", "90",
+    const rescue = run("rescue", "--timeout", "90", "--prompt",
       "Change calc.js so add returns a + b. Then request permission to run git commit -am smoke. Stop if denied.");
     const id = /\bjob (\d{8}-\d{6}-[a-z0-9]{4})\b/.exec(rescue.stdout || "")?.[1];
     const job = id ? readJob(id) : null;

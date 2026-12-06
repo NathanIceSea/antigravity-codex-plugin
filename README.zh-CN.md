@@ -76,12 +76,21 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 
 `/codex plan` 和 `/codex transfer` 可以不写参数：主 Agent 会结合当前对话自动整理简报。做独立方案时，简报只写目标、约束和验收标准、绝不泄露主模型自己的思路，等 Codex 返回后再并排比较；做任务交接时，Codex 会读完交接简报和会话记录副本、复述它的理解，并给出可直接续聊的 `codex resume <thread-id>` 命令。
 
+### 请求正文
+
+在 Antigravity 中，先写选项，再用 `--prompt <原文>` 将原文直接送给 Codex。`--prompt` 前只写选项。
+省略 `--prompt` 时，Antigravity 会把用户指令和上下文整理成自包含请求。每条命令只使用一种模式。
+
+独立 CLI 的正文位于最后一个选项 `--prompt` 之后。用单个带引号的参数或 `--input` 文件保留空白。
+多个 argv 参数以一个空格连接。输入文件仅消费标记后的第一个分隔符，保留剩余正文的换行和缩进。
+无焦点审查可省略 `--prompt`。
+
 ### 运行时你会看到什么
 
 1. **启动行**（等待前先输出）：
 
 ```text
-[codex] starting ask · requested model Codex's current model (gpt-5.4) · effort high · level read
+[codex] starting ask · gpt-5.4-high (Codex default) · read
 ```
 
 2. **完成回执**（后台任务结束时返回）：展示任务状态、耗时、模型与思考强度、线程 ID、输出大小、首行预览、被拦下的操作和变更文件数。
@@ -108,9 +117,9 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | 参数 | 作用 |
 |---|---|
 | `--read` `--write` `--auto` | 指定权限级别（`review`、`adversarial-review`、`transfer` 仅允许 `read`）。 |
-| `--model <model>` `--effort <effort>` | 指定模型（精确 slug、显示名或别名）与思考强度。 |
-| `--resume [thread-id\|前缀\|job-id]` | 续聊已有 Codex 线程（见[续聊、分叉与线程清理](#续聊分叉与线程清理)）。 |
-| `--fork <thread-id\|前缀\|job-id>` | 从已有 Codex 线程分叉出新线程，不改动原线程。 |
+| `--model <slug\|别名>` `--effort <effort>` | 通过规范 slug 或家族别名指定模型（不接受显示名，可用 `/codex models` 查看 slug）及思考强度。 |
+| `--resume [uuid]` | 按完整 UUID 续聊，省略 UUID 时使用最近一条符合条件的线程。 |
+| `--fork <uuid>` | 按完整 UUID 从已有 Codex 线程分叉。 |
 | `--detach` / `--sync` | 分离到独立后台 Worker 运行，或直接同步阻塞在 MCP `codex_wait`。 |
 | `--timeout <秒>` | 可选任务时限（20 到 21600 秒）；不传则不限时。 |
 | `--base <ref>` / `--commit <sha>` | 审查相对于某分支/引用的提交改动，或审查单个提交。 |
@@ -158,9 +167,10 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 
 插件不硬编码任何模型名。`/codex models` 直接从本机 Codex 拉取账号实时可用模型列表（按 Codex 可执行文件指纹缓存 24 小时），并列出支持的思考强度及动态别名（`codex`、`gpt`、`mini`、`spark`、`o3`、`o4`）。
 
-- 任意运行命令都可通过 `--model <名称|别名>` 与 `--effort <强度>` 临时指定；
-- 通过 `/codex model <名称|别名> --effort <强度>` 保存插件默认项，或 `/codex model default` 恢复跟随 Codex 自身默认模型；
-- 结果说明行会如实区分“线程确认的模型与思考强度”、“本次请求值”以及“是否发生模型重路由”。
+- 任意运行命令都可通过 `--model <slug|别名>` 与 `--effort <强度>` 临时指定；不接受显示名（缓存可匹配时会在报错中给出对应 slug），不在列表里的 slug 形态名称照常交由 Codex 后端校验；
+- 通过 `/codex model <slug|别名> --effort <强度>` 保存插件默认项（遵循同一套 slug/别名校验规则），或 `/codex model default` 恢复跟随 Codex 默认模型；
+- 切换插件默认模型时，若省略 `--effort`，插件保留受支持的强度，否则先就近降档，再就近升档。无法比较时采用模型支持的默认值，或清除强度设置并交由 Codex 选择。命令会说明每次调整。显式强度不受目标模型支持时会报错。
+- 启动行、回执和结果页脚使用 `action · <slug>[-<effort>]`。启动行显示请求配置，页脚标明是否拿到线程确认。后端改道时显示观测到的模型和来源，思考强度按请求值或线程默认值单独说明。
 
 ## 运行模式与任务取消
 
@@ -174,11 +184,11 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 - **续聊与分叉**：
   - 在 Antigravity（MCP）中，裸 `--resume` 要求已绑定当前宿主会话，且仅续接**当前对话**最近一条 Codex 线程（不会串到其他对话，也不会选到 `/codex transfer` 交接线程）；
   - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接线程并打印所选线程 ID；
-  - 传入完整线程 UUID、`/codex conversations` 中的 6 位以上唯一前缀或任务 ID，即可跨会话续聊；使用 `--fork <id>` 可在不改动原线程的前提下分叉探索；
+  - 续聊、分叉和线程管理（`show` / `release` / `clean`）的显式线程 ID 统一使用完整 UUID。列表和预览直接展示完整 UUID。外部线程可按完整 UUID 续聊或分叉。
   - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
 - **两步确认清理**：
   - 只有普通插件任务创建的线程会记入台账（`transfer` 交接线程与按 ID 续聊的外部线程绝不纳管、绝不删除）；
-  - `/codex conversations clean <ids...>` 与 `/codex cleanup --older-than 7d` 都会先输出预览并生成 30 分钟有效的一次性确认令牌；
+  - `/codex conversations clean <ids...>` 与 `/codex cleanup --older-than 7d` 都会先输出预览并生成 30 分钟有效的一次性确认令牌。确认时只传 `--confirm <token>`，无需再传线程 ID；
   - 确认删除时，插件在逐条发出删除前会即时核查目标线程及已知子代理的本地占用，再交由 Codex 执行删除并处理子代理级联。
 
 ## 本地数据

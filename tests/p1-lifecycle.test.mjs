@@ -464,7 +464,7 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       // Once subagent job finishes, tParent preview displays cascade descendant and confirm deletes both
       claimJob(repoB, qSub, { pid: process.pid, nonce: "sub-done" });
       finishJob(repoB, qSub, "sub-done", { status: "done" });
-      const prevParent = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tParent.slice(0, 8)] }, { controlPlane: cp });
+      const prevParent = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tParent] }, { controlPlane: cp });
       assert.match(prevParent.text, /subagent descendant/);
       const confParent = await conversationsCommand({ cwd: repoA, action: "clean", confirm: prevParent.token }, { controlPlane: cp });
       assert.deepEqual(confParent.deleted, [tParent]);
@@ -481,7 +481,7 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       requestCancel(repoB, archivedJob);
 
       // 4. Ambiguous delete failure retains `deleting.state = "unknown"` and blocks prepareRun(--resume) until reconciled
-      const prevUnk = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tUnknown.slice(0, 8)] }, { controlPlane: cp });
+      const prevUnk = await conversationsCommand({ cwd: repoA, action: "clean", ids: [tUnknown] }, { controlPlane: cp });
       // Spawn a fresh ControlPlane after setting env so the child fake-codex inherits FAKE_CODEX_DELETE_UNKNOWN=1
       await cp.close();
       const cpFail = new ControlPlane({ idleMs: 0 });

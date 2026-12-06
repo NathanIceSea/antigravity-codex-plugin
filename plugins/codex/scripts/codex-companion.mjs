@@ -23,17 +23,18 @@ function readInputFile(transport) {
   return raw;
 }
 
-function readRunInput(sub, transport, tokens) {
+function readRunInput(sub, transport, fromArgv) {
   const spec = SPECS[sub];
-  const fromArgv = parseWithSpec(tokens, spec, { stopAtText: true });
-  const fromFile = splitInput(readInputFile(transport), spec);
+  const fromFile = splitInput(readInputFile(transport), spec, { validate: false });
+  if (fromArgv.hasPrompt && fromFile.hasPrompt) throw new ArgError("--prompt was given more than once.");
   for (const name of Object.keys(fromArgv.flags)) {
     if (Object.prototype.hasOwnProperty.call(fromFile.flags, name)) {
       throw new ArgError(`--${name} was given more than once.`);
     }
   }
   const flags = { ...fromFile.flags, ...fromArgv.flags };
-  const text = [fromFile.text, fromArgv.rest.join(" ")].filter(Boolean).join("\n").trim();
+  const text = fromArgv.hasPrompt ? fromArgv.text : fromFile.text;
+  if ((fromArgv.hasPrompt || fromFile.hasPrompt) && !text.trim()) throw new ArgError("--prompt needs request text.");
   validateRunFlags(sub, flags, text);
   return { flags, text };
 }
@@ -53,13 +54,15 @@ function printHelp() {
     "Models & setup: models | model | setup | new-input | help",
     "",
     "Common run options: --read | --write | --auto | --model <m> | --effort <e> |",
-    "                    --resume [id] | --fork <id> | --detach | --sync | --timeout <s> |",
+    "                    --resume [uuid] | --fork <uuid> | --detach | --sync | --timeout <s> |",
     "                    --web-search <live|cached|disabled>",
+    "Place request text after the final --prompt option. Use one quoted argument",
+    "or an --input file for exact whitespace. Multiple arguments are joined with a space.",
   ].join("\n"));
 }
 
 async function main() {
-  const { sub, transport, tokens } = parseArgv(process.argv.slice(2));
+  const { sub, transport, tokens, run } = parseArgv(process.argv.slice(2));
   const cwd = transport.cwd ? resolve(transport.cwd) : process.cwd();
   const conversationId = transport.session || null;
 
@@ -78,7 +81,7 @@ async function main() {
   const cp = new ControlPlane({ idleMs: 0 });
   try {
     if (RUN_KINDS.includes(sub)) {
-      const { flags, text } = readRunInput(sub, transport, tokens);
+      const { flags, text } = readRunInput(sub, transport, run);
       const prep = await prepareRun(sub, { cwd, conversationId, flags, text }, { controlPlane: cp });
       if (prep.detach) {
         spawnDetachedWorker(prep.root, prep.id);

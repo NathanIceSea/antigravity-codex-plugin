@@ -25,7 +25,10 @@ import {
   recordJobThread, recordOwnerStartId, reconcileJobAsync, requestCancel, reserveJobId, scanActiveJobsStrict,
 } from "./jobs.mjs";
 import * as ledger from "./ledger.mjs";
-import { aliasesFor, clearModelCache, modelEffortLabel, needsModelList, resolveModel } from "./models.mjs";
+import {
+  adjustDefaultEffort, aliasesFor, clearModelCache, modelEffortLabel, modelSlug, needsModelList,
+  readModelCache, resolveModel, savedModelDefaults,
+} from "./models.mjs";
 import {
   IS_WIN, canonicalPath, dataDir, ensureDir, isFullyAbsolute, isLexicallyInside, normalizeThreadId,
   readConfig, readJson, waitShimPath, workspaceRoot, writeConfig, writeJson,
@@ -52,7 +55,6 @@ export const DEFAULT_LEVEL = {
   rescue: "write",
   transfer: "read",
 };
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CLEANUP_NUDGE_COUNT = 50;
 const STATUS_WAIT_SEC = 540;
 
@@ -112,60 +114,22 @@ export function formatWaitCommand(shim, runtimeFile, id, { workspace = null, win
 }
 
 /**
- * Resolve `--resume [id]` or `--fork <id>` against jobs, tracked ledger, and (if needed)
- * unambiguous short prefixes. Never confuses a short prefix from `/codex conversations`
- * with request text, and keeps bare `--resume` scoped to the current Antigravity conversation.
+ * Resolve `--resume [id]` or `--fork <id>` against the global thread ledger.
+ * Explicit references use full UUIDs. Bare `--resume` stays scoped to the
+ * current Antigravity conversation when known and never picks handoff threads.
  */
 function resolveTargetThread(root, { resume = null, fork = null, hostSession = null }) {
   if (!resume && !fork) return { threadId: null, forkFromThreadId: null, previous: null };
   const isFork = Boolean(fork);
   const raw = isFork ? fork : resume;
 
-  const lookupByRef = (ref) => {
-    const s = String(ref).trim();
-    if (UUID_RE.test(s)) {
-      const id = s.toLowerCase();
-      const prev = listJobs(root).find((j) => j.threadId && j.threadId.toLowerCase() === id) || null;
-      return { id: prev?.threadId || s, previous: prev };
-    }
-    if (JOB_ID_RE.test(s)) {
-      const job = findJobById(s, { workspace: root });
-      if (!job || !job.threadId) throw new UserError(`Job ${s} has no Codex thread to ${isFork ? "fork" : "resume"}.`);
-      if (job.threadDeleted) throw new UserError(`The Codex thread of job ${s} was deleted.`);
-      return { id: job.threadId, previous: job };
-    }
-    // Short prefix lookup across tracked ledger + workspace jobs.
-    const low = s.toLowerCase();
-    if (low.length < 6) {
-      throw new UserError(`"${s}" is too short; pass a job id, full thread id, or at least 6 characters of a thread id.`);
-    }
-    const candidates = new Map();
-    for (const c of ledger.list()) {
-      if (c.id.toLowerCase().startsWith(low)) candidates.set(c.id, null);
-    }
-    for (const j of listJobs(root)) {
-      if (j.threadId && !j.threadDeleted && j.threadId.toLowerCase().startsWith(low)) {
-        if (!candidates.has(j.threadId)) candidates.set(j.threadId, j);
-        else if (!candidates.get(j.threadId)) candidates.set(j.threadId, j);
-      }
-    }
-    if (candidates.size === 1) {
-      const [id, job] = [...candidates.entries()][0];
-      return { id, previous: job || listJobs(root).find((j) => j.threadId === id) || null };
-    }
-    if (candidates.size > 1) {
-      throw new UserError(`"${s}" matches ${candidates.size} Codex threads; pass more characters of the thread id.`);
-    }
-    throw new UserError(`No Codex thread or job matches "${s}". Run /codex conversations --workspace to list available threads.`);
-  };
-
-  if (isFork) {
-    const hit = lookupByRef(raw);
-    return { threadId: null, forkFromThreadId: normalizeThreadId(hit.id), previous: hit.previous };
-  }
-  if (typeof raw === "string") {
-    const hit = lookupByRef(raw);
-    return { threadId: normalizeThreadId(hit.id), forkFromThreadId: null, previous: hit.previous };
+  if (isFork || typeof raw === "string") {
+    const { ids, errors } = ledger.resolveIds([raw], { allowExternal: true });
+    if (errors.length) throw new UserError(errors[0]);
+    const id = normalizeThreadId(ids[0]);
+    const previous = listJobs(root).find((j) => normalizeThreadId(j.threadId) === id) || null;
+    if (previous?.threadDeleted) throw new UserError(`Codex thread ${id} was deleted.`);
+    return { threadId: isFork ? null : id, forkFromThreadId: isFork ? id : null, previous };
   }
 
   // Bare --resume: stay inside the current Antigravity conversation when known; never pick handoffs.
@@ -209,7 +173,8 @@ function reviewMaterial(root, { base = null, commit = null }, cfgSensitive) {
 export async function prepareRun(kind, opts = {}, { controlPlane = null, runtimeFile = null, signal = null, requireHostSession = false } = {}) {
   if (!RUN_KINDS.includes(kind)) throw new ArgError(`Unknown run kind: ${kind}`);
   const flags = opts.flags || {};
-  const text = String(opts.text ?? "").trim();
+  const text = String(opts.text ?? "");
+  const hasText = Boolean(text.trim());
   validateRunFlags(kind, flags, text);
   throwIfAborted(signal);
 
@@ -276,29 +241,39 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
     if (targetArgs.resume || targetArgs.fork) await reconcileAllActiveJobs(signal);
     const { threadId, forkFromThreadId, previous } = resolveTargetThread(root, targetArgs);
 
-    // Resolve model & effort (live catalog fetched only when aliases or effort validation need it).
+    // Resolve model & effort (live catalog fetched only when aliases or effort validation need it;
+    // cached catalog is always available to suggest slugs on invalid display names and normalize defaults).
+    const inheritedModel = Boolean((threadId || forkFromThreadId) && !flags.model && !pluginCfg.defaultModel);
+    const modelSource = flags.model ? "option" : pluginCfg.defaultModel ? "plugin" : inheritedModel ? "thread" : "codex";
+    const effortInput = flags["native-review"] ? null : flags.effort || (!flags.model ? pluginCfg.defaultEffort : null) || null;
+    const effortSource = flags.effort ? "option" : effortInput ? "plugin" : inheritedModel ? "thread" : "codex";
     const modelInput = flags.model || pluginCfg.defaultModel || null;
-    const effortInput = flags.effort || (!flags.model ? pluginCfg.defaultEffort : null) || null;
-    let models = [];
+    let models = readModelCache()?.models || [];
     let modelList = null;
     if (needsModelList(modelInput, effortInput)) {
       modelList = await cp.listModels(exe, { timeoutMs: 25000, signal });
-      models = modelList.models;
+      if (modelList.models.length) models = modelList.models;
       if (modelList.stale) notes.push(`Codex model list could not be refreshed (${modelList.error}); cached list was used`);
     }
     throwIfAborted(signal);
     let resolvedModel;
     try {
-      resolvedModel = resolveModel(modelInput, models, effortInput);
+      resolvedModel = resolveModel(modelInput, models, effortInput, {
+        defaultModel: codexUserCfg.model, deferDefault: inheritedModel,
+      });
     } catch (e) {
-      throw new UserError(modelList && !modelList.models.length ? `${e.message}\nCodex model list could not be read (${modelList.error}).` : e.message);
+      const prefix = modelSource === "plugin" && e.code !== "MODEL_LIST_UNAVAILABLE" ? "Saved plugin default model is invalid: " : "";
+      throw new UserError(modelList && !modelList.models.length ? `${prefix}${e.message}\nCodex model list could not be read (${modelList.error}).` : `${prefix}${e.message}`);
     }
 
     const modelEffort = modelEffortLabel({
       model: resolvedModel.model,
       effort: resolvedModel.effort,
-      defaultModel: resolvedModel.model ? null : (codexUserCfg.model || null),
-      defaultEffort: resolvedModel.effort ? null : (codexUserCfg.model_reasoning_effort || null),
+      modelSource,
+      effortSource,
+      defaultModel: inheritedModel ? null : codexUserCfg.model,
+      defaultEffort: inheritedModel || resolvedModel.model ? null : codexUserCfg.model_reasoning_effort,
+      models,
     });
 
     let id = null;
@@ -323,7 +298,7 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
       if (kind === "review" || kind === "adversarial-review") {
         const r = reviewMaterial(root, { base: flags.base || null, commit: flags.commit || null }, pluginCfg.sensitive || {});
         material = r.material;
-        request = text ? `Review the change above. Focus on: ${text}` : "Review the change above.";
+        request = hasText ? `Review the change above. Focus on: ${text}` : "Review the change above.";
         preview = `${r.label}${text ? `: ${text}` : ""}`;
         if (r.omittedSecrets) {
           notes.push(`${r.omittedSecrets} sensitive path(s) in the review scope were omitted from the overview`);
@@ -338,13 +313,13 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
           outputSchema = readJson(REVIEW_SCHEMA_PATH, null);
         }
       } else if (kind === "plan") {
-        if (!text && !threadId && !forkFromThreadId) throw new UserError("plan needs a problem brief.");
-        material = text ? [{ title: "Problem brief", body: text }] : [];
+        if (!hasText && !threadId && !forkFromThreadId) throw new UserError("plan needs a problem brief.");
+        material = hasText ? [{ title: "Problem brief", body: text }] : [];
         request = threadId || forkFromThreadId
-          ? (text || "Revise your plan based on our discussion.")
+          ? (hasText ? text : "Revise your plan based on our discussion.")
           : "Write your independent plan for the task in the brief.";
       } else if (kind === "transfer") {
-        if (!text) throw new UserError("transfer needs a handoff brief.");
+        if (!hasText) throw new UserError("transfer needs a handoff brief.");
         let pick;
         try { pick = pickTranscript({ source: flags.source || null, conversationId: hostSession }); } catch (e) { throw new UserError(e.message); }
         material = [{ title: "Handoff brief", body: text }];
@@ -357,7 +332,7 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
           notes.push(`no session transcript was available (${pick.why}); the handoff relies on the brief alone`);
           request = "Read the brief. Reply with the goal, the current state, the decisions already made and the next steps you propose. Do not start the work yet.";
         }
-      } else if (!text) {
+      } else if (!hasText) {
         throw new UserError(`${kind} needs a request.`);
       }
 
@@ -381,7 +356,7 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
       let prompt;
       if (threadId || forkFromThreadId) {
         const isReview = kind === "review" || kind === "adversarial-review";
-        if (!isReview && !text) throw new UserError(`${forkFromThreadId ? "--fork" : "--resume"} needs a follow-up message.`);
+        if (!isReview && !hasText) throw new UserError(`${forkFromThreadId ? "--fork" : "--resume"} needs a follow-up message.`);
         const role = (!previous || previous.kind !== kind) ? ROLES[kind] : null;
         prompt = composeFollowUp({ policy, role, material: isReview ? material : [], request: isReview ? request : text });
       } else {
@@ -401,7 +376,10 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
         codexConfig,
         model: resolvedModel.model,
         effort: resolvedModel.effort,
+        modelSource,
+        effortSource,
         modelEffort,
+        effortCatalog: inheritedModel && resolvedModel.effort ? models.map(({ slug, id, label, supportedEfforts }) => ({ slug, id, label, supportedEfforts })) : null,
         threadId,
         forkFromThreadId,
         threadName: title,
@@ -424,6 +402,8 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
         requestedModel: flags.model || null,
         model: resolvedModel.model,
         effort: resolvedModel.effort,
+        modelSource,
+        effortSource,
         modelEffort,
         resumedFrom: previous ? previous.id : null,
         forkedFromThreadId: forkFromThreadId,
@@ -451,7 +431,7 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
       reservedDir = null;
       try { pruneJobs(root, KEEP_JOBS); } catch {}
 
-      const startLine = "[codex] starting " + kind + " · requested " + modelEffort + " · level " + level +
+      const startLine = "[codex] starting " + kind + " · " + modelEffort + " · " + level +
         (threadId ? " · thread " + threadId : "");
       const shim = waitShimPath();
       const waitArgv = [shim, ...(runtimeFile ? ["--runtime", runtimeFile] : []), "--workspace", root, id];
@@ -547,7 +527,7 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
   const isStopped = () => Boolean(signal) || Boolean(externalStop?.()) || cancelRequested(root, id) || !existsSync(paths.meta);
 
   try {
-    log(`start ${spec.kind} · ${spec.modelEffort} · level ${spec.level}`);
+    log(`start ${spec.kind} · ${spec.modelEffort} · ${spec.level}`);
     const deadline = spec.timeoutSec ? performance.now() + spec.timeoutSec * 1000 : null;
     const gitDeadline = () => deadline == null ? null : Date.now() + Math.max(0, deadline - performance.now());
     const safeSnapshot = () => {
@@ -568,6 +548,7 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
       codexConfig: spec.codexConfig,
       model: spec.model,
       effort: spec.effort,
+      effortCatalog: spec.effortCatalog,
       threadId: spec.threadId,
       forkFromThreadId: spec.forkFromThreadId,
       threadName: spec.threadName,
@@ -601,7 +582,7 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
     const treeKillUnconfirmed = !r.treeConfirmed;
     if (treeKillUnconfirmed) log("warning: child process tree exit could not be confirmed");
 
-    const cancelled = r.cancelled || isStopped();
+    const cancelled = r.cancelled || (!r.timedOut && isStopped());
     const changes = cancelled ? undefined : diffSnapshots(before, safeSnapshot());
     const afterHead = readHead();
     const gitHead = beforeHead && afterHead ? { before: beforeHead, after: afterHead } : null;
@@ -610,6 +591,9 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
 
     const ok = !cancelled && !r.timedOut && r.status === "completed";
     const notes = [...(spec.notes || [])];
+    for (const rec of r.retries || []) {
+      notes.push(`retried ${rec.method} once after Codex overload (${rec.code})`);
+    }
     if (r.processExit) notes.push("Codex process exit: " + r.processExit);
     try {
       const stale = ledger.list().filter((c) => Date.now() - Date.parse(c.lastUsedAt) > 7 * 86400000).length;
@@ -626,14 +610,24 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
         "The plugin does not track or clean up this thread.";
     }
 
+    const cachedModels = readModelCache()?.models || [];
     const modelReceipt = {
-      threadModel: r.threadModel, threadEffort: r.threadEffort,
-      requestedModel: spec.model, requestedEffort: spec.nativeReview ? null : spec.effort,
-      reroutedModel: r.reroutedModel,
+      threadConfirmed: Boolean(r.threadConfirmed),
+      turnAccepted: Boolean(r.turnAccepted),
+      threadModel: modelSlug(r.threadModel, cachedModels),
+      threadEffort: r.threadEffort || null,
+      requestedModel: modelSlug(spec.model, cachedModels),
+      requestedEffort: spec.nativeReview ? null : (spec.effort || null),
+      reroutedFromModel: modelSlug(r.reroutedFromModel, cachedModels),
+      reroutedModel: modelSlug(r.reroutedModel, cachedModels),
+      modelSource: spec.modelSource || (spec.model ? "option" : "codex"),
+      effortSource: spec.effortSource || (spec.effort ? "option" : "codex"),
     };
 
     const footer = renderFooter({
       modelReceipt,
+      models: cachedModels,
+      modelEffort: spec.modelEffort,
       gitHead,
       level: spec.level,
       threadId: tid,
@@ -680,9 +674,11 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
       modelReceipt,
       gitHead,
       turnStatus: r.status,
+      turnStopReason: r.stopReason ?? null,
       timedOut: Boolean(r.timedOut),
       treeKillUnconfirmed,
       processExit: r.processExit,
+      retries: r.retries || [],
       denied: r.denied,
       changesCount: changes === undefined ? undefined : (changes === null ? null : changes.length),
       changedFiles: Array.isArray(changes) ? changes : null,
@@ -1062,7 +1058,7 @@ export async function statusCommand({ cwd = null, id = null, wait = false, lines
     } else if (job.treeKillUnconfirmed) {
       note = " (child tree exit not confirmed)";
     }
-    const out = [`${job.id}  ${job.kind}  level ${job.level}  ${job.status}${note}  ${formatElapsed(job)}`];
+    const out = [`${job.id}  ${job.kind}  ${job.level}  ${job.status}${note}  ${formatElapsed(job)}`];
     if (job.preview) out.push(`request: ${job.preview}`);
     const model = renderModelLabel(job.modelReceipt, job.actualModelEffort || job.modelEffort);
     if (model) out.push(model);
@@ -1117,12 +1113,10 @@ export async function modelsCommand({ refresh = false } = {}, { controlPlane = n
       cp.readConfig(exe, process.cwd(), { signal }),
     ]);
     throwIfAborted(signal);
-    if (!list.models.length) {
-      throw new UserError(`Could not read Codex models (${list.error || list.state}). Check \`/codex setup\`.`);
-    }
     const pluginCfg = readConfig();
     const lines = [];
     lines.push(`Available Codex models (${list.models.length}${list.cached ? (list.stale ? ", stale cache" : ", cached") : ", live"}):`);
+    if (!list.models.length) lines.push(`Model directory unavailable (${list.error || list.state}).`);
     for (const m of list.models) {
       const aliases = aliasesFor(m.slug, list.models);
       const effs = m.supportedEfforts?.length ? `efforts: ${m.supportedEfforts.join("/")}` : "";
@@ -1133,10 +1127,8 @@ export async function modelsCommand({ refresh = false } = {}, { controlPlane = n
       ].filter(Boolean).join(" · ");
       lines.push(`  ${m.slug.padEnd(28)} ${m.label}${tags ? `  [${tags}]` : ""}`);
     }
-    const defLabel = pluginCfg.defaultModel
-      ? `${pluginCfg.defaultModel}${pluginCfg.defaultEffort ? ` (effort ${pluginCfg.defaultEffort})` : ""}`
-      : `Codex's current model${cfgRes.ok && cfgRes.config?.model ? ` (${cfgRes.config.model})` : ""}`;
-    lines.push("", `Plugin default: ${defLabel}`);
+    const defLabel = savedModelDefaults(pluginCfg, list.models, cfgRes.ok ? cfgRes.config || {} : {});
+    lines.push("", `Default for Codex runs: ${defLabel}`);
     if (list.stale) lines.push(`Note: live refresh failed (${list.error}); showing cached list.`);
     return { models: list.models, text: lines.join("\n") };
   } finally {
@@ -1148,52 +1140,53 @@ export async function modelCommand({ model = null, effort = null } = {}, { contr
   throwIfAborted(signal);
   const cfg = readConfig();
   const exe = findCodex();
-  if (!model && !effort) {
-    let codexModel = null;
-    let codexEffort = null;
-    if (exe) {
-      const cp = controlPlane || new ControlPlane({ idleMs: 0 });
-      try {
-        const c = await cp.readConfig(exe, process.cwd(), { signal });
-        throwIfAborted(signal);
-        if (c.ok) { codexModel = c.config?.model || null; codexEffort = c.config?.model_reasoning_effort || null; }
-      } finally { if (!controlPlane) await cp.close(); }
-    }
-    const label = modelEffortLabel({
-      model: cfg.defaultModel || null,
-      effort: cfg.defaultEffort || null,
-      defaultModel: cfg.defaultModel ? null : codexModel,
-      defaultEffort: cfg.defaultEffort ? null : codexEffort,
-    });
-    return { config: cfg, text: `Default for Codex runs: ${label}` };
-  }
-
-  if (model && ["default", "reset", "none"].includes(String(model).toLowerCase())) {
-    delete cfg.defaultModel;
-    if (!effort) delete cfg.defaultEffort;
-    else cfg.defaultEffort = String(effort).toLowerCase();
-    writeConfig(cfg);
-    return { config: cfg, text: `Reset plugin default model to Codex's current model${cfg.defaultEffort ? ` (effort ${cfg.defaultEffort})` : ""}.` };
-  }
-
   const cp = controlPlane || new ControlPlane({ idleMs: 0 });
-  const ownCp = !controlPlane;
+  const reset = model != null && ["default", "reset", "none"].includes(String(model).trim().toLowerCase());
+  const targetModel = reset ? null : (model ?? cfg.defaultModel ?? null);
   try {
-    const models = exe ? (await cp.listModels(exe, { signal })).models : [];
+    const [list, config] = await Promise.all([
+      exe ? cp.listModels(exe, { signal }) : null,
+      exe && !targetModel ? cp.readConfig(exe, process.cwd(), { signal }) : null,
+    ]);
     throwIfAborted(signal);
-    const targetModel = model || cfg.defaultModel || null;
-    const targetEffort = effort || (!model ? cfg.defaultEffort : null) || null;
-    const resolved = resolveModel(targetModel, models, targetEffort);
-    if (resolved.model) cfg.defaultModel = resolved.model;
-    if (effort) cfg.defaultEffort = resolved.effort;
+    const models = list?.models?.length ? list.models : (readModelCache()?.models || []);
+    const codex = config?.ok ? config.config || {} : {};
+    if (model == null && effort == null) {
+      return { config: cfg, text: "Default for Codex runs: " + savedModelDefaults(cfg, models, codex) };
+    }
+    let adjustment = null;
+    try {
+      if (model != null && !String(model).trim()) throw new Error("Model must be a non-empty slug or family alias.");
+      const resolved = resolveModel(targetModel, models, effort, { defaultModel: codex.model });
+      if (reset) {
+        delete cfg.defaultModel;
+        delete cfg.defaultEffort;
+      } else if (model != null) {
+        cfg.defaultModel = resolved.source === "alias" ? String(model).trim() : resolved.model;
+        if (effort == null && cfg.defaultEffort != null) {
+          const old = cfg.defaultEffort;
+          const next = adjustDefaultEffort(old, resolved.entry);
+          if (next == null) delete cfg.defaultEffort;
+          else cfg.defaultEffort = next;
+          if (next !== old) {
+            const supported = resolved.entry?.supportedEfforts;
+            const range = supported == null ? "unknown" : supported.join(", ") || "no explicit effort supported";
+            adjustment = `Adjusted saved effort from ${old} to ${next ?? "Codex default"} for ${resolved.model}. Supported: ${range}.`;
+          }
+        }
+      }
+      if (effort != null) cfg.defaultEffort = resolved.effort;
+    } catch (error) {
+      throw new UserError(error.message);
+    }
     writeConfig(cfg);
-    const label = modelEffortLabel({ model: cfg.defaultModel || null, effort: cfg.defaultEffort || null });
-    return { config: cfg, text: `Saved default for Codex runs: ${label}` };
+    const title = reset ? "Reset plugin default model" : "Saved default for Codex runs";
+    const label = savedModelDefaults(cfg, models, codex);
+    return { config: cfg, text: [title + ": " + label, adjustment].filter(Boolean).join("\n") };
   } finally {
-    if (ownCp) await cp.close();
+    if (!controlPlane) await cp.close();
   }
 }
-
 
 function formatAge(ms) {
   const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -1294,10 +1287,10 @@ async function deleteConfirmedBatch(exe, cp, token, codexList, signal) {
   for (const { id } of pending.items) {
     const reason = ledger.withLedgerLock(() => {
       throwIfAborted(signal);
-      if (!ledger.isTracked(id)) return id.slice(0, 8) + " (released or already deleted)";
+      if (!ledger.isTracked(id)) return id + " (released or already deleted)";
       const occupied = collectOccupiedThreadsReadOnly();
       const job = [id, ...(cascade.get(id) || [])].map((tid) => occupied.get(tid)).find(Boolean);
-      return job ? id.slice(0, 8) + " (" + occupancyMessage(job) + ")" : null;
+      return job ? id + " (" + occupancyMessage(job) + ")" : null;
     });
     if (reason) { skipped.push(reason); continue; }
     // The local gate is a point-in-time check. Codex arbitrates the delete itself.
@@ -1312,8 +1305,9 @@ async function deleteConfirmedBatch(exe, cp, token, codexList, signal) {
   }
   throwIfAborted(signal);
   const lines = ["Deleted or already absent: " + deleted.length + " Codex thread(s)."];
+  if (deleted.length) lines.push("Threads: " + deleted.join(", "));
   if (skipped.length) lines.push("Skipped: " + skipped.join(", "));
-  if (failed.length) lines.push("Failed: " + failed.map((entry) => entry.id.slice(0, 8) + " (" + entry.error + ")").join(", "));
+  if (failed.length) lines.push("Failed: " + failed.map((entry) => entry.id + " (" + entry.error + ")").join(", "));
   return { deleted, failed, skipped, text: lines.join("\n") };
 }
 
@@ -1322,7 +1316,7 @@ function threadRow(thread, occupied) {
   const flags = [job?.status === "stalled" ? "stalled" : job?.status,
     thread.archived ? "archived" : null, thread.continuedOutside ? "continued outside plugin" : null].filter(Boolean);
   const age = Number.isFinite(thread.lastActiveAt) ? formatAge(thread.lastActiveAt) : "activity unknown";
-  return "  " + thread.id.slice(0, 8) + "  " + thread.kind + "  " + age + "  " + thread.title +
+  return "  " + thread.id + "  " + thread.kind + "  " + age + "  " + thread.title +
     (flags.length ? " [" + flags.join(", ") + "]" : "");
 }
 
@@ -1358,11 +1352,12 @@ export async function conversationsCommand(
   const ownCp = !controlPlane;
 
   try {
+    if (action === "clean" && confirm && ids.length) throw new ArgError("--confirm cannot be combined with thread IDs.");
     syncPendingLedger();
 
     if (action === "show") {
-      if (!ids.length) throw new UserError("Specify a thread id (or 6+ char prefix) to inspect.");
-      const { ids: matched, errors } = ledger.resolveIds([ids[0]]);
+      if (ids.length !== 1) throw new UserError("Specify exactly one full thread UUID to inspect.");
+      const { ids: matched, errors } = ledger.resolveIds(ids);
       if (errors.length) throw new UserError(errors[0]);
       const entry = ledger.get(matched[0]);
       const lines = [
@@ -1518,13 +1513,9 @@ export async function setupCommand(
     }
 
     const pluginCfg = readConfig();
-    const defaultLabel = modelEffortLabel({
-      model: pluginCfg.defaultModel || null,
-      effort: pluginCfg.defaultEffort || null,
-      defaultModel: cfg.ok ? cfg.config?.model || null : null,
-      defaultEffort: cfg.ok ? cfg.config?.model_reasoning_effort || null : null,
-    });
-    lines.push(`- Default run model: ${defaultLabel}`);
+    const setupModels = models.models.length ? models.models : (readModelCache()?.models || []);
+    const defaultLabel = savedModelDefaults(pluginCfg, setupModels, cfg.ok ? cfg.config || {} : {});
+    lines.push(`- Default for Codex runs: ${defaultLabel}`);
 
     let sb = sandboxStatus(exe, { windowsReadiness: winSb.status });
     let probeResult = null;

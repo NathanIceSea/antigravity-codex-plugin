@@ -105,6 +105,16 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
       const taken = ledger.takePending(token);
       assert.deepEqual(taken.ids, ["aaaaaaaa-1111-1111-1111-111111111111"]);
       assert.throws(() => ledger.takePending(token), /Unknown or outdated confirmation token/);
+
+      const uuid = "deadbeef-1111-4111-8111-111111111111";
+      const external = "cccccccc-3333-4333-8333-333333333333";
+      ledger.track({ id: uuid, workspace: "/ws-a", kind: "ask", at: old });
+      assert.deepEqual(ledger.resolveIds([uuid.toUpperCase(), uuid]).ids, [uuid]);
+      for (const bad of ["deadbe", "deadbeef", "deadbeef1", "20261205-030743-bktl", "deadbeef-1111"]) {
+        assert.match(ledger.resolveIds([bad], { allowExternal: true }).errors[0], /Use a full UUID/);
+      }
+      assert.deepEqual(ledger.resolveIds([external], { allowExternal: true }).ids, [external]);
+      assert.match(ledger.resolveIds([external]).errors[0], /No tracked thread has id/);
     } finally {
       if (prevHome === undefined) delete process.env.AGY_CODEX_HOME;
       else process.env.AGY_CODEX_HOME = prevHome;

@@ -111,12 +111,24 @@ compare both side by side. For `/codex transfer`, Codex reads the handoff brief 
 copy of the session transcript, summarizes its understanding, and prints the exact
 `codex resume <thread-id>` command to continue interactively in a terminal or Codex Desktop App.
 
+### Request text
+
+In Antigravity, put options first and use `--prompt <text>` to send your exact wording to Codex.
+Leave out `--prompt` when you want Antigravity to turn your instructions into a self-contained
+request. Choose one mode per command.
+
+For the standalone CLI, put all options before the final `--prompt`, for example
+`node plugins/codex/scripts/codex-companion.mjs ask --read --prompt "Explain this module."`. Use one quoted argument or an `--input`
+file for exact whitespace. Multiple argv arguments after `--prompt` are joined with one space.
+An input file keeps everything after the first delimiter, including line breaks and indentation.
+A review without focus can omit `--prompt`.
+
 ### What you see during a run
 
 1. **Start line** (printed before waiting):
 
 ```text
-[codex] starting ask · requested model Codex's current model (gpt-5.4) · effort high · level read
+[codex] starting ask · gpt-5.4-high (Codex default) · read
 ```
 
 2. **Completion receipt** (returned when the Background Task finishes): status, elapsed time,
@@ -147,9 +159,9 @@ copy of the session transcript, summarizes its understanding, and prints the exa
 | Option | Effect |
 |---|---|
 | `--read` `--write` `--auto` | Choose access level (`review`, `adversarial-review`, and `transfer` allow `read` only). |
-| `--model <model>` `--effort <effort>` | Choose model (exact slug, display name, or alias) and reasoning effort. |
-| `--resume [thread-id\|prefix\|job-id]` | Continue an existing Codex thread (see [Continuity and thread cleanup](#continuity-and-thread-cleanup)). |
-| `--fork <thread-id\|prefix\|job-id>` | Branch an existing Codex thread into a new thread without altering the original. |
+| `--model <slug\|alias>` `--effort <effort>` | Choose model by canonical slug or family alias (display names are rejected; run `/codex models` for slugs) and reasoning effort. |
+| `--resume [uuid]` | Continue a thread by full UUID, or select the latest eligible thread when omitted. |
+| `--fork <uuid>` | Branch an existing Codex thread by full UUID. |
 | `--detach` / `--sync` | Run as a detached background worker, or block synchronously on MCP `codex_wait`. |
 | `--timeout <seconds>` | Optional job time limit (20s to 21600s). Omitted means no timeout. |
 | `--base <ref>` / `--commit <sha>` | Review committed changes against a base ref or a single commit. |
@@ -217,11 +229,18 @@ No model names are hardcoded. `/codex models` fetches your account's live model 
 (cached for 24 hours per Codex binary version) along with supported reasoning efforts and dynamic
 aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
 
-- Use `--model <name|alias>` and `--effort <level>` on any run.
-- Use `/codex model <name|alias> --effort <level>` to save a plugin default, or `/codex model default`
-  to inherit Codex's own current default.
-- Output footers clearly distinguish what Codex confirmed on the thread, what the run requested,
-  and whether Codex rerouted the turn to another model.
+- Use `--model <slug|alias>` and `--effort <level>` on any run. Display names are rejected (with
+  the matching slug suggested when cached); unknown slug-shaped names pass through to Codex for
+  backend validation.
+- Use `/codex model <slug|alias> --effort <level>` to save a plugin default (checked by the same
+  slug/alias rule), or `/codex model default` to inherit Codex's default.
+- When you change the saved model without an explicit effort, the plugin keeps a supported effort,
+  otherwise chooses the nearest supported lower effort and then the nearest higher one.
+  If the settings cannot be compared, the model's supported default is used or Codex selects its
+  default. The command reports every adjustment. Explicit unsupported efforts are rejected.
+- Start lines, receipts, and footers use `action · <slug>[-<effort>]` where the action
+  identifies the stage. The footer distinguishes a confirmed thread from a request. A reroute
+  reports the observed model and origin without assigning an effort to the target model.
 
 ## Running modes and cancellation
 
@@ -246,14 +265,15 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
     a `/codex transfer` handoff thread).
   - In the standalone CLI, bare `--resume` can pick the newest workspace thread and prints the
     selected thread ID.
-  - Pass a full thread UUID, a unique 6+ character prefix from `/codex conversations`, or a job ID
-    to resume across conversations, or `--fork <id>` to branch without mutating the original.
+  - Copy the **full thread UUID** from `/codex conversations` for `--resume`, `--fork`, or
+    `conversations show / release / clean`. External threads can be resumed or forked by full UUID.
   - Concurrent `--resume` calls targeting the same active or stalled thread are rejected safely.
 - **Two-step cleanup:**
   - Only threads created by normal plugin runs are tracked in the plugin ledger (`transfer`
     handoffs and external threads continued by ID are never tracked or deleted).
   - `/codex conversations clean <ids...>` and `/codex cleanup --older-than 7d` always show a
-    preview first and issue a one-time 30-minute confirmation token.
+    preview first and issue a one-time 30-minute confirmation token. Pass the token alone to
+    `--confirm`, without thread IDs.
   - On confirmation, the plugin checks each selected thread and its known spawned subagents for
     active local jobs right before issuing each delete; Codex handles the actual deletion and
     subagent cascades.

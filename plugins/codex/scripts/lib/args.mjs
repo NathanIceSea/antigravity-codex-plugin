@@ -4,10 +4,8 @@
 
 export class ArgError extends Error {}
 
-// Matches full UUID, job ID (YYYYMMDD-HHMMSS-xxxx), or a short hex thread prefix (6-36 hex/hyphen chars containing at least one digit/hex pattern).
-const FULL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const JOB_ID_LIKE_RE = /^\d{8}-\d{6}-[a-z0-9]{4}$/i;
-const SHORT_HEX_ID_RE = /^[0-9a-f][0-9a-f-]{5,35}$/i;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TRANSPORT_OPTIONS = new Set(["cwd", "input", "job", "session", "runtime"]);
 const FLAG_RE = /^--([a-z][a-z0-9-]*)(?:=([\s\S]*))?$/;
 
 export const LEVEL_FLAGS = ["read", "write", "auto"];
@@ -22,12 +20,8 @@ const RUN_FORKABLE = {
   value: [...RUN_COMMON.value, "fork"],
 };
 
-export function isIdLike(token) {
-  const s = String(token ?? "").trim();
-  if (!s) return false;
-  if (FULL_UUID_RE.test(s) || JOB_ID_LIKE_RE.test(s)) return true;
-  // Require at least one digit in short hex prefixes so normal English words like "facade" or "decode" are never mistaken for a thread id.
-  return SHORT_HEX_ID_RE.test(s) && /\d/.test(s);
+export function isThreadId(token) {
+  return typeof token === "string" && token.length === 36 && UUID_RE.test(token);
 }
 
 /**
@@ -89,51 +83,58 @@ function kindOf(spec, name) {
   return null;
 }
 
-/**
- * Parse tokens against a subcommand spec. When `stopAtText` is true (run commands),
- * stops at the first non-flag token and returns the remainder as `rest`.
- */
-export function parseWithSpec(tokens, spec, { stopAtText = false } = {}) {
+/** Parse run options up to the literal prompt boundary, or parse admin options and positionals. */
+export function parseWithSpec(tokens, spec, { readTransport = false, validate = true } = {}) {
   const flags = {};
   const positionals = [];
-  let i = 0;
-  for (; i < tokens.length; i++) {
+  const transport = {};
+  let text = "";
+  let hasPrompt = false;
+  for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
+    if (spec.levels && (t === "--prompt" || t.startsWith("--prompt="))) {
+      if (t !== "--prompt") throw new ArgError("Use --prompt followed by text, without =.");
+      hasPrompt = true;
+      text = tokens.slice(i + 1).join(" ");
+      if (validate && !text.trim()) throw new ArgError("--prompt needs request text.");
+      break;
+    }
     const m = FLAG_RE.exec(t);
     if (!m) {
-      if (stopAtText) break;
+      if (spec.levels) throw new ArgError("Put request text after the final --prompt option.");
       positionals.push(t);
       continue;
     }
     const [, name, inline] = m;
-    const kind = kindOf(spec, name);
+    const isTransport = readTransport && TRANSPORT_OPTIONS.has(name);
+    const kind = isTransport ? "value" : kindOf(spec, name);
+    const target = isTransport ? transport : flags;
     if (!kind) throw new ArgError(`Unknown option --${name}.`);
-    if (name in flags) throw new ArgError(`--${name} was given more than once.`);
+    if (Object.hasOwn(target, name)) throw new ArgError(`--${name} was given more than once.`);
     if (kind === "bool") {
       if (inline !== undefined) throw new ArgError(`--${name} takes no value.`);
-      flags[name] = true;
-    } else if (kind === "value") {
-      const v = inline !== undefined ? inline : tokens[i + 1];
-      if (v === undefined || (inline === undefined && v.startsWith("--")) || v === "") {
-        throw new ArgError(`--${name} needs a value.`);
-      }
-      if (inline === undefined) i++;
-      flags[name] = v;
-    } else {
-      if (inline !== undefined) {
-        if (!isIdLike(inline)) throw new ArgError(`--${name} expects a thread id, short hex prefix, or job id.`);
-        flags[name] = inline;
-      } else if (i + 1 < tokens.length && isIdLike(tokens[i + 1])) {
-        flags[name] = tokens[++i];
-      } else {
-        flags[name] = true;
-      }
+      target[name] = true;
+      continue;
     }
+    const next = tokens[i + 1];
+    if (kind === "optional" && inline === undefined && (next === undefined || next.startsWith("--"))) {
+      target[name] = true;
+      continue;
+    }
+    const value = inline ?? next;
+    if (name === "fork" || name === "resume") {
+      if (!isThreadId(value)) throw new ArgError(`--${name} expects a full UUID.`);
+      target[name] = value.toLowerCase();
+    } else {
+      if (!value || (inline === undefined && value.startsWith("--"))) throw new ArgError(`--${name} needs a value.`);
+      target[name] = value;
+    }
+    if (inline === undefined) i++;
   }
   const limit = spec.positionals ?? 0;
-  if (!stopAtText && positionals.length > limit) throw new ArgError(`Unexpected argument: ${positionals[limit]}`);
-  validateFlagCombinations(flags, spec);
-  return { flags, positionals, rest: tokens.slice(i) };
+  if (positionals.length > limit) throw new ArgError(`Unexpected argument: ${positionals[limit]}`);
+  if (validate) validateFlagCombinations(flags, spec);
+  return { flags, positionals, transport, text, hasPrompt };
 }
 
 export function validateFlagCombinations(flags, spec) {
@@ -189,10 +190,15 @@ export function validateRunFlags(kind, flags = {}, text = "") {
         }
       } else if (typeof val !== "string" || !val.trim()) {
         throw new ArgError(`Option --${name} requires a non-empty string value.`);
+      } else if (name === "fork" && !isThreadId(val)) {
+        throw new ArgError(`--fork expects a full UUID.`);
       }
     } else if (allowedOpt.has(name)) {
       if (val !== true && (typeof val !== "string" || !val.trim())) {
-        throw new ArgError(`Option --${name} must be true or a non-empty thread/job id.`);
+        throw new ArgError(`Option --${name} must be true or a full UUID.`);
+      }
+      if (typeof val === "string" && !isThreadId(val)) {
+        throw new ArgError(`--${name} expects a full UUID.`);
       }
     } else {
       throw new ArgError(`Option --${name} is not allowed for ${kind}.`);
@@ -213,7 +219,7 @@ export function validateCancelArgs({ id, all, force }) {
 /**
  * Split a run command's raw text into leading `--flags` and verbatim trailing request text.
  */
-export function splitInput(text, spec) {
+export function splitInput(text, spec, { validate = true } = {}) {
   const src = String(text ?? "").replace(/^\uFEFF/, "");
   let pos = 0;
   const flagTokens = [];
@@ -237,46 +243,57 @@ export function splitInput(text, spec) {
     if (quote) throw new ArgError("Unterminated quote in arguments.");
     return tok;
   };
+  let body = "";
+  let hasPrompt = false;
   for (;;) {
     skipWs();
-    if (!src.startsWith("--", pos)) break;
+    if (pos === src.length) break;
+    if (src.startsWith("--prompt=", pos)) throw new ArgError("Use --prompt followed by text, without =.");
+    if (/^--prompt(?:[ \t\r\n]|$)/.test(src.slice(pos))) {
+      hasPrompt = true;
+      pos += "--prompt".length;
+      pos += src.startsWith("\r\n", pos) ? 2 : (pos < src.length ? 1 : 0);
+      body = src.slice(pos);
+      if (validate && !body.trim()) throw new ArgError("--prompt needs request text.");
+      break;
+    }
+    if (!src.startsWith("--", pos)) throw new ArgError("Put request text after the final --prompt option.");
     const tok = readToken();
     const m = FLAG_RE.exec(tok);
-    if (!m) throw new ArgError(`Cannot read option "${tok}".`);
-    const name = m[1];
-    const kind = kindOf(spec, name);
-    if (!kind) throw new ArgError(`Unknown option --${name}.`);
+    if (!m) throw new ArgError("Cannot read option " + JSON.stringify(tok) + ".");
+    const kind = kindOf(spec, m[1]);
+    if (!kind) throw new ArgError("Unknown option --" + m[1] + ".");
     flagTokens.push(tok);
     if (m[2] === undefined && kind !== "bool") {
       skipWs();
-      if (kind === "value") {
-        const val = src.startsWith("--", pos) ? "" : readToken();
-        if (val) flagTokens.push(val);
-      } else {
-        const peek = /^([^\s"'`]+)/.exec(src.slice(pos));
-        if (peek && isIdLike(peek[1])) {
-          flagTokens.push(peek[1]);
-          pos += peek[1].length;
+      if (pos < src.length && !src.startsWith("--", pos)) {
+        try { flagTokens.push(readToken()); }
+        catch (e) {
+          if (kind === "optional") throw new ArgError(`--${m[1]} expects a full UUID.`);
+          throw e;
         }
       }
     }
   }
-  const { flags } = parseWithSpec(flagTokens, spec);
-  return { flags, text: src.slice(pos).trim() };
+  const { flags } = parseWithSpec(flagTokens, spec, { validate });
+  return { flags, text: body, hasPrompt };
 }
 
-/** Read companion CLI argv: subcommand, transport options (`--cwd`, `--input`, `--job`, `--session`), and raw tokens. */
+/** Read companion CLI argv without discarding run-option adjacency or inspecting the prompt body. */
 export function parseArgv(argv) {
   const [sub, ...rest] = argv;
+  const spec = SPECS[sub];
+  if (spec?.levels) {
+    const run = parseWithSpec(rest, spec, { readTransport: true, validate: false });
+    return { sub, transport: run.transport, run };
+  }
   const transport = {};
   const tokens = [];
   for (let i = 0; i < rest.length; i++) {
     const m = FLAG_RE.exec(rest[i]);
-    if (m && ["cwd", "input", "job", "session", "runtime"].includes(m[1])) {
+    if (m && TRANSPORT_OPTIONS.has(m[1])) {
       const v = m[2] !== undefined ? m[2] : rest[i + 1];
-      if (v === undefined || v === "" || (m[2] === undefined && v.startsWith("--"))) {
-        throw new ArgError(`--${m[1]} needs a value.`);
-      }
+      if (!v || (m[2] === undefined && v.startsWith("--"))) throw new ArgError("--" + m[1] + " needs a value.");
       if (m[2] === undefined) i++;
       transport[m[1]] = v;
     } else {

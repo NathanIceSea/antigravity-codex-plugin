@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { dataDir, ensureDir, readJson, writeJson } from "./paths.mjs";
 
 export const STANDARD_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+export const SLUG_RE = /^[a-z0-9][a-z0-9.]*(?:-[a-z0-9.]+)*$/;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** Family alias patterns matched against live model ids/slugs; newest version wins. */
@@ -27,7 +28,7 @@ export function normalizeModelEntry(raw) {
         .map((e) => (typeof e === "string" ? e : e?.reasoningEffort || e?.effort || ""))
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean)
-    : [];
+    : null;
   return {
     id: String(raw.id || slug),
     slug,
@@ -36,7 +37,7 @@ export function normalizeModelEntry(raw) {
     isDefault: Boolean(raw.isDefault),
     hidden: Boolean(raw.hidden),
     defaultEffort: raw.defaultReasoningEffort ? String(raw.defaultReasoningEffort).toLowerCase() : null,
-    supportedEfforts: [...new Set(efforts)],
+    supportedEfforts: efforts ? [...new Set(efforts)] : null,
   };
 }
 
@@ -53,75 +54,144 @@ function compareVersions(a, b) {
   return 0;
 }
 
-/**
- * Format `"model … · effort …"` for the start line and info footer.
- */
-export function modelEffortLabel({ model = null, effort = null, defaultModel = null, defaultEffort = null } = {}) {
-  const name = model || (defaultModel ? `Codex's current model (${defaultModel})` : "Codex's current model");
-  const eff = effort || (!model && defaultEffort ? defaultEffort : "default");
-  return `model ${name} · effort ${eff}`;
+function catalogSlugs(name, models) {
+  const low = name.toLowerCase();
+  return [...new Set(models.filter((m) => [m.slug, m.label, m.id].some((value) =>
+    typeof value === "string" && value.toLowerCase() === low
+  )).map((m) => m.slug))];
 }
 
-/**
- * Resolve user `--model` and `--effort` inputs against the live model catalog.
- * Returns `{ model, effort, label, source }`, where `model: null` lets Codex pick its default.
- */
-export function resolveModel(input, models = [], effort = null) {
-  const eff = effort ? String(effort).trim().toLowerCase() : null;
+/** Canonicalize an observed name when the catalog gives it an unambiguous slug. */
+export function modelSlug(name, models = []) {
+  if (typeof name !== "string" || !name.trim()) return null;
+  const value = name.trim();
+  if (models.some((m) => m.slug === value)) return value;
+  const matches = catalogSlugs(value, models);
+  if (matches.length) return matches.length === 1 ? matches[0] : null;
+  return SLUG_RE.test(value) ? value : null;
+}
+
+const MODEL_PLACEHOLDERS = new Set(["Codex default", "unspecified", "unconfirmed"]);
+
+export function formatModel(model, effort, notes = []) {
+  const isSlug = !MODEL_PLACEHOLDERS.has(model) && SLUG_RE.test(model);
+  const head = isSlug && effort ? `${model}-${effort}` : model;
+  const details = [...notes];
+  if (!isSlug && effort) {
+    const idx = details.findIndex((n) => n.startsWith("effort: "));
+    if (idx >= 0) details[idx] = `effort: ${effort}, ${details[idx].slice("effort: ".length)}`;
+    else details.push(`effort: ${effort}`);
+  }
+  return [head, details.length ? `(${details.join("; ")})` : null].filter(Boolean).join(" ");
+}
+
+/** Describe configured/requested values before a thread or turn response is available. */
+export function modelEffortLabel({
+  model = null, effort = null, modelSource = "option", effortSource = "option",
+  defaultModel = null, defaultEffort = null, models = [],
+} = {}) {
+  const slug = modelSlug(model || defaultModel, models);
+  const strength = effort || defaultEffort;
+  const modelDefault = modelSource === "plugin" ? "plugin default"
+    : modelSource === "codex" || (!model && modelSource === "option") ? "Codex default" : null;
+  const effortDefault = effortSource === "plugin" ? "plugin default"
+    : effortSource === "codex" || (!effort && effortSource === "option") ? "Codex default" : null;
+  let notes = [];
+  if (slug && modelDefault && modelDefault === effortDefault) notes = [modelDefault];
+  else {
+    if (slug && modelDefault) notes.push("model: " + modelDefault);
+    if (effortDefault && (slug || effortDefault !== modelDefault)) notes.push("effort: " + effortDefault);
+  }
+  const placeholder = modelSource === "thread" ? "unspecified" : model ? "unconfirmed" : "Codex default";
+  return formatModel(slug || placeholder, strength, notes);
+}
+
+export function validateModelEffort(effort, entry = null) {
+  if (effort == null) return null;
+  const value = String(effort).trim().toLowerCase();
+  if (Array.isArray(entry?.supportedEfforts)) {
+    if (!entry.supportedEfforts.includes(value)) {
+      const choices = entry.supportedEfforts.join(", ") || "(no explicit effort supported)";
+      throw new Error(`Model "${entry.slug}" does not support --effort "${effort}". Supported: ${choices}.`);
+    }
+  } else if (!STANDARD_EFFORTS.includes(value)) {
+    throw new Error(`Unknown --effort "${effort}". Use one of: ${STANDARD_EFFORTS.join(", ")}.`);
+  }
+  return value;
+}
+
+/** Keep an existing override, or choose the closest supported replacement for a model switch. */
+export function adjustDefaultEffort(effort, entry) {
+  const value = String(effort).trim().toLowerCase();
+  const supported = entry?.supportedEfforts;
+  if (!Array.isArray(supported)) return STANDARD_EFFORTS.includes(value) ? value : null;
+  if (supported.includes(value)) return value;
+  const choices = STANDARD_EFFORTS.filter((candidate) => supported.includes(candidate));
+  const index = STANDARD_EFFORTS.indexOf(value);
+  if (index >= 0 && choices.length) {
+    return choices.filter((candidate) => STANDARD_EFFORTS.indexOf(candidate) < index).at(-1) || choices[0];
+  }
+  return supported.includes(entry.defaultEffort) ? entry.defaultEffort : null;
+}
+
+/** Resolve a canonical slug or family alias. Unknown canonical slugs go to Codex. */
+export function resolveModel(input, models = [], effort = null, { defaultModel = null, deferDefault = false } = {}) {
   const visible = models.filter((m) => !m.hidden);
   const catalog = visible.length ? visible : models;
-
-  const validateEffort = (entry) => {
-    if (!eff) return;
-    if (entry && entry.supportedEfforts?.length) {
-      if (!entry.supportedEfforts.includes(eff)) {
-        throw new Error(`Model "${entry.slug}" does not support --effort "${eff}". Supported: ${entry.supportedEfforts.join(", ")}.`);
-      }
-      return;
-    }
-    if (!STANDARD_EFFORTS.includes(eff)) {
-      throw new Error(`Unknown --effort "${effort}". Use one of: ${STANDARD_EFFORTS.join(", ")}.`);
-    }
-  };
-
-  if (!input || !String(input).trim()) {
-    const def = catalog.find((m) => m.isDefault) || null;
-    validateEffort(def);
-    return { model: null, effort: eff, label: def?.label || null, source: "default" };
+  const raw = String(input ?? "").trim();
+  const resolved = (model, entry, source) => ({
+    model, entry, effort: validateModelEffort(effort, entry), label: entry?.label ?? model, source,
+  });
+  if (!raw) {
+    const entry = deferDefault ? null : defaultModel
+      ? models.find((m) => m.slug === modelSlug(defaultModel, models))
+      : catalog.find((m) => m.isDefault);
+    return resolved(null, entry, "default");
   }
+  const exact = models.find((m) => m.slug === raw);
+  if (exact) return resolved(exact.slug, exact, "exact");
 
-  const raw = String(input).trim();
-  const low = raw.toLowerCase();
-
-  const exact = models.find((m) =>
-    m.slug.toLowerCase() === low ||
-    m.id.toLowerCase() === low ||
-    m.label.toLowerCase() === low
-  );
-  if (exact) {
-    validateEffort(exact);
-    return { model: exact.slug, effort: eff, label: exact.label, source: "exact" };
-  }
-
-  const re = ALIASES[low];
-  if (re) {
-    const hits = catalog.filter((m) => re.test(m.slug) || re.test(m.label));
+  if (Object.hasOwn(ALIASES, raw)) {
+    if (!models.length) {
+      throw Object.assign(new Error(`Model directory unavailable. Cannot resolve alias "${raw}" yet.`), { code: "MODEL_LIST_UNAVAILABLE" });
+    }
+    const hits = catalog.filter((m) => ALIASES[raw].test(m.slug));
     if (!hits.length) {
-      const known = catalog.map((m) => m.slug).join(", ") || "(model list unavailable)";
-      throw new Error(`No model for alias "${raw}" on this account. Available: ${known}. Run /codex models to see them.`);
+      throw new Error(`No model for alias "${raw}" on this account. Run /codex models to see available slugs.`);
     }
     hits.sort((a, b) => {
       if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
       return compareVersions(versionOf(b.slug), versionOf(a.slug));
     });
-    const best = hits[0];
-    validateEffort(best);
-    return { model: best.slug, effort: eff, label: best.label, source: "alias" };
+    return resolved(hits[0].slug, hits[0], "alias");
   }
 
-  // Unknown locally; pass through so Codex validates it against the backend.
-  validateEffort(null);
-  return { model: raw, effort: eff, label: raw, source: "passthrough" };
+  const matches = catalogSlugs(raw, models);
+  if (matches.length || !SLUG_RE.test(raw)) {
+    const hint = matches.length ? `Use ${matches.join(", ")}. ` : "";
+    throw new Error(`${JSON.stringify(raw)} is not a model slug or family alias. ${hint}Run /codex models to see available slugs.`);
+  }
+  return resolved(raw, null, "passthrough");
+}
+
+/** Shared diagnostic for displaying saved defaults without implying successful validation. */
+export function savedModelDefaults(config, models, codex = {}) {
+  try {
+    const resolved = resolveModel(config.defaultModel, models, config.defaultEffort ?? null, {
+      defaultModel: codex.model,
+    });
+    return modelEffortLabel({
+      model: resolved.model,
+      effort: resolved.effort,
+      modelSource: config.defaultModel ? "plugin" : "codex",
+      effortSource: config.defaultEffort ? "plugin" : "codex",
+      defaultModel: codex.model,
+      defaultEffort: resolved.model ? null : codex.model_reasoning_effort,
+      models,
+    });
+  } catch (error) {
+    return error.code === "MODEL_LIST_UNAVAILABLE" ? error.message : "Saved plugin default is invalid. " + error.message;
+  }
 }
 
 /** Which aliases resolve to `slug`, for display in `/codex models`. */
@@ -138,8 +208,8 @@ export function aliasesFor(slug, models) {
 
 export function needsModelList(input, effort = null) {
   if (!input) return Boolean(effort);
-  const low = String(input).trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(ALIASES, low) || Boolean(effort);
+  const raw = String(input).trim();
+  return Object.hasOwn(ALIASES, raw) || Boolean(effort);
 }
 
 function cacheFile() { return join(dataDir(), "models.json"); }

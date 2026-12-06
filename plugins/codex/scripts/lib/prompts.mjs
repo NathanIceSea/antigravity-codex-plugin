@@ -57,9 +57,9 @@ export function composePrompt({ policy, role, material = [], request }) {
   const parts = [policy.trim()];
   if (role) parts.push(`## Role\n${role.trim()}`);
   for (const m of material) {
-    if (m && m.body && String(m.body).trim()) parts.push(`## ${m.title}\n${String(m.body).trim()}`);
+    if (m && m.body && String(m.body).trim()) parts.push(`## ${m.title}\n${String(m.body)}`);
   }
-  parts.push(`## Request\n${String(request ?? "").trim() || "(no additional request)"}`);
+  parts.push(`## Request\n${String(request ?? "") || "(no additional request)"}`);
   return parts.join("\n\n");
 }
 
@@ -70,6 +70,6 @@ export function composeFollowUp({ policy, role = null, material = [], request })
   for (const m of material) {
     if (m && m.body && String(m.body).trim()) parts.push(`## ${m.title}\n${String(m.body).trim()}`);
   }
-  parts.push(`## Request\n${String(request ?? "").trim()}`);
+  parts.push(`## Request\n${String(request ?? "")}`);
   return parts.join("\n\n");
 }

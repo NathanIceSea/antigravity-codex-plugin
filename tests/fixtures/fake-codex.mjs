@@ -112,7 +112,7 @@ function deepMerge(target, patch) {
 
 function buildEffectiveConfig() {
   const cfg = {
-    model: "gpt-6.2-astra",
+    model: process.env.FAKE_CODEX_DEFAULT_MODEL || "gpt-6.2-astra",
     model_reasoning_effort: "high",
     sandbox_mode: "read-only",
     approval_policy: "on-request",
@@ -270,7 +270,7 @@ async function runTurn({ threadId, turnId: fixedTurnId = null, prompt, cwd, mode
   const notify = (message) => send({ ...message, params: { threadId, turnId, ...message.params } });
   // Record initialize capabilities & enforce no unexpected experimental permissions profiles
   const st = loadState();
-  st.calls.push({ kind: "turn", threadId, turnId, model, effort, cliOverrides, hasSchema: Boolean(outputSchema), isNativeReview, experimentalApiEnabled });
+  st.calls.push({ kind: "turn", threadId, turnId, model, effort, prompt, cliOverrides, hasSchema: Boolean(outputSchema), isNativeReview, experimentalApiEnabled });
   saveState(st);
 
   // Async error notification AFTER turn/start accepted (must NOT retry under strict side-effect rules).
@@ -316,7 +316,7 @@ async function runTurn({ threadId, turnId: fixedTurnId = null, prompt, cwd, mode
   }
 
   notify({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
-  if (prompt.includes("TRIGGER_REROUTE")) notify({ method: "model/rerouted", params: { fromModel: model, toModel: "fake-rerouted-model" } });
+  if (prompt.includes("TRIGGER_REROUTE")) notify({ method: "model/rerouted", params: { reason: "highRiskCyberActivity", fromModel: model || "gpt-6.2-astra", toModel: "fake-rerouted-model" } });
 
   try {
     // Fail after a tool started (runtime must NOT retry!).
@@ -440,8 +440,22 @@ async function runTurn({ threadId, turnId: fixedTurnId = null, prompt, cwd, mode
 
 async function handleRequest(msg) {
   const { id, method, params = {} } = msg;
+  if (process.env.FAKE_CODEX_COUNT_REQUESTS === "1") {
+    const state = loadState();
+    state.requests = [...(state.requests || []), method];
+    saveState(state);
+  }
 
   if (method === "initialize") {
+    if (process.env.FAKE_CODEX_INIT_OVERLOAD_ONCE === "1") {
+      const s2 = loadState();
+      if ((s2.initOverloadHits || 0) < 1) {
+        s2.initOverloadHits = (s2.initOverloadHits || 0) + 1;
+        saveState(s2);
+        send({ id, error: { code: -32001, message: "Server overloaded; retry later." } });
+        return;
+      }
+    }
     initialized = true;
     experimentalApiEnabled = Boolean(params?.capabilities?.experimentalApi);
     send({ id, result: { userAgent: "fake-codex/0.173.0" } });
@@ -462,6 +476,15 @@ async function handleRequest(msg) {
   }
 
   if (method === "config/read") {
+    if (process.env.FAKE_CODEX_CONFIG_OVERLOAD_ONCE === "1") {
+      const s2 = loadState();
+      if ((s2.configOverloadHits || 0) < 1) {
+        s2.configOverloadHits = (s2.configOverloadHits || 0) + 1;
+        saveState(s2);
+        send({ id, error: { code: -32001, message: "Server overloaded; retry later." } });
+        return;
+      }
+    }
     if (process.env.FAKE_CODEX_PRE_START_TRANSIENT_ONCE === "1") {
       const s2 = loadState();
       if ((s2.preStartHits || 0) < 1) {
@@ -587,6 +610,15 @@ async function handleRequest(msg) {
 
   if (method === "thread/start") {
     if (rejectCustomPermissions()) return;
+    if (process.env.FAKE_CODEX_THREAD_OVERLOAD_ONCE === "1") {
+      const s2 = loadState();
+      if ((s2.threadOverloadHits || 0) < 1) {
+        s2.threadOverloadHits = (s2.threadOverloadHits || 0) + 1;
+        saveState(s2);
+        send({ id, error: { code: -32001, message: "Server overloaded; retry later." } });
+        return;
+      }
+    }
     const tid = randomUUID();
     const model = params.model || "gpt-6.2-astra";
     const thread = {
@@ -709,6 +741,12 @@ async function handleRequest(msg) {
   if (method === "turn/start") {
     if (rejectCustomPermissions()) return;
     const prompt = Array.isArray(params.input) ? params.input.map((x) => x?.text || "").join("\n") : "";
+    if (prompt.includes("TRIGGER_DROP_AFTER_ACCEPT")) {
+      const state = loadState();
+      state.acceptedBeforeDrop = (state.acceptedBeforeDrop || 0) + 1;
+      saveState(state);
+      process.exit(1);
+    }
     if (prompt.includes("TRIGGER_OVERLOAD_ALWAYS")) {
       send({ id, error: { code: -32001, message: "Server overloaded; retry later" } });
       return;

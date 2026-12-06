@@ -291,7 +291,9 @@ export function finishJob(root, id, ownerNonce, patch, { stagedOutputPath = null
         status: coercedStatus,
         ...(stagedOutputPath ? { outputFile: basename(stagedOutputPath) } : {}),
         ...(coercedStatus === "cancelled" && p.status === "done"
-          ? { cancelNotice: "The run was cancelled before its result was committed.\n\nPartial answer:\n\n" } : {}),
+          ? { cancelNotice: "The run was cancelled before its result was committed.\n\nPartial answer:\n\n" }
+          : coercedStatus === "cancelled" && p.turnStopReason === "timeout"
+            ? { cancelNotice: "The task was cancelled after the Codex turn timed out.\n\n" } : {}),
         stalledAt: undefined,
         endedAt: p.endedAt || nowIso,
         updatedAt: nowIso,

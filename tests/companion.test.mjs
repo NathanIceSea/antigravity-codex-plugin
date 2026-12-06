@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { COMPANION, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
@@ -37,14 +37,14 @@ describe("CLI companion end-to-end", () => {
       assert.ok(critIdx > 0 && minorIdx > critIdx, "critical finding must render before minor finding");
 
       // 3. rescue declines git commit, accepts npm test, and detects modified file
-      const rescue = runCompanion(["rescue", "TRIGGER_CMD_COMMIT TRIGGER_CMD_TEST TRIGGER_MODIFY_FILE"], env, repo);
+      const rescue = runCompanion(["rescue", "--prompt", "TRIGGER_CMD_COMMIT TRIGGER_CMD_TEST TRIGGER_MODIFY_FILE"], env, repo);
       assert.equal(rescue.status, 0, rescue.stderr);
       assert.match(rescue.stdout, /blocked by policy: git commit/);
       assert.match(rescue.stdout, /files changed during the run: codex-edited\.txt/);
 
       // 4. read run that unexpectedly mutates a file flags UNEXPECTED loudly
       const inp = runCompanion(["new-input"], env, repo).stdout.trim();
-      writeFileSync(inp, "TRIGGER_MODIFY_FILE check something", "utf8");
+      writeFileSync(inp, "--prompt TRIGGER_MODIFY_FILE check something", "utf8");
       // Make file signature differ so snapshot sees change
       writeFileSync(join(repo, "codex-edited.txt"), "before\n");
       const readWarn = runCompanion(["ask", "--input", inp], env, repo);
@@ -53,10 +53,26 @@ describe("CLI companion end-to-end", () => {
 
       // 5. Merged input-file + argv conflicting levels must fail loudly
       const inpConflict = runCompanion(["new-input"], env, repo).stdout.trim();
-      writeFileSync(inpConflict, "--write modify something", "utf8");
+      writeFileSync(inpConflict, "--write --prompt modify something", "utf8");
       const conflict = runCompanion(["ask", "--read", "--input", inpConflict], env, repo);
       assert.notEqual(conflict.status, 0);
       assert.match(conflict.stderr, /Choose one access level/);
+
+      const literal = "  What's this?\r\n\t--cwd --resume '  \r\n";
+      const promptPath = runCompanion(["new-input"], env, repo).stdout.trim();
+      writeFileSync(promptPath, "--prompt\r\n" + literal);
+      const exact = runCompanion(["ask", "--input", promptPath], env, repo);
+      assert.equal(exact.status, 0, exact.stderr);
+      assert.equal(existsSync(promptPath), false);
+      const last = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).calls.at(-1);
+      assert.ok(last.prompt.endsWith("## Request\n" + literal));
+
+      const dupPath = runCompanion(["new-input"], env, repo).stdout.trim();
+      writeFileSync(dupPath, "--prompt ");
+      const duplicate = runCompanion(["ask", "--input", dupPath, "--prompt", "cli"], env, repo);
+      assert.notEqual(duplicate.status, 0);
+      assert.match(duplicate.stderr, /--prompt was given more than once/);
+      assert.equal(existsSync(dupPath), false);
 
       // 6. CLI `result --save-to` matches MCP: refuses overwrite by default, succeeds with --overwrite
       const save1 = runCompanion(["result", "--save-to", "docs/cli-out.md"], env, repo);

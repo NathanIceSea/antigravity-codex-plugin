@@ -121,7 +121,7 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
      `SESSION POLICY`, writes `spec.json`, and atomically creates `meta.json` (`queued`). For
      `--resume`/`--fork`, thread selection, tombstone checks, occupancy checks, and `queued` record
      creation run serially inside `conversations.lock`.
-   - Returns `jobId`, `startLine` (`[codex] starting <kind> · requested ...`), and literal
+   - Returns `jobId`, `startLine` (`[codex] starting <kind> · <slug>[-<effort>] · <level>`), and literal
      `waitCommand`.
 2. **Dispatch (Attached / Sync / Detached):**
    - **Attached (default):** `WaitServer.spawnAttachedWorker` spawns `job-worker.mjs --attached`
@@ -191,7 +191,7 @@ Blocked command families (checked both directly and inside shell wrappers such a
 3. **Soft-denial approval interception:** forbidden `ServerRequest` approvals receive
    `{"decision": "decline"}` (letting Codex continue the turn with allowed tools instead of
    aborting), while safe in-workspace build/test commands receive `{"decision": "accept"}`. Once
-   `stopRequested` is set, every approval is declined unconditionally.
+   `stopReason` is set, every approval is declined unconditionally.
 4. **Git `HEAD` observation:** runs snapshot `HEAD` (symbolic ref and object ID) before and after
    execution and surface any change in the `[codex]` footer independently of working-tree status.
 
@@ -223,17 +223,29 @@ deliberately so threads remain portable and unelevated Windows sandboxes stay co
 
 - **Prompt layout:** `SESSION POLICY` -> `## Role` -> `## Material` (optional) -> `## Request`, plus
   native `thread/name/set` (`[agy-codex <kind>] <preview>`).
+- **Request modes:** in Antigravity, options followed by `--prompt <text>` pass the user text
+  verbatim to `codex_start.prompt`. Without the marker, Antigravity writes a self-contained
+  request or brief from the user's instructions and conversation. Use one mode per command.
+- **CLI parsing:** run options must precede the final `--prompt`. Bare request text and
+  `--prompt=...` are invalid. The parser reads no flags after the marker. Multiple argv arguments
+  after the marker are joined with one space. One quoted argument or an input file preserves exact
+  whitespace. In an input file only the delimiter after the marker is consumed, with CRLF treated
+  as one delimiter. Each source parses its own options, then the CLI merges the flags and rejects
+  duplicate prompt markers. An unfocused review can omit the marker.
 - **Reviews:** default `review` and `adversarial-review` pass `schemas/review.schema.json` to
   `turn/start.outputSchema` and render findings sorted by severity (`critical > major > minor > nit`).
   `--native-review` requires a fresh `review` with a standard target (rejecting focus text, explicit
   `--effort`, `--resume`, and `--fork`) and consumes `item/completed` `exitedReviewMode.review`.
 - **Multi-turn `--resume` and `--fork`:**
+  - Explicit thread references use full 36-character UUIDs, normalized to lowercase. This includes
+    `--resume`, `--fork`, and `conversations show / release / clean`. Lists display full UUIDs.
+    Resume and fork accept external threads. Management resolves UUIDs against the tracked ledger.
+    `show` accepts exactly one UUID. A confirmation token already identifies its cleanup batch,
+    so `clean --confirm` accepts no thread IDs.
   - MCP bare `--resume` requires a bound `conversationId` and selects only that conversation's
     newest non-transfer thread (including active ones so an active thread is rejected rather than
     silently falling back to an older finished job). Standalone CLI bare `--resume` may pick the
     newest workspace thread and prints the chosen thread ID.
-  - Explicit `--resume <ref>` and `--fork <ref>` accept a full UUID, job ID, or unambiguous 6+
-    character thread prefix.
   - `SESSION POLICY` is sent on every turn (declaring replacement when the level changes);
     `## Role` is re-sent on command switches or external threads.
 - **Handoff (`transfer`):** strictly matches `SessionStart` metadata by active `conversationId` (or
@@ -290,7 +302,42 @@ queued -> cancelled | failed
 - `codex_result(mode="summary"|"slice")` reads output sequentially via readline streams without
   loading the full file; out-of-range slices return an empty string and `range: null`.
 
-### Cancellation, Retry Boundary, and MCP `2025-06-18` Transport
+### Retry Boundaries (Explicit Exception Over Zero-Retry)
+
+By default, a job runs once and never replays a failed turn (just like `cc-agy`, because error text
+after a failure cannot prove no edit or side effect occurred). `agy-codex` permits **one narrow,
+code-based exception** for `codex app-server`:
+
+- **Only retryable error:** explicit JSON-RPC error code **`-32001`** (`err instanceof RpcError &&
+  err.code === -32001`). **Zero message-substring matching is used** (no regex heuristics on error
+  text).
+- **Why `-32001` is safe:** in OpenAI Codex's `codex-rs/app-server-transport` crate, `-32001`
+  (`OVERLOADED_ERROR_CODE`, `"Server overloaded; retry later."`) is returned by the ingress
+  transport queue (`transport_event_tx`) when bounded ingress capacity is saturated, **before** the
+  request is admitted into the server processor. An explicit `-32001` guarantees that the rejected
+  request was never accepted or executed. For `turn/start` and `review/start`, the runtime also
+  verifies `!turnStarted && !observedStart && toolEvents.length === 0 && !stopReason`.
+- **Exact definition of side effects:** `thread/start`, `thread/resume`, or `thread/fork` being
+  accepted; `thread/name/set` (best-effort, never retried); and `turn/start` or `review/start`
+  being accepted (returning a turn ID or emitting `turn/started` / tool events). Once a thread has
+  been created or opened, the runtime **never** restarts the app-server or creates a second thread.
+- **Total attempt cap (no stacking):** a single run shares one retry budget of **at most 1 retry
+  total (at most 2 attempts across the entire run, never 3)**. That single retry may be consumed
+  once at `initialize`, `config/read`, thread admission (`thread/start|resume|fork`), or turn
+  admission (`turn/start|review/start`, retried on the **same** thread). Once spent at any stage,
+  later stages cannot retry again. Transport drops, timeouts, non-`-32001` RPC errors, and
+  asynchronous `error` notifications are never retried.
+- **Backoff, cancellation, and deadline:** the default backoff is 1500 ms plus up to 249 ms of
+  jitter. At least 20 seconds must remain after the planned backoff and again immediately before
+  dispatch. One stop observer spans attempts and backoff. It preserves the first stop reason and
+  wakes the backoff on cancellation or deadline. A late local cancellation can settle the task as
+  cancelled while retaining an observed turn timeout.
+- **Dispatch and audit:** the attempt counts when the request is handed to the local transport.
+  A replacement app-server must spawn before its `initialize` can be counted. If a retry never
+  reaches dispatch, the budget and audit history remain untouched. Each dispatched retry appears
+  in `progress.log` and the result footer.
+
+### Cancellation and MCP `2025-06-18` Transport
 
 - **Attached worker lifetime:** attached workers spawn with `detached: true` + piped `stdin` (no
   `unref`) so even if the MCP server is force-killed (including Windows `TerminateProcess`), the
@@ -304,10 +351,6 @@ queued -> cancelled | failed
   existence after stdio close and reports Windows tree teardown strictly from `taskkill /T /F` exit
   status 0, surfacing exact exit certainty (`main process`, `POSIX process group`, or unconfirmed
   descendants).
-- **Single-layer overload retry:** outer `runCodexTurn` retries at most once ONLY when
-  `!last.sideEffectSubmitted` (pre-side-effect startup transients). `turn/start` and `review/start`
-  own their single explicit `-32001` overload retry on the same thread without creating duplicate
-  threads. Interrupted backoff preserves `cancelled` or `timed_out` status.
 - **MCP `2025-06-18`:** declares only `2025-06-18`, rejects tool calls prior to
   `notifications/initialized`, returns `-32700` on invalid JSON and `-32600` on invalid requests or
   batches, propagates `AbortSignal` into control-plane and wait tools, and omits any JSON-RPC
@@ -338,12 +381,24 @@ queued -> cancelled | failed
 
 `ControlPlane.listModels` paginates live `model/list`, caches it for 24 hours keyed by Codex binary
 fingerprint, and exposes `supportedReasoningEfforts`, `defaultReasoningEffort`, and `isDefault`.
-`--model` resolves exact slugs, display names, or dynamic family aliases (`codex`, `gpt`, `mini`,
-`spark`, `o3`, `o4`) and passes unrecognized slugs through for Codex backend validation.
 
-Run receipts and footers report model/effort in three explicit parts: thread-confirmed values from
-`thread/start|resume|fork`, requested values (omitting effort for `--native-review`), and any
-`model/rerouted` target observed during the turn.
+- **Model resolution:** exact catalog slug, then family alias, then known display name or case
+  variant with a diagnostic listing matching slugs. Unknown canonical lowercase slugs go to
+  Codex for validation. A missing catalog and an unavailable alias are reported separately.
+- **Saved defaults:** on a model switch without an explicit effort, keep an advertised effort if
+  supported. Otherwise select the nearest lower supported standard effort, then the nearest higher
+  one. The standard order is `low < medium < high < xhigh < max < ultra`. With no comparable
+  effort use an advertised default, or clear the override. Unknown slugs keep a standard override,
+  while a known empty support list means there is no supported override. Explicit overrides are
+  validated and never adjusted. Reset with an explicit effort checks the configured Codex model
+  when available. Resume or fork without a model override validates the requested effort against
+  the opened thread's model before turn submission.
+- **Model echo:** the common segment is `<slug>[-<effort>][ (<note>)]`. A start line reports
+  resolved request configuration. A footer says `thread confirmed` after a valid thread response,
+  or `requested` before one. It distinguishes defaults, observed thread values, and accepted
+  turn overrides. The thread's default effort and a different request appear in a footer note.
+  Observed reroutes show the source and destination slugs and omit the target effort. Resumed
+  and forked threads can provide inherited settings, and native review reports thread effort.
 
 ## 9. Testing and Maintenance Guide
 
@@ -386,7 +441,7 @@ Run receipts and footers report model/effort in three explicit parts: thread-con
 - **Workspace:** Git repository root containing cwd, or canonical cwd outside a Git repo.
 - **Access level:** `read`, `write`, or `auto`.
 - **Session policy:** The `SESSION POLICY` block prepended to every Codex turn.
-- **Start line:** `[codex] starting <kind> · requested model ... · effort ... · level ...` printed
+- **Start line:** `[codex] starting <kind> · <slug>[-<effort>] · <level>` printed
   before waiting.
 - **Completion receipt:** Compact ~8-12 line summary returned by `agy-codex-wait` or `codex_wait`
   without loading the full answer body into main-agent context.

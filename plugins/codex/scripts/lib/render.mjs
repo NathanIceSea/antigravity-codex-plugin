@@ -1,5 +1,6 @@
 // Formatting finished outputs, structured reviews, [codex] footer lines, and compact
 // completion receipts returned by the decoupled wait API.
+import { formatModel, modelSlug } from "./models.mjs";
 
 const SEVERITY_ORDER = { critical: 0, major: 1, minor: 2, nit: 3 };
 
@@ -42,29 +43,66 @@ export function formatElapsed(job) {
   return s >= 60 ? `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 }
 
-/**
- * Footer appended to the saved job output: model/effort, level, thread & job IDs, blocked actions,
- * workspace change audit, and notable run conditions.
- */
-export function renderModelLabel(info, fallback) {
+/** Render the model segment using the most specific observation available. */
+export function renderModelLabel(info, fallback, { models = [], notes = null } = {}) {
   if (!info) return fallback;
-  const parts = [];
-  if (info.threadModel || info.threadEffort) {
-    parts.push("thread confirmed " + [info.threadModel, info.threadEffort].filter(Boolean).join(" / "));
+  const thread = modelSlug(info.threadModel, models);
+  const requested = modelSlug(info.requestedModel, models);
+  const rerouted = modelSlug(info.reroutedModel, models);
+  const from = modelSlug(info.reroutedFromModel, models);
+  const confirmed = info.threadConfirmed ?? Boolean(thread);
+  const accepted = confirmed && (info.turnAccepted ?? Boolean(info.requestedEffort));
+  const modelDefault = info.modelSource === "plugin" ? "plugin default" : info.modelSource === "codex" ? "Codex default" : null;
+  const effortDefault = info.effortSource === "plugin" ? "plugin default" : info.effortSource === "codex" ? "Codex default" : null;
+  const requestLabel = requested ? (modelDefault === "plugin default" ? modelDefault : "requested") + " " + requested : null;
+  if (rerouted) {
+    const origin = from && from === requested && modelDefault === "plugin default" ? "plugin default " + from : from;
+    if (accepted && info.requestedEffort) notes?.push("this turn requested effort " + info.requestedEffort);
+    else if (info.threadEffort) notes?.push("thread default effort is " + info.threadEffort);
+    return formatModel(rerouted, null, [
+      origin ? "rerouted from " + origin : "rerouted",
+      requested && requested !== from ? requestLabel : null,
+    ].filter(Boolean));
   }
-  if (info.requestedModel || info.requestedEffort) {
-    parts.push("requested " + [info.requestedModel, info.requestedEffort].filter(Boolean).join(" / "));
+
+  if (!confirmed && fallback) return fallback;
+  const slug = confirmed
+    ? thread || "unconfirmed"
+    : requested || (modelDefault === "Codex default" ? "Codex default" : info.modelSource === "thread" ? "unspecified" : "unconfirmed");
+  const effort = (accepted || !confirmed) && info.requestedEffort ? info.requestedEffort : confirmed ? info.threadEffort : null;
+  const modelNotes = [];
+  const mismatch = confirmed && requested && thread !== requested;
+  const requestedEffortShown = info.requestedEffort && (accepted || !confirmed);
+  const unacceptedEffort = confirmed && info.requestedEffort && !accepted;
+  const changedEffort = accepted && info.requestedEffort && info.threadEffort !== info.requestedEffort;
+  if (unacceptedEffort) notes?.push("turn was not accepted; requested effort " + info.requestedEffort);
+  if (changedEffort && info.threadEffort) {
+    notes?.push(`thread default effort is ${info.threadEffort}; this turn requested ${info.requestedEffort}`);
   }
-  if (info.reroutedModel) parts.push("rerouted to " + info.reroutedModel);
-  return parts.join(" · ") || "model/effort not confirmed";
+  const effortMark = unacceptedEffort ? null : effortDefault;
+  const modelMark = mismatch || slug === "Codex default" || slug === "unspecified" || slug === "unconfirmed" ? null : modelDefault;
+  if (mismatch) modelNotes.push(requestLabel);
+  if (modelMark && modelMark === effortMark) modelNotes.push(modelMark);
+  else {
+    if (modelMark) modelNotes.push("model: " + modelMark);
+    if (effortMark) modelNotes.push("effort: " + effortMark);
+  }
+  if (requestedEffortShown && changedEffort) {
+    if (!notes) modelNotes.push("requested effort");
+    else if (!info.threadEffort) notes.push("this turn requested effort " + info.requestedEffort);
+  }
+  return formatModel(slug, effort, modelNotes);
 }
 
 export function renderFooter(r) {
   const lines = [];
+  const modelNotes = [];
+  const confirmed = r.modelReceipt?.threadConfirmed ?? Boolean(r.modelReceipt?.threadModel);
   const facts = [
-    renderModelLabel(r.modelReceipt, r.modelEffort),
-    r.level ? `level ${r.level}` : null,
-    r.threadId ? `thread ${r.threadId}` : null,
+    r.modelReceipt ? (confirmed ? "thread confirmed" : "requested") : null,
+    renderModelLabel(r.modelReceipt, r.modelEffort, { models: r.models || [], notes: modelNotes }),
+    r.level || null,
+    r.threadId && (confirmed || !r.modelReceipt) ? `thread ${r.threadId}` : null,
     r.jobId ? `job ${r.jobId}` : null,
   ].filter(Boolean);
   if (facts.length) lines.push(`[codex] ${facts.join(" · ")}`);
@@ -89,7 +127,7 @@ export function renderFooter(r) {
         " → " + after.ref + " " + after.commit.slice(0, 12));
     }
   }
-  for (const n of r.notes || []) lines.push(`[codex] ${n}`);
+  for (const n of [...modelNotes, ...(r.notes || [])]) lines.push(`[codex] ${n}`);
   return lines.join("\n");
 }
 
@@ -102,7 +140,7 @@ export function renderWaitReceipt(job, { bytes = 0, lines = 0 } = {}) {
   const out = [];
   const dur = formatElapsed(job);
   out.push(`[codex] job ${job.id} finished: ${job.status}${dur ? ` (${dur})` : ""}`);
-  out.push(`[codex] ${job.kind} · ${renderModelLabel(job.modelReceipt, job.actualModelEffort || job.modelEffort || "model default")} · level ${job.level}`);
+  out.push(`[codex] ${job.kind} · ${renderModelLabel(job.modelReceipt, job.actualModelEffort || job.modelEffort || "default")} · ${job.level}`);
   if (job.threadId) out.push(`[codex] thread ${job.threadId}`);
   if (bytes || lines) out.push(`[codex] output: ${lines} lines · ${bytes} bytes`);
   if (job.cancelNotice) out.push("[codex] " + job.cancelNotice.split("\n")[0]);

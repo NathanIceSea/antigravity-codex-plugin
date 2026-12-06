@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { buildCodexConfig } from "../plugins/codex/scripts/lib/access.mjs";
@@ -67,7 +67,7 @@ describe("codex app-server v2 RPC client & runtime", () => {
     }
   });
 
-  it("handles ServerRequest approvals, retries transient startup failures, and NEVER retries after tool execution starts", async () => {
+  it("handles ServerRequest approvals, retries only explicit overload, and never replays accepted work", async () => {
     const tmp = makeTempDir();
     const repo = makeGitRepo(join(tmp, "repo"));
     const env = makeFakeEnv(tmp);
@@ -110,34 +110,199 @@ describe("codex app-server v2 RPC client & runtime", () => {
         "must not replay turn after turn/start was already accepted",
       );
 
-      // Genuine pre-side-effect transient error (config/read before thread/start) retries and succeeds
+      // Non-32001 error matching old message text ("temporarily unavailable") MUST NOT retry (zero text heuristics)
       process.env.FAKE_CODEX_PRE_START_TRANSIENT_ONCE = "1";
       try {
-        const rRetry = await runCodexTurn(FAKE_CODEX, {
+        const rNoTextRetry = await runCodexTurn(FAKE_CODEX, {
           cwd: repo,
           codexConfig: cfg,
-          prompt: "hello after pre-start retry",
-        }, {}, { retries: 1, delays: [50] });
-        assert.equal(rRetry.status, "completed");
+          prompt: "hello should not retry -32000 text",
+        }, {}, { retries: 1, delays: [20] });
+        assert.equal(rNoTextRetry.status, "failed");
+        assert.equal(rNoTextRetry.errorCode, -32000);
+        assert.equal(rNoTextRetry.retries.length, 0, "must never retry non-32001 errors by message text");
       } finally {
         delete process.env.FAKE_CODEX_PRE_START_TRANSIENT_ONCE;
       }
 
-      // Explicit -32001 overload rejection on turn/start retries on the SAME thread (no duplicate thread)
+      const readState = () => JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
+      const requestCount = (method) => (readState().requests || []).filter((value) => value === method).length;
+      process.env.FAKE_CODEX_COUNT_REQUESTS = "1";
+
+      // Explicit -32001 overload on initialize retries once and succeeds
+      process.env.FAKE_CODEX_INIT_OVERLOAD_ONCE = "1";
+      try {
+        const rInitRetry = await runCodexTurn(FAKE_CODEX, {
+          cwd: repo,
+          codexConfig: cfg,
+          prompt: "hello after init overload retry",
+        }, {}, { retries: 1, delays: [20] });
+        assert.equal(rInitRetry.status, "completed");
+        assert.equal(rInitRetry.retries.length, 1);
+        assert.equal(rInitRetry.retries[0].method, "initialize");
+        assert.equal(rInitRetry.retries[0].code, -32001);
+      } finally {
+        delete process.env.FAKE_CODEX_INIT_OVERLOAD_ONCE;
+      }
+
+      const resetInit = readState();
+      resetInit.initOverloadHits = 0;
+      writeFileSync(env.FAKE_CODEX_STATE, JSON.stringify(resetInit));
+      process.env.FAKE_CODEX_INIT_OVERLOAD_ONCE = "1";
+      try {
+        const initBefore = requestCount("initialize");
+        const turnsBefore = requestCount("turn/start");
+        const result = await runCodexTurn(FAKE_CODEX, { cwd: repo, codexConfig: cfg, prompt: "TRIGGER_OVERLOAD_ALWAYS" },
+          {}, { delays: [0] });
+        assert.equal(result.errorCode, -32001);
+        assert.deepEqual(result.retries.map((retry) => retry.method), ["initialize"]);
+        assert.equal(requestCount("initialize") - initBefore, 2);
+        assert.equal(requestCount("turn/start") - turnsBefore, 1);
+      } finally {
+        delete process.env.FAKE_CODEX_INIT_OVERLOAD_ONCE;
+      }
+
+      const failedSpawnState = readState();
+      failedSpawnState.initOverloadHits = 0;
+      writeFileSync(env.FAKE_CODEX_STATE, JSON.stringify(failedSpawnState));
+      const firstCwd = join(tmp, "init-cwd");
+      mkdirSync(firstCwd);
+      process.env.FAKE_CODEX_INIT_OVERLOAD_ONCE = "1";
+      try {
+        const initBefore = requestCount("initialize");
+        const result = await runCodexTurn(FAKE_CODEX, { cwd: firstCwd, codexConfig: cfg, prompt: "never sent" }, {
+          onEvent: (event) => {
+            if (event.kind === "retry_wait") renameSync(firstCwd, join(tmp, "old-init-cwd"));
+          },
+        }, { delays: [0] });
+        assert.equal(result.status, "failed");
+        assert.equal(result.retries.length, 0);
+        assert.equal(requestCount("initialize") - initBefore, 1);
+      } finally {
+        delete process.env.FAKE_CODEX_INIT_OVERLOAD_ONCE;
+      }
+
+      // Explicit -32001 overload on config/read retries once and succeeds
+      process.env.FAKE_CODEX_CONFIG_OVERLOAD_ONCE = "1";
+      try {
+        const rCfgRetry = await runCodexTurn(FAKE_CODEX, {
+          cwd: repo,
+          codexConfig: cfg,
+          prompt: "hello after config overload retry",
+        }, {}, { retries: 1, delays: [20] });
+        assert.equal(rCfgRetry.status, "completed");
+        assert.equal(rCfgRetry.retries.length, 1);
+        assert.equal(rCfgRetry.retries[0].method, "config/read");
+      } finally {
+        delete process.env.FAKE_CODEX_CONFIG_OVERLOAD_ONCE;
+      }
+
+      // Explicit -32001 overload on thread/start retries once without creating a second thread
+      const threadsBeforeThreadOv = Object.keys(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads).length;
+      process.env.FAKE_CODEX_THREAD_OVERLOAD_ONCE = "1";
+      try {
+        const rThreadRetry = await runCodexTurn(FAKE_CODEX, {
+          cwd: repo,
+          codexConfig: cfg,
+          prompt: "hello after thread/start overload retry",
+        }, {}, { retries: 1, delays: [20] });
+        assert.equal(rThreadRetry.status, "completed");
+        assert.equal(rThreadRetry.retries.length, 1);
+        assert.equal(rThreadRetry.retries[0].method, "thread/start");
+        assert.equal(Object.keys(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads).length, threadsBeforeThreadOv + 1);
+      } finally {
+        delete process.env.FAKE_CODEX_THREAD_OVERLOAD_ONCE;
+      }
+
+      // Single shared budget across stages (NO stacking): config/read -32001 spends the 1 retry, so turn/start -32001 does NOT retry again
+      const stReset = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
+      stReset.configOverloadHits = 0;
+      stReset.overloadHits = 0;
+      writeFileSync(env.FAKE_CODEX_STATE, JSON.stringify(stReset), "utf8");
+      process.env.FAKE_CODEX_CONFIG_OVERLOAD_ONCE = "1";
+      try {
+        const rNoStack = await runCodexTurn(FAKE_CODEX, {
+          cwd: repo,
+          codexConfig: cfg,
+          prompt: "TRIGGER_OVERLOAD_ONCE no stacking",
+        }, {}, { retries: 2, delays: [20] });
+        assert.equal(rNoStack.status, "failed");
+        assert.equal(rNoStack.errorCode, -32001);
+        assert.equal(rNoStack.retries.length, 1, "outer/pre-thread and turn retries must never stack past 1 total retry");
+        assert.equal(rNoStack.retries[0].method, "config/read");
+      } finally {
+        delete process.env.FAKE_CODEX_CONFIG_OVERLOAD_ONCE;
+      }
+
+      // Explicit -32001 overload rejection on turn/start retries ONCE on the SAME thread (no duplicate thread)
+      const stTurnOv = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8"));
+      stTurnOv.overloadHits = 0;
+      writeFileSync(env.FAKE_CODEX_STATE, JSON.stringify(stTurnOv), "utf8");
       const threadsBeforeOverload = Object.keys(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads).length;
       const rOverload = await runCodexTurn(FAKE_CODEX, {
         cwd: repo,
         codexConfig: cfg,
         prompt: "TRIGGER_OVERLOAD_ONCE hello",
-      }, {}, { retries: 1, delays: [50] });
+      }, {}, { retries: 1, delays: [20] });
       assert.equal(rOverload.status, "completed");
+      assert.equal(rOverload.retries.length, 1);
+      assert.equal(rOverload.retries[0].method, "turn/start");
       const threadsAfterOverload = Object.keys(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads).length;
       assert.equal(threadsAfterOverload - threadsBeforeOverload, 1, "-32001 retry must reuse the same thread");
+
+      const overload = { cwd: repo, codexConfig: cfg, prompt: "TRIGGER_OVERLOAD_ALWAYS" };
+      let stopRetry;
+      let before = requestCount("turn/start");
+      const rCancelledBackoff = await runCodexTurn(FAKE_CODEX, overload, {
+        registerStopTrigger: (stop) => { stopRetry = stop; return () => {}; },
+        onEvent: (event) => { if (event.kind === "retry_wait") setTimeout(stopRetry, 5); },
+      }, { delays: [1000] });
+      assert.equal(rCancelledBackoff.status, "cancelled");
+      assert.equal(rCancelledBackoff.timedOut, false);
+      assert.equal(rCancelledBackoff.retries.length, 0);
+      assert.equal(requestCount("turn/start") - before, 1);
+
+      let now = 0;
+      before = requestCount("turn/start");
+      const rTimedOutBackoff = await runCodexTurn(FAKE_CODEX, { ...overload, deadline: 25000 }, {
+        onEvent: (event) => { if (event.kind === "retry_wait") setTimeout(() => { now = 25001; }, 5); },
+        shouldStop: () => false,
+      }, { delays: [1000], now: () => now });
+      assert.equal(rTimedOutBackoff.status, "timed_out");
+      assert.equal(rTimedOutBackoff.cancelled, false);
+      assert.equal(rTimedOutBackoff.retries.length, 0);
+      assert.equal(requestCount("turn/start") - before, 1);
+
+      before = requestCount("turn/start");
+      const rTightDeadline = await runCodexTurn(FAKE_CODEX, { ...overload, deadline: 20010 }, {
+        onEvent: (event) => { if (event.kind === "retry_wait") assert.fail("insufficient budget before backoff"); },
+      }, { delays: [50], now: () => 0 });
+      assert.equal(rTightDeadline.errorCode, -32001);
+      assert.equal(rTightDeadline.retries.length, 0);
+      assert.equal(requestCount("turn/start") - before, 1);
+
+      now = 0;
+      before = requestCount("turn/start");
+      const rOverrun = await runCodexTurn(FAKE_CODEX, { ...overload, deadline: 20500 }, {
+        onEvent: (event) => { if (event.kind === "retry_wait") now = 501; },
+      }, { delays: [5], now: () => now });
+      assert.equal(rOverrun.retries.length, 0);
+      assert.equal(requestCount("turn/start") - before, 1);
+
+      before = requestCount("turn/start");
+      const lost = await runCodexTurn(FAKE_CODEX, { ...overload, prompt: "TRIGGER_DROP_AFTER_ACCEPT" });
+      assert.equal(lost.status, "failed");
+      assert.equal(lost.threadConfirmed, true);
+      assert.equal(lost.turnAccepted, false);
+      assert.equal(lost.retries.length, 0);
+      assert.equal(readState().acceptedBeforeDrop, 1);
+      assert.equal(requestCount("turn/start") - before, 1);
 
       const beforeRepeatedOverload = Object.keys(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads).length;
       const repeated = await runCodexTurn(FAKE_CODEX, { cwd: repo, codexConfig: cfg,
         prompt: "TRIGGER_OVERLOAD_ALWAYS" }, {}, { retries: 2, delays: [10] });
       assert.equal(repeated.errorCode, -32001);
+      assert.equal(repeated.retries.length, 1, "total retries per run must be capped at 1");
       assert.equal(Object.keys(JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).threads).length, beforeRepeatedOverload + 1);
 
       const review = await runCodexTurn(FAKE_CODEX, { cwd: repo, codexConfig: cfg,
@@ -146,6 +311,8 @@ describe("codex app-server v2 RPC client & runtime", () => {
       assert.equal(review.threadEffort, "high");
       const rerouted = await runCodexTurn(FAKE_CODEX, { cwd: repo, codexConfig: cfg, prompt: "TRIGGER_REROUTE" });
       assert.equal(rerouted.reroutedModel, "fake-rerouted-model");
+      assert.equal(rerouted.reroutedFromModel, "gpt-6.2-astra");
+      assert.equal(rerouted.turnAccepted, true);
 
       // Failure AFTER tool execution started MUST NOT retry (only 1 call recorded)
       const callsBefore = JSON.parse(readFileSync(env.FAKE_CODEX_STATE, "utf8")).calls.length;
@@ -180,6 +347,7 @@ describe("codex app-server v2 RPC client & runtime", () => {
     } finally {
       if (prev.home === undefined) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = prev.home;
       if (prev.state === undefined) delete process.env.FAKE_CODEX_STATE; else process.env.FAKE_CODEX_STATE = prev.state;
+      delete process.env.FAKE_CODEX_COUNT_REQUESTS;
       cleanDir(tmp);
     }
   });

@@ -1,52 +1,63 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ArgError, SPECS, isIdLike, parseArgv, parseDuration, parseSeconds, parseWithSpec, splitInput, tokenize } from "../plugins/codex/scripts/lib/args.mjs";
+import {
+  ArgError, SPECS, isThreadId, parseArgv, parseDuration, parseSeconds, parseWithSpec,
+  splitInput, tokenize, validateRunFlags,
+} from "../plugins/codex/scripts/lib/args.mjs";
 
 describe("args parser & validator", () => {
-  it("distinguishes thread prefixes & job IDs from ordinary English words", () => {
-    assert.equal(isIdLike("01a23b03-fa11-7290-ba32-3053092a5b4e"), true);
-    assert.equal(isIdLike("20261203-055500-ab12"), true);
-    assert.equal(isIdLike("01a23b03"), true);
-    assert.equal(isIdLike("facade"), false);
-    assert.equal(isIdLike("decode"), false);
-    assert.equal(isIdLike("abc"), false);
+  it("requires a full UUID and normalizes CLI thread references", () => {
+    const id = "01a23b03-fa11-7290-ba32-3053092a5b4e";
+    assert.equal(isThreadId(id), true);
+    for (const bad of ["01a23b", "01a23b03", "deadbeef", "01a23b039", "20261203-055500-ab12", "01a23b03-fa11", " " + id]) {
+      assert.equal(isThreadId(bad), false);
+      for (const key of ["resume", "fork"]) {
+        assert.throws(() => splitInput("--" + key + " " + JSON.stringify(bad) + " --prompt hi", SPECS.ask), /expects a full UUID/);
+        assert.throws(() => validateRunFlags("ask", { [key]: bad }), /expects a full UUID/);
+      }
+    }
+    assert.equal(splitInput('--resume "' + id.toUpperCase() + '" --prompt hi', SPECS.ask).flags.resume, id);
+    assert.equal(splitInput("--resume=" + id + " --prompt hi", SPECS.ask).flags.resume, id);
   });
 
-  it("parses leading run flags and preserves verbatim multiline text with quotes", () => {
-    const { flags, text } = splitInput('--write --model gpt-5.4-codex --effort high --resume 01a23b03\n\nWhat\'s broken in "auth.js"?', SPECS.ask);
-    assert.equal(flags.write, true);
-    assert.equal(flags.model, "gpt-5.4-codex");
-    assert.equal(flags.effort, "high");
-    assert.equal(flags.resume, "01a23b03");
-    assert.equal(text, 'What\'s broken in "auth.js"?');
-  });
-
-  it("keeps bare --resume from swallowing request text", () => {
-    const { flags, text } = splitInput("--resume What's next?", SPECS.ask);
-    assert.equal(flags.resume, true);
-    assert.equal(text, "What's next?");
+  it("preserves the literal prompt after one delimiter", () => {
+    const body = "  What's broken in \"auth.js\"?\r\n\t--cwd --resume ' \r\n";
+    const { flags, text, hasPrompt } = splitInput("--write --model gpt-5.4-codex --effort high --prompt\r\n" + body, SPECS.ask);
+    assert.deepEqual(flags, { write: true, model: "gpt-5.4-codex", effort: "high" });
+    assert.equal(text, body);
+    assert.equal(hasPrompt, true);
+    assert.equal(splitInput("--resume --prompt What's next?", SPECS.ask).flags.resume, true);
+    assert.throws(() => splitInput("--resume What's next?", SPECS.ask), /expects a full UUID/);
+    assert.throws(() => splitInput("What's next?", SPECS.ask), /Put request text after/);
+    assert.throws(() => splitInput("--prompt='unclosed", SPECS.ask), /without =/);
+    assert.throws(() => splitInput("--prompt\t   ", SPECS.ask), /needs request text/);
+    assert.throws(() => splitInput("--model 'unclosed", SPECS.ask), /Unterminated quote/);
+    assert.equal(splitInput("--read", SPECS.review).hasPrompt, false);
   });
 
   it("rejects unknown options, duplicate flags, conflicting levels, and disallowed escalations", () => {
-    assert.throws(() => splitInput("--bogus hi", SPECS.ask), ArgError);
-    assert.throws(() => splitInput("--read --write hi", SPECS.ask), ArgError);
-    assert.throws(() => splitInput("--write check diff", SPECS.review), ArgError);
-    assert.throws(() => splitInput("--auto handoff", SPECS.transfer), ArgError);
-    assert.throws(() => splitInput("--detach --sync hi", SPECS.ask), ArgError);
-    assert.throws(() => splitInput("--resume --fork 01a23b03 hi", SPECS.ask), ArgError);
+    assert.throws(() => splitInput("--bogus --prompt hi", SPECS.ask), ArgError);
+    assert.throws(() => splitInput("--read --write --prompt hi", SPECS.ask), ArgError);
+    assert.throws(() => splitInput("--write --prompt check diff", SPECS.review), ArgError);
+    assert.throws(() => splitInput("--auto --prompt handoff", SPECS.transfer), ArgError);
+    assert.throws(() => splitInput("--detach --sync --prompt hi", SPECS.ask), ArgError);
+    assert.throws(() => splitInput("--resume --fork 01a23b03-fa11-7290-ba32-3053092a5b4e --prompt hi", SPECS.ask), ArgError);
     assert.throws(() => splitInput("--base main --commit abc123", SPECS.review), ArgError);
-    assert.throws(() => splitInput("--allow-sensitive hi", SPECS.ask), ArgError);
-    assert.throws(() => splitInput("--protect-sensitive hi", SPECS.rescue), ArgError);
-    assert.throws(() => splitInput("--allow-unprotected-git hi", SPECS.rescue), ArgError);
-    assert.throws(() => splitInput("--model --write hi", SPECS.ask), ArgError);
+    assert.throws(() => splitInput("--allow-sensitive --prompt hi", SPECS.ask), ArgError);
+    assert.throws(() => splitInput("--protect-sensitive --prompt hi", SPECS.rescue), ArgError);
+    assert.throws(() => splitInput("--allow-unprotected-git --prompt hi", SPECS.rescue), ArgError);
+    assert.throws(() => splitInput("--model --write --prompt hi", SPECS.ask), ArgError);
     assert.throws(() => parseWithSpec(["--detach=1"], SPECS.ask), ArgError);
   });
 
   it("parses transport argv, durations, and positive integer seconds", () => {
-    const p = parseArgv(["ask", "--cwd", "/repo", "--session", "conv-1", "--model", "gpt", "hello"]);
+    const p = parseArgv(["ask", "--resume", "--cwd", "/repo", "--session", "conv-1", "--model", "gpt", "--prompt", "hello", "--cwd", "  --resume"]);
     assert.equal(p.sub, "ask");
     assert.deepEqual(p.transport, { cwd: "/repo", session: "conv-1" });
-    assert.deepEqual(p.tokens, ["--model", "gpt", "hello"]);
+    assert.deepEqual(p.run.flags, { resume: true, model: "gpt" });
+    assert.equal(p.run.text, "hello --cwd   --resume");
+    assert.throws(() => parseArgv(["ask", "--resume", "--cwd", "/repo", "deadbeef"]), /Put request text after/);
+    assert.throws(() => parseArgv(["ask", "--prompt="]), /without =/);
     assert.equal(parseDuration("7d"), 7 * 86400000);
     assert.equal(parseDuration("30m"), 30 * 60000);
     assert.equal(parseDuration("bad"), null);

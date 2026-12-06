@@ -9,11 +9,13 @@ import { claimJob, createJob, finishJob, jobPaths, listAllJobs, pruneJobs,
   readJob, reconcile, reconcileJobAsync, requestCancel, reserveJobId, withLock } from "../plugins/codex/scripts/lib/jobs.mjs";
 import { syncJobOps, get } from "../plugins/codex/scripts/lib/ledger.mjs";
 import { linuxStartTime, readProcessStartId } from "../plugins/codex/scripts/lib/process-identity.mjs";
-import { getJobResult } from "../plugins/codex/scripts/lib/service.mjs";
+import { executeJob, getJobResult, modelCommand, prepareRun } from "../plugins/codex/scripts/lib/service.mjs";
+import { readConfig, writeConfig } from "../plugins/codex/scripts/lib/paths.mjs";
+import { writeModelCache } from "../plugins/codex/scripts/lib/models.mjs";
 import { CodexMcpServer } from "../plugins/codex/scripts/mcp-server.mjs";
 import { WaitServer, expectedSocketPathsForRuntime } from "../plugins/codex/scripts/lib/wait-server.mjs";
 import { renderFooter } from "../plugins/codex/scripts/lib/render.mjs";
-import { cleanDir, makeGitRepo, makeTempDir } from "./helpers.mjs";
+import { cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 it("protects incomplete locks and reports the stale recovery guard", () => {
   const tmp = makeTempDir();
@@ -90,6 +92,18 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     assert.deepEqual(new Set(get(threadId).jobIds), new Set(jobs.map((job) => job.id)));
     assert.equal(syncJobOps(jobs), 0);
     assert.equal((await getJobResult({ cwd: repo, id: jobs[0].id, mode: "slice", startLine: 300 })).range, null);
+
+    const id = reserveJobId(repo);
+    createJob(repo, { id });
+    claimJob(repo, id, { pid: process.pid, nonce: "late-cancel" });
+    requestCancel(repo, id, { liveOwner: true });
+    const cancelled = finishJob(repo, id, "late-cancel", {
+      status: "failed", turnStatus: "timed_out", turnStopReason: "timeout", timedOut: true,
+    });
+    assert.equal(cancelled.status, "cancelled");
+    assert.equal(cancelled.turnStopReason, "timeout");
+    assert.equal(cancelled.timedOut, true);
+    assert.match(cancelled.cancelNotice, /cancelled after the Codex turn timed out/);
   } finally {
     if (previous == null) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = previous;
     cleanDir(tmp);
@@ -203,6 +217,81 @@ it("expires queued jobs across reboot/legacy timestamps and keeps already-acked 
     assert.ok(candidates.length >= 1);
   } finally {
     if (previous == null) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = previous;
+    cleanDir(tmp);
+  }
+});
+
+it("enforces model slug rules on saved defaults and records overload retries in progress log and footer", async () => {
+  const tmp = makeTempDir();
+  const repo = makeGitRepo(join(tmp, "repo"));
+  const env = makeFakeEnv(tmp);
+  const prev = {
+    home: process.env.AGY_CODEX_HOME,
+    bin: process.env.CODEX_BIN,
+    state: process.env.FAKE_CODEX_STATE,
+    sb: process.env.AGY_CODEX_SANDBOX,
+  };
+  process.env.AGY_CODEX_HOME = env.AGY_CODEX_HOME;
+  process.env.CODEX_BIN = env.CODEX_BIN;
+  process.env.FAKE_CODEX_STATE = env.FAKE_CODEX_STATE;
+  process.env.AGY_CODEX_SANDBOX = env.AGY_CODEX_SANDBOX;
+  try {
+    writeModelCache({
+      fingerprint: "cached",
+      fetchedAt: new Date().toISOString(),
+      models: [{ id: "gpt-5.4-codex", slug: "gpt-5.4-codex", label: "GPT-5.4 Codex", supportedEfforts: ["low", "medium", "high"] }],
+    });
+
+    // Reject display name when saving default model, suggesting its slug
+    await assert.rejects(() => modelCommand({ model: "GPT-5.4 Codex" }), /Use gpt-5\.4-codex/);
+
+    // Reject display name already saved in config.json on both modelCommand and prepareRun
+    writeConfig({ defaultModel: "GPT-5.4 Codex" });
+    assert.match((await modelCommand({})).text, /Saved plugin default is invalid\..*Use gpt-5\.4-codex/);
+    await assert.rejects(() => prepareRun("ask", { cwd: repo, text: "hello" }), /Saved plugin default model is invalid:.*Use gpt-5\.4-codex/);
+
+    writeConfig({ defaultModel: "gpt-6.2-astra", defaultEffort: "xhigh" });
+    const lowered = await modelCommand({ model: "mini" });
+    assert.match(lowered.text, /Adjusted saved effort from xhigh to medium.*Supported: low, medium/);
+    assert.equal(readConfig().defaultModel, "mini");
+    assert.equal(readConfig().defaultEffort, "medium");
+    await assert.rejects(() => modelCommand({ effort: "xhigh" }), /does not support/);
+    assert.equal(readConfig().defaultEffort, "medium");
+    const unknown = await modelCommand({ model: "future-model" });
+    assert.equal(unknown.config.defaultEffort, "medium");
+    process.env.FAKE_CODEX_DEFAULT_MODEL = "gpt-5.4-mini";
+    try {
+      await assert.rejects(() => modelCommand({ model: "default", effort: "xhigh" }), /gpt-5.4-mini.*does not support/);
+      const reset = await modelCommand({ model: "default", effort: "medium" });
+      assert.equal(reset.config.defaultModel, undefined);
+      assert.equal(reset.config.defaultEffort, "medium");
+    } finally {
+      delete process.env.FAKE_CODEX_DEFAULT_MODEL;
+    }
+
+    // Valid saved default passes and is labeled "(plugin default)"
+    writeConfig({ defaultModel: "gpt-5.4-codex", defaultEffort: "medium" });
+    const prep = await prepareRun("ask", { cwd: repo, text: "TRIGGER_OVERLOAD_ONCE check retry footer" });
+    assert.match(prep.startLine, /starting ask · gpt-5\.4-codex-medium \(plugin default\) · read/);
+
+    const execRes = await executeJob(prep.root, prep.id);
+    assert.equal(execRes.ok, true);
+    assert.match(readFileSync(jobPaths(prep.root, prep.id).log, "utf8"), /retry 1:.*-32001/);
+    assert.match(execRes.fullText, /\[codex\] retried turn\/start once after Codex overload \(-32001\)/);
+    assert.match(execRes.fullText, /\[codex\] thread confirmed · gpt-5\.4-codex-medium \(plugin default\)/);
+    writeConfig({});
+    const oldThread = execRes.job.threadId;
+    const rejected = await prepareRun("ask", { cwd: repo, flags: { resume: oldThread, effort: "xhigh" }, text: "continue" });
+    const result = await executeJob(rejected.root, rejected.id);
+    assert.equal(result.ok, false);
+    assert.equal(result.job.modelReceipt.threadConfirmed, true);
+    assert.equal(result.job.modelReceipt.turnAccepted, false);
+    assert.match(result.fullText, /gpt-5.4-codex.*does not support --effort "xhigh"/);
+  } finally {
+    if (prev.home === undefined) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = prev.home;
+    if (prev.bin === undefined) delete process.env.CODEX_BIN; else process.env.CODEX_BIN = prev.bin;
+    if (prev.state === undefined) delete process.env.FAKE_CODEX_STATE; else process.env.FAKE_CODEX_STATE = prev.state;
+    if (prev.sb === undefined) delete process.env.AGY_CODEX_SANDBOX; else process.env.AGY_CODEX_SANDBOX = prev.sb;
     cleanDir(tmp);
   }
 });

@@ -194,7 +194,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
     }
   });
 
-  it("supports --resume (session-scoped + short prefix), --fork, --detach, transfer (not in ledger), and two-step cleanup", async () => {
+  it("supports --resume (session-scoped + full UUID), --fork, --detach, transfer (not in ledger), and two-step cleanup", async () => {
     const tmp = makeTempDir();
     const repo = makeGitRepo(join(tmp, "repo"));
     const env = makeFakeEnv(tmp);
@@ -230,9 +230,17 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.equal(crossFail.isError, true);
       assert.match(crossFail.content[0].text, /no earlier Codex thread to resume/);
 
-      // 3. Explicit short 8-char prefix fork succeeds and creates a new thread
+      for (const id of [thread1.slice(0, 6), thread1.slice(0, 8), "019abcde1", "20261205-030743-bktl"]) {
+        const invalid = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, fork: id, prompt: "invalid" });
+        assert.equal(invalid.isError, true);
+        assert.match(invalid.content[0].text, /full UUID/);
+        const clean = await mcp.callTool("codex_conversations", { workspace: repo, action: "clean", ids: [id] });
+        assert.equal(clean.isError, true);
+        assert.match(clean.content[0].text, /full UUID/);
+      }
+      // A case-insensitive full UUID forks into a separate thread.
       const forked = await mcp.callTool("codex_start", {
-        kind: "ask", workspace: repo, conversationId: "conv-other", fork: thread1.slice(0, 8), sync: true, prompt: "try alternative",
+        kind: "ask", workspace: repo, conversationId: "conv-other", fork: thread1.toUpperCase(), sync: true, prompt: "try alternative",
       });
       const waitFork = await mcp.callTool("codex_wait", { jobId: forked.structuredContent.id, workspace: repo });
       const threadFork = waitFork.structuredContent.threadId;
@@ -250,14 +258,20 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
 
       // 5. Conversations list shows thread1 & threadFork, NEVER transferThread
       const convs = await mcp.callTool("codex_conversations", { workspace: repo, scope: "all" });
-      assert.ok(convs.content[0].text.includes(thread1.slice(0, 8)));
-      assert.ok(convs.content[0].text.includes(threadFork.slice(0, 8)));
-      assert.ok(!convs.content[0].text.includes(transferThread.slice(0, 8)));
+      assert.ok(convs.content[0].text.includes(thread1));
+      assert.ok(convs.content[0].text.includes(threadFork));
+      assert.ok(!convs.content[0].text.includes(transferThread));
 
       // 6. Two-step cleanup preview -> confirm deletes tracked threads
       const preview = await mcp.callTool("codex_cleanup", { workspace: repo, all: true });
       const token = preview.structuredContent.token;
       assert.ok(token);
+      const mixed = await mcp.callTool("codex_conversations", { workspace: repo, action: "clean", confirm: token, ids: [thread1] });
+      assert.equal(mixed.isError, true);
+      assert.match(mixed.content[0].text, /cannot be combined/);
+      const extraShow = await mcp.callTool("codex_conversations", { workspace: repo, action: "show", ids: [thread1, threadFork] });
+      assert.equal(extraShow.isError, true);
+      assert.match(extraShow.content[0].text, /exactly one full thread UUID/);
       const cleaned = await mcp.callTool("codex_cleanup", { workspace: repo, confirm: token });
       assert.match(cleaned.content[0].text, /Deleted or already absent: 2 Codex thread/);
     } finally {
