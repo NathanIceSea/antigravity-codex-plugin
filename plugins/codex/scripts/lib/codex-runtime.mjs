@@ -135,13 +135,23 @@ export function saveSandboxProbe(available, detail, exe = null) {
 // Warm Control-Plane Client (per-generation lifecycle + in-flight refcount)
 // ---------------------------------------------------------------------------
 
+function parseTimestampMs(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? (value < 1e12 ? value * 1000 : value) : null;
+  }
+  if (typeof value === "string" && value) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 function normalizeThreadRecord(t, forcedArchived = null) {
   if (!isThreadId(t?.id)) return null;
   const id = normalizeThreadId(t.id);
   if (!id) return null;
-  const updatedAtMs = typeof t.updatedAt === "number"
-    ? (t.updatedAt < 1e12 ? t.updatedAt * 1000 : t.updatedAt)
-    : (t.updatedAt ? Date.parse(t.updatedAt) : null);
+  const createdAtMs = parseTimestampMs(t.createdAt);
+  const updatedAtMs = parseTimestampMs(t.updatedAt);
   const parentFromSource = t.source?.subAgent?.thread_spawn?.parent_thread_id
     || t.source?.subAgent?.threadSpawn?.parentThreadId
     || null;
@@ -152,12 +162,14 @@ function normalizeThreadRecord(t, forcedArchived = null) {
     cwd: t.cwd || null,
     model: t.model || null,
     effort: t.reasoningEffort || null,
-    archived: forcedArchived !== null ? Boolean(forcedArchived) : Boolean(t.archived),
+    archived: forcedArchived !== null ? Boolean(forcedArchived) : (typeof t.archived === "boolean" ? t.archived : null),
+    ephemeral: typeof t.ephemeral === "boolean" ? t.ephemeral : null,
     parentThreadId: normalizeThreadId(t.parentThreadId || parentFromSource),
     forkedFromId: normalizeThreadId(t.forkedFromId),
     attachedToThreadId: normalizeThreadId(t.attachedToThreadId),
     source: t.source || null,
-    updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : null,
+    createdAtMs,
+    updatedAtMs,
     status: t.status || null,
   };
 }
@@ -395,10 +407,14 @@ export class ControlPlane {
    * Paginate `thread/list` with a whole-call deadline and duplicate-cursor rejection.
    * When `archived === "all"` (default), queries BOTH `archived: false` and `archived: true`
    * partitions with `modelProviders: []` and full `sourceKinds` (falling back if an older
-   * Codex rejects newer `sourceKinds`), tagging each entry's `archived` status explicitly.
+   * Codex rejects `includedThreadIds` or newer `sourceKinds`), tagging each entry's `archived`
+   * status explicitly.
    */
-  async listThreads(exe, { cwd = null, archived = "all", timeoutMs = 20000, totalTimeoutMs = 45000, maxPages = 50, signal } = {}) {
+  async listThreads(exe, { cwd = null, archived = "all", includedThreadIds = null, timeoutMs = 20000, totalTimeoutMs = 45000, maxPages = 50, signal } = {}) {
     const partitions = archived === "all" ? [false, true] : [archived];
+    const targetIds = Array.isArray(includedThreadIds) && includedThreadIds.length && includedThreadIds.length <= 100
+      ? [...new Set(includedThreadIds.map(normalizeThreadId).filter(Boolean))]
+      : null;
     const deadline = performance.now() + totalTimeoutMs;
     try {
       ensureRequestActive(signal);
@@ -412,6 +428,7 @@ export class ControlPlane {
           let cursor = null;
           let pages = 0;
           let partComplete = false;
+          let useIncludedIds = Boolean(targetIds);
           let useSourceKinds = true;
           const seenCursors = new Set();
 
@@ -426,16 +443,23 @@ export class ControlPlane {
             const params = { cursor, limit: 100, modelProviders: [] };
             if (cwd) params.cwd = cwd;
             if (partArchived !== null) params.archived = partArchived;
+            if (useIncludedIds) params.includedThreadIds = targetIds;
             if (useSourceKinds) params.sourceKinds = ALL_SOURCE_KINDS;
 
             let res;
             try {
               res = await c.request("thread/list", params, { timeoutMs: Math.min(timeoutMs, left), signal });
             } catch (err) {
-              if (useSourceKinds && cursor === null && err instanceof RpcError && err.code === -32602) {
-                useSourceKinds = false;
-                sourceCoverageComplete = false;
-                continue;
+              if (cursor === null && err instanceof RpcError && err.code === -32602) {
+                if (useIncludedIds) {
+                  useIncludedIds = false;
+                  continue;
+                }
+                if (useSourceKinds) {
+                  useSourceKinds = false;
+                  sourceCoverageComplete = false;
+                  continue;
+                }
               }
               throw err;
             }

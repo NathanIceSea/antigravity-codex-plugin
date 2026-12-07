@@ -7,13 +7,15 @@
 //   CODEX_SMOKE_WRITE=1 Adds workspace-write rescue edit and live programmatic approval-guard probe.
 //   CODEX_SMOKE_FULL=1  Adds structured review (real outputSchema), --native-review (review/start),
 //                       --fork + conversations release, managed parent+fork batch delete ordering,
-//                       transfer + jobs clean/delete, and live MCP codex_cancel (turn/interrupt).
+//                       transfer + discover/adopt/release independence + jobs clean/delete,
+//                       --force adopt on deleted cwd + live --resume, and live MCP codex_cancel.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCodexConfig } from "../../plugins/codex/scripts/lib/access.mjs";
 import { JOB_ID_RE, isJobId } from "../../plugins/codex/scripts/lib/args.mjs";
 import { ControlPlane, findCodex, runCodexTurn } from "../../plugins/codex/scripts/lib/codex-runtime.mjs";
+import { canonicalPath } from "../../plugins/codex/scripts/lib/paths.mjs";
 import { COMPANION, MCP_SERVER, WAIT_CLIENT, cleanDir, makeGitRepo, makeTempDir } from "../helpers.mjs";
 
 if (process.env.CODEX_SMOKE !== "1") {
@@ -396,12 +398,51 @@ try {
       `${summarizeRun(tr)} | list=${summarizeRun(listAfterTr)}`,
     );
 
-    if (trJobId) {
+    if (trJobId && trTid) {
+      const discTr = await mcp.callTool("codex_conversations", {
+        action: "discover",
+        scope: "workspace",
+        workspace: repo,
+      });
+      const discThreads = discTr.structuredContent?.threads || [];
+      const discTrItem = discThreads.find((t) => t.id === trTid);
+      check(
+        "MCP conversations discover found untracked transfer thread with local transfer badge",
+        !discTr.isError && Boolean(discTrItem) && discTrItem.localTransfer === true &&
+          !discThreads.some((t) => t.id === askTid),
+        summarizeTool(discTr),
+      );
+
+      const adoptTr = await mcp.callTool("codex_conversations", {
+        action: "adopt",
+        workspace: repo,
+        conversationId: "smoke-conv",
+        ids: [trTid],
+      });
+      const showTr = run("conversations", "show", trTid);
+      check(
+        "MCP conversations adopt bound transfer thread to workspace and host session",
+        !adoptTr.isError && adoptTr.structuredContent?.adopted?.includes(trTid) &&
+          adoptTr.structuredContent?.workspace === canonicalPath(repo) &&
+          adoptTr.structuredContent?.hostSession === "smoke-conv" &&
+          showTr.status === 0 && (showTr.stdout || "").includes("Kind: adopted") &&
+          (showTr.stdout || "").includes("Jobs: (none)"),
+        `${summarizeTool(adoptTr)} | show=${summarizeRun(showTr)}`,
+      );
+
       const stStandalone = run("status", "--category", "standalone", "--scope", "workspace");
       check(
         "status --category standalone listed the transfer job",
         stStandalone.status === 0 && (stStandalone.stdout || "").includes(trJobId),
         summarizeRun(stStandalone),
+      );
+
+      const relTr = run("conversations", "release", trTid);
+      check(
+        "releasing adopted transfer thread preserved standalone transfer job and transcript copy",
+        relTr.status === 0 && (relTr.stdout || "").includes("Released: " + trTid) &&
+          /Purged jobs: 0/.test(relTr.stdout || "") && Boolean(findJobDir(trJobId)),
+        `${summarizeRun(relTr)} | trJobKept=${Boolean(findJobDir(trJobId))}`,
       );
 
       const jClean = run("jobs", "clean", "--all");
@@ -417,6 +458,39 @@ try {
         jDel.status === 0 && (jDel.stdout || "").includes("Deleted: " + trJobId) && !findJobDir(trJobId),
         `${summarizeRun(jDel)} | dirGone=${!findJobDir(trJobId)}`,
       );
+    }
+
+    // Verify --force adoption after the original cwd is deleted, followed by live cold --resume in repo.
+    const deletedOrigin = makeGitRepo(join(scratch, "deleted-origin"), { "note.txt": "origin\n" });
+    const originRun = spawnSync(
+      process.execPath,
+      [COMPANION, "ask", "--cwd", deletedOrigin, "--timeout", "60", "--prompt", "Reply with one word: origin"],
+      { cwd: deletedOrigin, env, encoding: "utf8", windowsHide: true, timeout: 180000 },
+    );
+    const reboundTid = extractThreadId(originRun.stdout);
+    if (reboundTid) {
+      extraRemoteThreads.add(reboundTid);
+      const relOrigin = run("conversations", "release", reboundTid);
+      cleanDir(deletedOrigin);
+      const adoptNoForce = run("conversations", "adopt", reboundTid);
+      const adoptForce = run("conversations", "adopt", "--force", reboundTid);
+      const resumedRebound = run("ask", "--timeout", "60", "--resume", reboundTid, "--prompt", "Reply with one word: rebound");
+      const resumedReboundTid = extractThreadId(resumedRebound.stdout);
+      check(
+        "adopt --force bound thread from deleted cwd and live --resume succeeded in current repo",
+        originRun.status === 0 && relOrigin.status === 0 && !existsSync(deletedOrigin) &&
+          adoptNoForce.status === 0 && (adoptNoForce.stdout || "").includes("does not exist on disk") &&
+          adoptForce.status === 0 && (adoptForce.stdout || "").includes("Adopted: " + reboundTid) &&
+          (adoptForce.stdout || "").includes("[bound via --force]") &&
+          resumedRebound.status === 0 && resumedReboundTid === reboundTid,
+        `origin=${summarizeRun(originRun)} | noForce=${summarizeRun(adoptNoForce)} | force=${summarizeRun(adoptForce)} | resume=${summarizeRun(resumedRebound)}`,
+      );
+      if (adoptForce.status === 0 && (adoptForce.stdout || "").includes("Adopted: " + reboundTid)) {
+        extraRemoteThreads.delete(reboundTid);
+        expectedThreads.push(reboundTid);
+      }
+    } else {
+      check("adopt --force bound thread from deleted cwd and live --resume succeeded in current repo", false, summarizeRun(originRun));
     }
 
     const cancelStart = await mcp.callTool("codex_start", {

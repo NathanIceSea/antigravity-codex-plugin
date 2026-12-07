@@ -109,7 +109,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | `/codex transfer` | 将当前任务与会话记录副本交接给 `codex resume <id>` | 首轮只读，不能提升 |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | 查询/筛选任务、按需读入上下文、导出到文件或取消任务 | - |
 | `/codex jobs` | 预览（`clean`）或删除（`delete`）终态独立任务（`transfer` 交接与未建线程的失败/取消任务） | - |
-| `/codex conversations` | 查看、释放、预览清理（`clean`）或删除插件受管线程 | - |
+| `/codex conversations` | 查看、发现未纳管非归档线程（`discover`）、纳管（`adopt`）、释放、预览清理（`clean`）或删除插件受管线程 | - |
 | `/codex models` `/codex model` | 查看账号实时可用模型与思考强度；查看或设置默认模型 | - |
 | `/codex setup` | 健康检查（`--probe` 零模型沙盒探针，`--doctor` 调 `codex doctor`） | - |
 
@@ -128,7 +128,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | `--web-search <live\|cached\|disabled>` | 覆盖本次运行的 Codex 原生网页搜索模式。 |
 | `--source <transcript.jsonl>` | `/codex transfer` 时显式指定 Antigravity 会话记录路径。 |
 | `--save-to <path>` / `--overwrite` | 将任务结果保存到文件（`result` 默认不覆盖已有文件，需显式 `--overwrite`）。 |
-| `--force` | 配合 `/codex cancel <job-id> --force` 在核实 Worker 后仅本地结案单条失联任务（不能与 `--all` 同用）。 |
+| `--force` | 配合 `/codex cancel <job-id> --force` 在核实 Worker 后仅本地结案单条失联任务（不能与 `--all` 同用）；配合 `/codex conversations adopt --force <uuid...>` 将其他工作区或原目录已缺失的线程绑定到当前工作区。 |
 
 ## 权限级别
 
@@ -185,11 +185,13 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 - **续聊与分叉**：
   - 在 Antigravity（MCP）中，裸 `--resume` 要求已绑定当前宿主会话，且仅续接**当前对话**最近一条 Codex 线程（不会串到其他对话，也不会选到 `/codex transfer` 交接线程）；
   - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接线程并打印所选线程 ID；
-  - 续聊、分叉和线程管理（`show` / `release` / `clean` / `delete`）的显式线程 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID。
+  - 续聊、分叉和线程管理（`show` / `release` / `clean` / `delete`）的显式线程 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID；如需将已有的非归档 Codex 对话（含 `/codex transfer` 线程）纳入插件管理，请先运行 `/codex conversations discover [--scope workspace|all] [--lines 1..100]` 发现，再用 `/codex conversations adopt [--force] <uuid...>` 显式纳管。
   - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
-- **释放与交互删除**：
+- **发现、纳管、释放与交互删除**：
+  - `/codex conversations discover`（只读，默认 `--scope workspace`、`--lines 20`，上限 `100`）只查 Codex 非归档分区，列出尚未被插件纳管的线程，自动排除子代理与 `ephemeral` 临时线程，并对本地已知的 `transfer` 交接线程做标注。
+  - `/codex conversations adopt [--force] <uuid...>` 核实每条完整 UUID 属于 Codex 中存在、非归档、非子代理、非临时的线程，并以与新开对话相同的方式绑定到当前工作区与当前 Antigravity 会话（`--force` 仅跳过远端 `cwd` 存在性与工作区一致检查，不覆盖已纳管条目）。裸 `--resume` 仍只选通过插件聊过的线程（首次续聊需传 `--resume <uuid>`）；原 `transfer` 任务及迁移稿副本始终保持独立，归 `/codex jobs` 管理。
   - `/codex conversations list`（默认 `--scope session`，无宿主会话回退 `workspace`）和 `/codex conversations clean`（支持按显式 `<uuid...>` 预览，或按 `--scope workspace|all`（默认 `workspace`）配合 `--older-than 7d` / `--all` 筛选预览）对线程台账、`ledger.ack` 与任务清理队列严格只读（活跃任务存活状态仍可按需对账 `meta.json`）：在 Codex 端已缺失的受管线程会标为 `[missing in Codex]`，不自动删台账或清理任务，也不写确认状态。
-  - `/codex conversations release <uuid...>` 将线程移出插件管理，并级联清除其关联的插件任务、日志与未导出结果（Codex 端对话仍完整保留；如需留存某次输出请先用 `/codex export` 导出）。
+  - `/codex conversations release <uuid...>` 将线程移出插件管理，并级联清除其关联的插件任务、日志与未导出结果（Codex 端对话仍完整保留，`transfer` 独立任务与纳管前历史孤儿不受影响；如需留存某次输出请先用 `/codex export` 导出）。
   - 删除时，Antigravity 会列明子代理级联影响及本地任务清理范围并让用户选择，再提交确认过的完整 UUID。插件工作流面向交互式 Antigravity 会话，不支持无头模式。
   - 手工使用独立 CLI 时，可先预览，再运行 `codex-companion.mjs conversations delete <uuid...>`，删除 Codex 远端线程并级联清除关联的插件任务与未导出结果。
   - 释放与删除均会拦截存在活跃任务的线程；删除还要求线程来源覆盖完整，在每条请求发出前核查当时的本地占用，之后由 Codex 仲裁删除并处理级联。
@@ -209,7 +211,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 在 Antigravity 内运行时数据保存在宿主分配的 `${PLUGIN_DATA}` 目录；独立 CLI 运行时默认保存在 `~/.agy-codex`（可用 `AGY_CODEX_HOME` 覆盖）：
 
 - `jobs/<job-id>/` - 全局唯一任务目录，包含 `meta.json`、`spec.json`、`progress.log`、不可变输出 `output.<nonce>.md`、`ledger.ack` 及交接私有 `transcript/` 副本（受管对话任务随 `conversations release/delete` 清除；独立任务经 `jobs delete` 手动清除，不再自动滚删；目录删除先原子退役至 `jobs/.purging/` 再物理清除）。
-- `conversations.json` - 插件线程台账。
+- `conversations.json` - 插件线程台账（单线程短寿命跨进程操作锁位于 `locks/`）。
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` 钩子静默记录的宿主会话信息（权限 `0600`）。
 - `config.json`、`models.json`、`state.json` 与 `runtime/wait-server-<pid>-<nonce>.json`。
 

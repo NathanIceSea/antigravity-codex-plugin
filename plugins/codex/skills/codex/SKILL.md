@@ -32,7 +32,7 @@ always attribute Codex's output clearly to Codex and apply your own judgment.
 | `transfer` | Hand current work + Antigravity transcript copy to interactive Codex (`codex resume`) | `read` (first turn) | **`read` only** (user can switch permissions in Codex afterwards) |
 | `status` / `result` / `export` / `cancel` | Inspect, filter, read/save output, or stop active/detached jobs | - | - |
 | `jobs` | Preview (`clean`) or delete (`delete`) terminal standalone jobs (`transfer` and pre-thread failures/cancellations) | - | - |
-| `conversations` | List, inspect, release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - | - |
+| `conversations` | List, inspect, discover untracked non-archived Codex threads (`discover`), adopt them (`adopt`), release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - | - |
 | `models` / `model` | List live Codex models & reasoning efforts; get/set default model | - | - |
 | `setup` | Check Node, Codex CLI, auth, live models, sandbox readiness (`--probe`, `--doctor`) | - | - |
 
@@ -126,7 +126,10 @@ Admin commands (`status`, `result`, `export`, `cancel`, `jobs`, `conversations`,
   - Use full UUIDs of plugin-tracked threads for explicit `resume`, `fork`, and
     `codex_conversations` actions `show`, `release`, `clean`, and `delete`. Copy the full UUID from
     `codex_conversations(action="list")`. `resume`, `fork`, `show`, and `clean` reject untracked
-    UUIDs; batch `release` and `delete` skip untracked UUIDs and report them under `skipped`.
+    UUIDs; batch `release` and `delete` skip untracked UUIDs and report them under `skipped`. To
+    bring an existing non-archived Codex thread (including a `transfer` thread) under plugin
+    management first, discover it via `codex_conversations(action="discover")` and adopt its full
+    UUID via `codex_conversations(action="adopt", ids=[...])`.
 - **Model names (`model`)**:
   - Pass only a canonical model slug (from `codex_models`) or a family alias (`codex`, `gpt`,
     `mini`, `spark`, `o3`, `o4`). Use the slug shown by the model list when a display name is supplied.
@@ -144,15 +147,31 @@ Admin commands (`status`, `result`, `export`, `cancel`, `jobs`, `conversations`,
 
 - **Unified `--scope` / `scope` discipline**:
   - `conversations list` defaults to `scope="session"` (falling back to `"workspace"` without a
-    host session); `status` lists (without `threadId`), `conversations clean` (without `ids`), and
-    `jobs clean` (without `ids`) all default to `scope="workspace"`. Pass `scope="all"` (`--scope
-    all`) to widen across workspaces.
+    host session); `status` lists (without `threadId`), `conversations discover`, `conversations
+    clean` (without `ids`), and `jobs clean` (without `ids`) all default to `scope="workspace"`.
+    Pass `scope="all"` (`--scope all`) to widen across workspaces.
   - `--all` (`all: true`) means only "all active jobs in workspace" on `cancel`, or "all ages
     (ignore `--older-than`)" on `conversations clean` and `jobs clean`.
+- **Discovering and adopting existing Codex threads (`discover` / `adopt`)**:
+  - Use `codex_conversations(action="discover", scope="workspace"|"all", lines=1..100)` (read-only,
+    default `scope="workspace"`, `lines=20`) to list untracked non-archived Codex threads (excluding
+    subagents and ephemeral threads, and marking known local `transfer` handoffs).
+  - Submit only the full UUID(s) the user chooses via `codex_conversations(action="adopt", ids=[...],
+    workspace=..., conversationId=...)`. Adoption binds `workspace` and `hostSession` just like
+    starting a new conversation from Antigravity, sets `kind="adopted"` and `lastUsedAt` to adopt
+    time, rejects archived/subagent/ephemeral/occupied threads, and requires the remote `cwd` to
+    exist and match the current workspace unless the user explicitly requests `force: true`
+    (`--force`, which skips only the remote `cwd` check and never rebinds already-tracked entries).
+  - Tell the user clearly that adopted threads enter plugin management and future cleanup previews
+    (deletion is executed by Codex and cascades to spawned subagent descendants), that original
+    `transfer` jobs and transcript copies stay independent under `codex_jobs`, and that bare
+    `--resume` still picks only threads used through the plugin (pass `--resume <uuid>` for the
+    first managed turn).
 - **Releasing threads (`codex_conversations(action="release")`)**: removes the specified full
   UUID(s) from the plugin ledger and purges their associated plugin jobs, logs, and unexported
-  outputs while keeping the thread saved in Codex. Refuses threads with active jobs. If the user
-  may still want to keep a prior output, suggest exporting it first with `codex_export_result`.
+  outputs while keeping the thread saved in Codex (`transfer` jobs and pre-adopt standalone jobs
+  remain untouched). Refuses threads with active jobs. If the user may still want to keep a prior
+  output, suggest exporting it first with `codex_export_result`.
 - **Interactive conversation deletion**: the plugin workflow supports interactive Antigravity
   sessions only. For a thread deletion request:
   - Preview with `codex_conversations(action="clean", ...)` using either explicit `ids=[...]` OR

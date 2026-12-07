@@ -141,19 +141,21 @@ const TOOLS = [
   },
   {
     name: "codex_conversations",
-    description: "List, inspect, release, preview cleanup (action=clean), or delete (action=delete) plugin-tracked Codex threads. Both release and delete remove associated plugin jobs, logs, and unexported outputs (export first with codex_export_result if needed); release keeps the Codex thread, while action=delete deletes it in Codex after user confirmation.",
+    description: "List, inspect, discover untracked non-archived Codex threads (action=discover), adopt them into plugin tracking (action=adopt), release, preview cleanup (action=clean), or delete (action=delete) plugin-tracked Codex threads. Both release and delete remove associated plugin jobs, logs, and unexported outputs (transfer jobs remain standalone; export first with codex_export_result if needed); release keeps the Codex thread, while action=delete deletes it in Codex after user confirmation.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        action: { type: "string", enum: ["list", "show", "release", "clean", "delete"], description: "Operation (default: list)." },
-        scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session), workspace|all for clean without ids (default workspace)." },
+        action: { type: "string", enum: ["list", "show", "discover", "adopt", "release", "clean", "delete"], description: "Operation (default: list)." },
+        scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session), workspace|all for discover and clean without ids (default workspace)." },
         workspace: { type: "string", description: "Workspace path." },
-        conversationId: { type: "string", description: "Current Antigravity conversation ID." },
+        conversationId: { type: "string", description: "Current Antigravity conversation ID (used for list default session scope and adopt host binding)." },
         session: { type: "string", description: "Specific Antigravity conversation ID to filter by (list only)." },
-        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, release, clean (explicit preview), or delete." },
+        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, adopt, release, clean (explicit preview), or delete." },
         olderThan: { type: "string", description: "Minimum inactivity duration for action=clean without ids, e.g. '7d', '24h', '2w' (default '7d'; mutually exclusive with all)." },
         all: { type: "boolean", description: "Select all tracked threads in scope regardless of age for action=clean without ids (mutually exclusive with olderThan)." },
+        lines: { type: "integer", minimum: 1, maximum: 100, description: "Maximum discoverable threads to return for action=discover (default 20, max 100)." },
+        force: { type: "boolean", description: "For action=adopt only: bind threads from another or missing directory to the current workspace." },
       },
     },
   },
@@ -567,20 +569,23 @@ export class CodexMcpServer {
     }
 
     if (name === "codex_conversations") {
+      const action = args.action || "list";
       const batch = conversationsCommand({
         cwd: args.workspace || process.cwd(),
-        action: args.action || "list",
+        action,
         scope: args.scope,
         session: args.session ?? null,
         conversationId: args.conversationId || null,
         ids: args.ids,
         olderThan: args.olderThan,
-        all: Boolean(args.all),
+        all: args.all,
+        lines: args.lines,
+        force: args.force,
       }, { controlPlane: this.controlPlane, signal });
-      if (args.action === "delete" || args.action === "release") this.deletionBatches.add(batch);
+      if (["delete", "release", "adopt"].includes(action)) this.deletionBatches.add(batch);
       try {
         const { text, ...data } = await batch;
-        return textResult(text, ["clean", "delete", "release"].includes(args.action) ? data : undefined);
+        return textResult(text, ["clean", "delete", "release", "discover", "adopt"].includes(action) ? data : undefined);
       } finally {
         this.deletionBatches.delete(batch);
       }

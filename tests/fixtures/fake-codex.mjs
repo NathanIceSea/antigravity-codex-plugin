@@ -557,13 +557,25 @@ async function handleRequest(msg) {
       send({ id, error: { code: -32602, message: "Invalid ThreadSourceKind" } });
       return;
     }
+    if (process.env.FAKE_CODEX_REJECT_INCLUDED_IDS === "1" && params.includedThreadIds) {
+      send({ id, error: { code: -32602, message: "unknown field `includedThreadIds`" } });
+      return;
+    }
     if (process.env.FAKE_CODEX_REJECT_SOURCE_KINDS === "1" && params.sourceKinds) {
       send({ id, error: { code: -32602, message: "unknown field `sourceKinds`" } });
       return;
     }
     const st = loadState();
     const wantArchived = params.archived === true;
-    let list = Object.values(st.threads).filter((t) => Boolean(t.archived) === wantArchived);
+    const omitIds = new Set(String(process.env.FAKE_CODEX_OMIT_IDS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+    const includeSet = Array.isArray(params.includedThreadIds)
+      ? new Set(params.includedThreadIds.map((s) => String(s).toLowerCase()))
+      : null;
+    let list = Object.values(st.threads).filter((t) =>
+      Boolean(t.archived) === wantArchived &&
+      !omitIds.has(String(t.id).toLowerCase()) &&
+      (!includeSet || includeSet.has(String(t.id).toLowerCase()))
+    );
     if (params.cwd) list = list.filter((t) => t.cwd === params.cwd);
     const cursor = params.cursor ? Number(params.cursor) : 0;
     const pageSize = 2;
@@ -657,7 +669,7 @@ async function handleRequest(msg) {
       return;
     }
     const model = params.model || existing.model;
-    const thread = { ...existing, model };
+    const thread = { ...existing, model, ...(params.cwd ? { cwd: params.cwd } : {}) };
     st.threads[params.threadId] = thread;
     saveState(st);
     send({ id, result: { thread, model, reasoningEffort: "high", sandbox: resolveSandboxObj(), activePermissionProfile: null } });

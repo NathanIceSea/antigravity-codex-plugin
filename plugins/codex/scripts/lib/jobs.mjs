@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { JOB_ID_RE, isJobId } from "./args.mjs";
 import {
   canonicalPath, dataDir, ensureDir, probeProcessLiveness, normalizeThreadId,
@@ -164,6 +165,42 @@ export function withLock(lockPath, fn, { timeoutMs = 10000, staleMs = 30000, cre
 
   try {
     return fn();
+  } finally {
+    try { if (readLockInfo(lockPath).token === token) unlinkSync(lockPath); } catch {}
+  }
+}
+
+/**
+ * Asynchronous cross-process lock using non-blocking waits so long-lived RPC operations
+ * (such as per-thread `adopt` / `release` / `delete` serialization) do not stall the event loop.
+ */
+export async function withAsyncLock(lockPath, fn, { timeoutMs = 30000, staleMs = 60000, createDir = true, signal = null } = {}) {
+  if (createDir) ensureDir(dirname(lockPath));
+  const token = randomBytes(12).toString("hex");
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    if (signal?.aborted) throw Object.assign(new Error("Request cancelled"), { code: "ABORT_ERR" });
+    try {
+      writeExclusiveTokenFile(lockPath, { pid: process.pid, token, at: Date.now() });
+      break;
+    } catch (error) {
+      if (!createDir && error.code === "ENOENT") return null;
+      if (!["EEXIST", "EPERM", "EISDIR", "EACCES"].includes(error.code)) throw error;
+      const info = readLockInfo(lockPath);
+      const dead = reclaimable(info, staleMs);
+      if (dead && tryReclaimDeadLock(lockPath, info, staleMs)) continue;
+      const left = deadline - performance.now();
+      if (left <= 0) {
+        const guard = lockPath + ".reclaim";
+        const blocker = dead && readLockInfo(guard).exists ? guard + " (recovery of " + lockPath + ")" : lockPath;
+        throw new Error("Timed out waiting for lock " + blocker);
+      }
+      await delay(Math.max(1, Math.min(25, left)), undefined, signal ? { signal } : undefined);
+    }
+  }
+
+  try {
+    return await fn();
   } finally {
     try { if (readLockInfo(lockPath).token === token) unlinkSync(lockPath); } catch {}
   }
@@ -549,17 +586,40 @@ export function compareJobsNewestFirst(a, b) {
 }
 
 /**
+ * True when a terminal (or non-transfer) job belongs to the tracked thread entry's lifecycle:
+ *   - `transfer` jobs are ALWAYS standalone (independent lifecycle);
+ *   - for `kind === "adopted"` entries, only jobs explicitly recorded in `entry.jobIds`
+ *     belong to the thread so historical pre-adopt orphans remain standalone;
+ *   - for plugin-created entries, any non-transfer job with matching `threadId` belongs to it.
+ */
+export function jobBelongsToTrackedEntry(job, entry) {
+  if (!job || !entry || job.kind === "transfer") return false;
+  const tid = normalizeThreadId(job.threadId);
+  if (!tid || tid !== normalizeThreadId(entry.id)) return false;
+  if (entry.kind === "adopted") {
+    return Array.isArray(entry.jobIds) && entry.jobIds.includes(job.id);
+  }
+  return true;
+}
+
+/**
  * Partition every job into one of two disjoint lifecycles without extra persisted state:
  *   - `thread`: active non-transfer jobs and terminal jobs belonging to a tracked thread;
  *   - `standalone`: `transfer` handoffs and terminal jobs with no tracked thread (e.g. pre-thread
- *     failures/cancellations or unattached residuals).
+ *     failures/cancellations, pre-adopt orphans, or unattached residuals).
+ * Accepts either a tracked `conversations` map (preferred, enforces `adopted` `jobIds` ownership)
+ * or a `Set` of tracked thread IDs.
  */
-export function jobCategory(job, trackedSet = null) {
+export function jobCategory(job, tracked = null) {
   if (!job || job.kind === "transfer") return "standalone";
   if (isActive(job)) return "thread";
   const tid = normalizeThreadId(job.threadId);
   if (!tid) return "standalone";
-  if (trackedSet && !trackedSet.has(tid)) return "standalone";
+  if (tracked instanceof Set) return tracked.has(tid) ? "thread" : "standalone";
+  if (tracked && typeof tracked === "object") {
+    const entry = Object.hasOwn(tracked, tid) ? tracked[tid] : null;
+    return entry && jobBelongsToTrackedEntry(job, entry) ? "thread" : "standalone";
+  }
   return "thread";
 }
 
@@ -568,11 +628,18 @@ export function jobCategory(job, trackedSet = null) {
  * (Antigravity conversationId) is known, only that conversation's jobs count so
  * parallel conversations never accidentally resume each other's threads.
  */
-export function latestThreadJob(root, { hostSession = null, trackedIds = null, exclude = null } = {}) {
+export function latestThreadJob(root, { hostSession = null, trackedMap = null, trackedIds = null, excludeJobIds = null, exclude = null } = {}) {
   const usable = listJobs(root).filter((j) => {
+    if (excludeJobIds && excludeJobIds.has(j.id)) return false;
     const tid = normalizeThreadId(j.threadId);
     if (!tid) return false;
-    if (trackedIds && !trackedIds.has(tid)) return false;
+    if (trackedMap) {
+      const entry = Object.hasOwn(trackedMap, tid) ? trackedMap[tid] : null;
+      if (!entry) return false;
+      if (!isActive(j) && !jobBelongsToTrackedEntry(j, entry)) return false;
+    } else if (trackedIds && !trackedIds.has(tid)) {
+      return false;
+    }
     if (exclude && exclude(j)) return false;
     return true;
   });

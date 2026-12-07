@@ -4,7 +4,7 @@
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ArgError, SPECS, parseArgv, parseWithSpec, splitInput, tokenize, validateRunFlags } from "./lib/args.mjs";
+import { ArgError, SPECS, parseArgv, parseSeconds, parseWithSpec, splitInput, tokenize, validateRunFlags } from "./lib/args.mjs";
 import { ControlPlane } from "./lib/codex-runtime.mjs";
 import {
   RUN_KINDS, UserError, cancelCommand, conversationsCommand, executeJob,
@@ -55,8 +55,10 @@ function printHelp() {
     "Status list:    --scope <workspace|all> --state <all|active|finished>",
     "                --category <all|thread|standalone> --thread-id <uuid> --lines <count>",
     "Single status:  --wait [--max-wait-sec <seconds>]",
-    "Threads:        conversations [list|show <uuid>|release <uuid...>|clean|delete <uuid...>]",
+    "Threads:        conversations [list|show <uuid>|discover|adopt <uuid...>|release <uuid...>|clean|delete <uuid...>]",
     "                (list: --scope <session|workspace|all> [--session <id>];",
+    "                 discover: [--scope <workspace|all>] [--lines <1..100>];",
+    "                 adopt: [--force] <uuid...>;",
     "                 clean: [--scope <workspace|all>] [--older-than <dur>|--all] | <uuid...>;",
     "                 release and delete also purge associated plugin jobs and unexported outputs)",
     "Standalone:     jobs clean [--scope <workspace|all>] [--older-than <dur>|--all] | jobs clean <jobId...>",
@@ -172,21 +174,25 @@ async function main() {
     if (sub === "conversations") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
       const first = positionals[0];
-      const knownActions = new Set(["list", "show", "release", "clean", "delete"]);
+      const knownActions = new Set(["list", "show", "discover", "adopt", "release", "clean", "delete"]);
       if (first && !knownActions.has(first)) {
-        throw new ArgError(`Unknown conversations action "${first}". Use list, show, release, clean, or delete.`);
+        throw new ArgError(`Unknown conversations action "${first}". Use list, show, discover, adopt, release, clean, or delete.`);
       }
       const action = first || "list";
       const rawIds = first ? positionals.slice(1) : [];
+      const explicitSession = flags.session ?? transport.session ?? null;
+      const lines = flags.lines === undefined ? undefined : parseSeconds(flags.lines, "lines", "");
       const res = await conversationsCommand({
         cwd,
         action,
         scope: flags.scope,
-        session: flags.session ?? null,
-        conversationId,
+        session: explicitSession,
+        conversationId: action === "list" ? conversationId : null,
         ids: rawIds.length ? rawIds : undefined,
         olderThan: flags["older-than"],
-        all: Boolean(flags.all),
+        all: flags.all ? true : undefined,
+        lines,
+        force: flags.force ? true : undefined,
       }, { controlPlane: cp });
       out(res.text);
       return 0;

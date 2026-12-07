@@ -151,7 +151,7 @@ A review without focus can omit `--prompt`.
 | `/codex transfer` | Hand current work + transcript copy over to `codex resume <id>` | `read` first turn (locked) |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | Inspect/filter jobs, read output into chat, export to a file, or stop jobs | - |
 | `/codex jobs` | Preview (`clean`) or delete (`delete`) terminal standalone jobs (`transfer` and pre-thread failures/cancellations) | - |
-| `/codex conversations` | List, inspect, release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - |
+| `/codex conversations` | List, inspect, discover (`discover`), adopt (`adopt`), release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - |
 | `/codex models` `/codex model` | List live account models & reasoning efforts; view or set plugin default | - |
 | `/codex setup` | Health check (`--probe` read-only sandbox check, `--doctor` for `codex doctor`) | - |
 
@@ -170,7 +170,7 @@ A review without focus can omit `--prompt`.
 | `--web-search <live\|cached\|disabled>` | Override Codex's native web search mode for this run. |
 | `--source <transcript.jsonl>` | Explicit Antigravity transcript path for `/codex transfer`. |
 | `--save-to <path>` / `--overwrite` | Save job output to a file (`result` refuses to overwrite existing files unless `--overwrite` is given). |
-| `--force` | With `/codex cancel <job-id> --force`, close one verified stalled job locally (cannot combine with `--all`). |
+| `--force` | With `/codex cancel <job-id> --force`, close one verified stalled job locally (cannot combine with `--all`); with `/codex conversations adopt --force <uuid...>`, bind threads from another or missing directory to the current workspace. |
 
 ## Access levels
 
@@ -268,8 +268,20 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
     selected thread ID.
   - Copy the **full thread UUID** from `/codex conversations` for `--resume`, `--fork`, or
     `conversations show / release / clean / delete`. Only plugin-tracked threads are accepted.
+    To bring an existing non-archived Codex thread (including a `/codex transfer` thread) under
+    plugin management, run `/codex conversations discover [--scope workspace|all] [--lines 1..100]`
+    and `/codex conversations adopt [--force] <uuid...>`.
   - Concurrent `--resume` calls targeting the same active or stalled thread are rejected safely.
-- **Releasing and interactive thread deletion:**
+- **Discovering, adopting, releasing, and interactive thread deletion:**
+  - `/codex conversations discover` (read-only, default `--scope workspace`, `--lines 20`, max `100`)
+    lists untracked non-archived Codex threads, excluding subagents and ephemeral threads and
+    flagging known local `transfer` handoffs.
+  - `/codex conversations adopt [--force] <uuid...>` verifies each full UUID is an existing,
+    non-archived, non-subagent, non-ephemeral Codex thread and binds it to the current workspace and
+    Antigravity conversation just like opening a new conversation (`--force` bypasses only remote
+    `cwd` existence/workspace matching and never overwrites already-tracked entries). Bare `--resume`
+    still picks only threads used through the plugin (pass `--resume <uuid>` for the first managed
+    turn), and original `transfer` jobs remain independent under `/codex jobs`.
   - `/codex conversations list` (default `--scope session`, falling back to `workspace`) and
     `/codex conversations clean` (either explicit `<uuid...>` or filtered by `--scope workspace|all`,
     default `workspace`, with `--older-than 7d` or `--all`) keep the thread ledger, `ledger.ack`,
@@ -278,7 +290,8 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
     silently dropped, and no confirmation state or deletions are written.
   - `/codex conversations release <uuid...>` removes tracked thread(s) from plugin management and
     purges their associated plugin jobs, logs, and unexported outputs while keeping the thread saved
-    in Codex (export first with `/codex export` if you want to keep an output).
+    in Codex (`transfer` jobs and pre-adopt standalone jobs stay untouched; export first with
+    `/codex export` if you want to keep an output).
   - Antigravity asks which threads to delete and shows the spawned subagent cascade and local job
     cleanup before submitting the selected full UUIDs. The plugin supports interactive Antigravity
     sessions. Headless mode is unsupported.
@@ -320,7 +333,7 @@ it defaults to `~/.agy-codex` (overridable via `AGY_CODEX_HOME`):
   `progress.log`, immutable `output.<nonce>.md`, `ledger.ack`, and private `transcript/` copies for
   handoffs (retained until cleared via `conversations release/delete` for tracked-thread jobs, or
   `jobs delete` for standalone jobs; atomic directory retirement uses `jobs/.purging/`).
-- `conversations.json` - tracked thread ledger.
+- `conversations.json` - tracked thread ledger (per-thread short-lived operation locks live under `locks/`).
 - `sessions/<conversationId>.json` - Antigravity `SessionStart` metadata (`0600`).
 - `config.json`, `models.json`, `state.json`, and `runtime/wait-server-<pid>-<nonce>.json`.
 

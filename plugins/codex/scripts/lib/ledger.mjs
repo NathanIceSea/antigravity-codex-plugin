@@ -13,8 +13,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isThreadId } from "./args.mjs";
 import {
-  JOB_ID_RE, jobLedgerAcknowledged, listAllJobs, purgeJobDir, readJob, sweepPurgingDirs,
-  withLock, writeJobLedgerAck,
+  JOB_ID_RE, isActive, jobBelongsToTrackedEntry, jobLedgerAcknowledged, listAllJobs, purgeJobDir, readJob,
+  sweepPurgingDirs, withAsyncLock, withLock, writeJobLedgerAck,
 } from "./jobs.mjs";
 import { dataDir, ensureDir, normalizeThreadId, readJsonStrict, writeJson } from "./paths.mjs";
 
@@ -23,6 +23,11 @@ export const OUTSIDE_MARGIN_MS = 3 * 60 * 1000;
 
 function file() { return join(dataDir(), "conversations.json"); }
 function lockFile() { return join(dataDir(), "conversations.lock"); }
+function threadLockFile(id) {
+  const tid = normalizeThreadId(id);
+  if (!isThreadId(tid)) throw new Error(`Not a thread id: ${id}`);
+  return join(dataDir(), "locks", `thread-${tid}.lock`);
+}
 
 function emptyLedger() {
   return {
@@ -111,6 +116,29 @@ function maxIso(a, b) {
 export function withLedgerLock(fn) {
   ensureDir(dataDir());
   return withLock(lockFile(), fn);
+}
+
+/**
+ * Cross-process per-thread operation lock serializing `adopt`, `release`, and `delete`
+ * on the same UUID. Lock order invariant: sorted thread lock(s) -> `conversations.lock` (never reverse).
+ */
+export async function withThreadLock(id, fn, { timeoutMs = 30000, staleMs = 60000, signal = null } = {}) {
+  return withAsyncLock(threadLockFile(id), fn, { timeoutMs, staleMs, signal });
+}
+
+/** Acquire per-thread locks in strictly ascending UUID order under one shared wait budget. */
+export async function withThreadLocks(ids, fn, { timeoutMs = 30000, staleMs = 60000, signal = null } = {}) {
+  const uniqueSorted = [...new Set(ids.map(normalizeThreadId).filter(Boolean))].sort();
+  if (!uniqueSorted.length) return fn();
+  const deadline = performance.now() + timeoutMs;
+  const acquire = (index) => {
+    if (index >= uniqueSorted.length) return fn();
+    const remaining = Math.max(1, Math.floor(deadline - performance.now()));
+    return withAsyncLock(threadLockFile(uniqueSorted[index]), () => acquire(index + 1), {
+      timeoutMs: remaining, staleMs, signal,
+    });
+  };
+  return acquire(0);
 }
 
 function mutate(fn) {
@@ -253,6 +281,21 @@ export function withSyncedLedgerLock(fn) {
   });
 }
 
+/**
+ * Execute a critical section under `conversations.lock` using ONE strict job scan for both
+ * pending `ledgerOp` replay and caller inspection. Corrupted job metadata fails closed before
+ * any ledger mutation.
+ */
+export function withStrictSyncedLedgerLock(fn, { scanJobs = () => listAllJobs({ strict: true }) } = {}) {
+  return withLedgerLock(() => {
+    const allJobs = scanJobs();
+    const data = loadStrict();
+    const opJobs = allJobs.filter((j) => j.ledgerOp);
+    if (opJobs.length || Object.keys(data.appliedOps).length) syncJobOpsUnlocked(data, opJobs);
+    return fn(data, allJobs);
+  });
+}
+
 /** Record a Codex thread created by a plugin run. */
 export function track({ id, workspace, hostSession = null, kind, preview = "", jobId = null, forkedFrom = null, at = new Date().toISOString() }) {
   const tid = normalizeThreadId(id);
@@ -312,11 +355,75 @@ export function remove(ids) {
 }
 
 /**
+ * Inside a single `conversations.lock` critical section using ONE strict job scan:
+ *   1. Scan jobs strictly first so corrupted metadata fails closed with ZERO ledger writes;
+ *   2. Replay pending job ledger ops (`track` before `touch`) from that same scan;
+ *   3. Re-check tracked status, `pendingJobPurges`, and `checkBeforeAdopt(id, data, allJobs)`;
+ *   4. Atomically insert adopted entries with zero extra persisted fields.
+ */
+export function commitAdoptedThreads(candidates, { checkBeforeAdopt = null, scanJobs = () => listAllJobs({ strict: true }) } = {}) {
+  return withLedgerLock(() => {
+    let allJobs;
+    try {
+      allJobs = scanJobs();
+    } catch (error) {
+      return { ok: false, adopted: [], alreadyTracked: [], skipped: [], errors: ["jobs: " + error.message] };
+    }
+    const data = loadStrict();
+    const opJobs = allJobs.filter((j) => j.ledgerOp);
+    if (opJobs.length || Object.keys(data.appliedOps).length) syncJobOpsUnlocked(data, opJobs);
+
+    const pendingPurgeThreads = new Set(data.pendingJobPurges.map((e) => normalizeThreadId(e.threadId)).filter(Boolean));
+    const adopted = [];
+    const alreadyTracked = [];
+    const skipped = [];
+
+    for (const cand of candidates) {
+      const tid = normalizeThreadId(cand.id);
+      if (!tid) continue;
+      if (Object.hasOwn(data.conversations, tid)) {
+        alreadyTracked.push(tid);
+        continue;
+      }
+      if (pendingPurgeThreads.has(tid)) {
+        skipped.push({ id: tid, reason: "previous release/delete job cleanup is still pending for this thread; retry shortly" });
+        continue;
+      }
+      if (checkBeforeAdopt) {
+        const reason = checkBeforeAdopt(tid, data, allJobs);
+        if (reason) {
+          skipped.push({ id: tid, reason });
+          continue;
+        }
+      }
+      const nowIso = cand.lastUsedAt || new Date().toISOString();
+      const createdAt = cand.createdAt || nowIso;
+      const entry = {
+        id: tid,
+        workspace: cand.workspace,
+        hostSession: cand.hostSession || null,
+        kind: "adopted",
+        forkedFrom: normalizeThreadId(cand.forkedFrom),
+        preview: String(cand.preview || "").replace(/\s+/g, " ").trim().slice(0, 120),
+        createdAt,
+        lastUsedAt: nowIso,
+        jobIds: [],
+      };
+      data.conversations[tid] = entry;
+      adopted.push(entry);
+    }
+
+    if (adopted.length) saveUnlocked(data);
+    return { ok: true, adopted, alreadyTracked, skipped, errors: [] };
+  });
+}
+
+/**
  * Inside a single `conversations.lock` critical section (never nesting `meta.lock`):
  *   1. Run strict job scan FIRST so any corrupted job fails closed with ZERO ledger writes;
  *   2. Replay pending job ledger ops from that scan (preserving save-op-then-ack order);
  *   3. Check preconditions (`checkBeforeRemove(data, allJobs)`);
- *   4. Atomically remove `id` from `conversations` and enqueue exact job directories
+ *   4. Atomically remove `id` from `conversations` and enqueue exact owned non-transfer job directories
  *      (`{ id, workspace, threadId }`) into `pendingJobPurges` in one save.
  */
 export function commitThreadRemoval(id, { checkBeforeRemove = null, scanJobs = () => listAllJobs({ strict: true }) } = {}) {
@@ -339,23 +446,26 @@ export function commitThreadRemoval(id, { checkBeforeRemove = null, scanJobs = (
       const reason = checkBeforeRemove(data, allJobs);
       if (reason) return { ok: false, skipped: true, reason, removed: false, queued: [], errors: [] };
     }
-    const removed = Boolean(data.conversations[tid]);
+    const entry = Object.hasOwn(data.conversations, tid) ? data.conversations[tid] : null;
+    const removed = Boolean(entry);
     if (removed) delete data.conversations[tid];
 
     const queued = [];
     if (allJobs) {
       const existingIds = new Set(data.pendingJobPurges.map((e) => e.id));
       for (const job of allJobs) {
+        if (job.kind === "transfer") continue;
         if (normalizeThreadId(job.threadId) !== tid) continue;
-        const entry = {
+        if (entry && !isActive(job) && !jobBelongsToTrackedEntry(job, entry)) continue;
+        const item = {
           id: job.id,
           workspace: job.workspace,
           threadId: tid,
         };
-        queued.push(entry);
-        if (!existingIds.has(entry.id)) {
-          existingIds.add(entry.id);
-          data.pendingJobPurges.push(entry);
+        queued.push(item);
+        if (!existingIds.has(item.id)) {
+          existingIds.add(item.id);
+          data.pendingJobPurges.push(item);
         }
       }
     }
@@ -486,7 +596,7 @@ export function annotate(entries, codexList, { queriedAt = null, verifiedMissing
       missing,
       title: t?.name || t?.preview || c.preview || "",
       model: t?.model || null,
-      archived: Boolean(t?.archived),
+      archived: t?.archived === true,
       parentThreadId: normalizeThreadId(t?.parentThreadId),
       forkedFromId: normalizeThreadId(t?.forkedFromId || c.forkedFrom),
       lastActiveAt,

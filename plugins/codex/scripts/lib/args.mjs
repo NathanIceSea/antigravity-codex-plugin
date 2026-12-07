@@ -48,7 +48,7 @@ export const SPECS = {
   models: { bool: ["refresh"], value: [], positionals: 0 },
   model: { bool: [], value: ["effort"], positionals: Infinity },
   setup: { bool: ["probe", "doctor"], value: [], positionals: 0 },
-  conversations: { bool: ["all"], value: ["scope", "session", "older-than"], positionals: Infinity },
+  conversations: { bool: ["all", "force"], value: ["scope", "session", "older-than", "lines"], positionals: Infinity },
   jobs: { bool: ["all"], value: ["scope", "older-than"], positionals: Infinity },
   "new-input": { bool: [], value: [], positionals: 0 },
   help: { bool: [], value: [], positionals: Infinity },
