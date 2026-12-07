@@ -86,7 +86,7 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
 | `plugins/codex/plugin.json` | Antigravity plugin manifest (`name: "agy-codex"`, starter prompts, logo). |
 | `plugins/codex/mcp_config.json` | Declares the host stdio MCP server (`timeoutSeconds: -1`, `AGY_CODEX_DATA_DIR`, `AGY_CODEX_PLUGIN_ROOT`). |
 | `plugins/codex/hooks.json` | Registers the silent `SessionStart` hook (`agy-codex-session-context`). |
-| `plugins/codex/skills/codex/SKILL.md` | Single cohesive `/codex` skill (command matrix, execution protocol, guardrails) plus `references/access-levels.md` and `references/prompting.md`. |
+| `plugins/codex/skills/codex/SKILL.md` | Concise `/codex` skill (delegation, execution protocol, mode rules, guardrails) with progressive-disclosure `references/{access-levels,prompting,cleanup}.md`. |
 | `plugins/codex/bin/agy-codex-wait(.cmd)` | Narrow-prefix shell shim invoking `scripts/wait-client.mjs` for Background Tasks. |
 | `plugins/codex/scripts/mcp-server.mjs` | Stdio MCP `2025-06-18` server, strict JSON Schema argument validation, request cancellation (`AbortController`), WaitServer & ControlPlane host. |
 | `plugins/codex/scripts/job-worker.mjs` | Per-job worker entrypoint; handles `--attached` stdin-EOF parent binding, progress streaming, and failure fallback. |
