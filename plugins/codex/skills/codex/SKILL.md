@@ -39,12 +39,12 @@ own judgment.
      `codex_wait(jobId, cancelOnAbort=true)`.
    - **Detached (`--detach`)**: Pass `detach: true`, report `jobId` with management commands, and
      stop.
-3. **Consume output**: Inspect the receipt, then read with `codex_result` (`full`, `summary`, or
-   `slice`) or save directly with `codex_export_result` for large or save-first outputs without
-   loading them into context.
-4. **Admin commands**: Call `codex_status`, `codex_cancel`, `codex_conversations`, `codex_jobs`,
-   `codex_models`, `codex_model`, and `codex_setup` directly according to their MCP tool schemas,
-   passing `conversationId` and `workspace` where accepted.
+3. **Consume output**: Inspect the receipt, then read with `codex_result` (`summary` default,
+   `info`, or `content` with `startLine`/`maxLines` or `all: true`) or save directly with
+   `codex_export_result` for large or save-first outputs without loading them into context.
+4. **Admin commands**: Call `codex_status`, `codex_cancel`, `codex_threads`, `codex_conversations`,
+   `codex_jobs`, `codex_models`, `codex_model`, and `codex_setup` directly according to their MCP
+   tool schemas, passing `conversationId` and `workspace` where accepted.
 
 ## Mode-Specific Rules
 
@@ -70,11 +70,12 @@ own judgment.
 - **Continuity**: Bare `resume: true` continues this Antigravity conversation's latest tracked
   thread (never handoffs); explicit `resume`, `fork`, and tracked thread operations take full
   36-char UUIDs from `codex_conversations(action="list")`.
-- **Adopting external threads**: Use `codex_conversations(action="discover")` to find untracked
-  non-archived Codex threads and `action="adopt"` only with user-chosen UUIDs (`force: true` only
-  when the user asks to bind another or missing directory). Inform the user that adopted threads
-  enter cleanup previews, original `transfer` jobs remain standalone, and the first managed turn
-  uses `--resume <uuid>`.
+- **Direct Codex threads (`codex_threads`)**: Use `codex_threads(action="discover")` to find
+  untracked non-archived Codex threads, `action="history"` to read any Codex thread's turn
+  structure (`info`), excerpts (`summary`), or verbatim turns (`content`, or save to `destPath`),
+  and `action="adopt"` only with user-chosen UUIDs (`force: true` only when the user asks to bind
+  another or missing directory). Inform the user that adopted threads enter cleanup previews,
+  original `transfer` jobs remain standalone, and the first managed turn uses `--resume <uuid>`.
 - **Stalled jobs**: Ask the user to verify the worker process before calling
   `codex_cancel(jobId, force=true)`.
 - **Release & deletion**: Suggest exporting valued outputs before `release` (purges local plugin

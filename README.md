@@ -29,9 +29,10 @@ Three core concepts control every run:
 - **Workspace:** the root directory Codex operates in. Inside a Git repository, this is the
   repository root; outside Git, it is the current working directory.
 - **Decoupled result viewing:** when a job finishes, Antigravity receives only a short
-  **completion receipt** first. You (or Antigravity) can then load the full answer, a summary, or a
-  line slice into chat, or save the verbatim Markdown straight to a file so you can review a long
-  plan or code review before spending main-agent context.
+  **completion receipt** first. You (or Antigravity) can then read receipt metadata (`info`), a
+  preview (`summary`), a line slice or the full answer (`content`), or save the verbatim Markdown
+  straight to a file so you can review a long plan or code review before spending main-agent
+  context.
 
 Everything Codex reads is sent to OpenAI: prompts, code, diffs, and (for `/codex transfer`) a
 private copy of the current Antigravity session transcript. Do not send material you cannot share
@@ -151,7 +152,8 @@ A review without focus can omit `--prompt`.
 | `/codex transfer` | Hand current work + transcript copy over to `codex resume <id>` | `read` first turn (locked) |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | Inspect/filter jobs, read output into chat, export to a file, or stop jobs | - |
 | `/codex jobs` | Preview (`clean`) or delete (`delete`) terminal standalone jobs (`transfer` and pre-thread failures/cancellations) | - |
-| `/codex conversations` | List, inspect, discover (`discover`), adopt (`adopt`), release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - |
+| `/codex conversations` | List, inspect, release, preview cleanup (`clean`), or delete plugin-tracked Codex threads | - |
+| `/codex threads` | Directly inspect Codex threads: discover untracked threads (`discover`), adopt (`adopt`), or read any thread's history (`history`) | - |
 | `/codex models` `/codex model` | List live account models & reasoning efforts; view or set plugin default | - |
 | `/codex setup` | Health check (`--probe` read-only sandbox check, `--doctor` for `codex doctor`) | - |
 
@@ -169,8 +171,8 @@ A review without focus can omit `--prompt`.
 | `--native-review` | Use Codex's native `review/start` on a fresh review with a standard target (no focus text, explicit `--effort`, `--resume`, or `--fork`). |
 | `--web-search <live\|cached\|disabled>` | Override Codex's native web search mode for this run. |
 | `--source <transcript.jsonl>` | Explicit Antigravity transcript path for `/codex transfer`. |
-| `--save-to <path>` / `--overwrite` | Save job output to a file (`result` refuses to overwrite existing files unless `--overwrite` is given). |
-| `--force` | With `/codex cancel <job-id> --force`, close one verified stalled job locally (cannot combine with `--all`); with `/codex conversations adopt --force <uuid...>`, bind threads from another or missing directory to the current workspace. |
+| `--save-to <path>` / `--overwrite` | Save job output (`result`) or thread history (`threads history`) to a file (refuses to overwrite existing files unless `--overwrite` is given). |
+| `--force` | With `/codex cancel <job-id> --force`, close one verified stalled job locally (cannot combine with `--all`); with `/codex threads adopt --force <uuid...>`, bind threads from another or missing directory to the current workspace. |
 
 ## Access levels
 
@@ -269,19 +271,28 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
   - Copy the **full thread UUID** from `/codex conversations` for `--resume`, `--fork`, or
     `conversations show / release / clean / delete`. Only plugin-tracked threads are accepted.
     To bring an existing non-archived Codex thread (including a `/codex transfer` thread) under
-    plugin management, run `/codex conversations discover [--scope workspace|all] [--lines 1..100]`
-    and `/codex conversations adopt [--force] <uuid...>`.
+    plugin management, run `/codex threads discover [--scope workspace|all] [--lines 1..100]`
+    and `/codex threads adopt [--force] <uuid...>`.
   - Concurrent `--resume` calls targeting the same active or stalled thread are rejected safely.
-- **Discovering, adopting, releasing, and interactive thread deletion:**
-  - `/codex conversations discover` (read-only, default `--scope workspace`, `--lines 20`, max `100`)
+- **Direct Codex threads (`/codex threads`):**
+  - `/codex threads discover` (read-only, default `--scope workspace`, `--lines 20`, max `100`)
     lists untracked non-archived Codex threads, excluding subagents and ephemeral threads and
     flagging known local `transfer` handoffs.
-  - `/codex conversations adopt [--force] <uuid...>` verifies each full UUID is an existing,
+  - `/codex threads adopt [--force] <uuid...>` verifies each full UUID is an existing,
     non-archived, non-subagent, non-ephemeral Codex thread and binds it to the current workspace and
     Antigravity conversation just like opening a new conversation (`--force` bypasses only remote
     `cwd` existence/workspace matching and never overwrites already-tracked entries). Bare `--resume`
     still picks only threads used through the plugin (pass `--resume <uuid>` for the first managed
     turn), and original `transfer` jobs remain independent under `/codex jobs`.
+  - `/codex threads history <uuid>` reads any Codex thread's turn history directly (tracked or
+    untracked, strictly read-only with zero model calls): `--mode info` returns a full turn
+    structure table (status, message/tool counts, line and byte sizes), `--mode summary` (default)
+    returns deterministic head-and-tail excerpts of selected turns (defaulting to the latest 1 turn;
+    pass `--start-turn <N>`, `--max-turns <1..100>`, or `--all`), and `--mode content` returns full
+    turn text (optionally `--include-tool-output` for command output and file diffs). Pass
+    `--save-to <path> [--overwrite]` (MCP `destPath` / `overwrite`) to export the rendered history
+    directly into the workspace or current conversation artifact directory.
+- **Tracked thread listing, release, and interactive deletion (`/codex conversations`):**
   - `/codex conversations list` (default `--scope session`, falling back to `workspace`) and
     `/codex conversations clean` (either explicit `<uuid...>` or filtered by `--scope workspace|all`,
     default `workspace`, with `--older-than 7d` or `--all`) keep the thread ledger, `ledger.ack`,
@@ -320,9 +331,11 @@ filtering by `--state <all|active|finished>`, `--category <all|thread|standalone
 and `--lines <count>`. Use `/codex status <jobId>` for live progress or its completion receipt, and
 add `--wait` on a specific job.
 
-Use `/codex result <jobId>` to read the answer or `/codex export <jobId> <path>` to save it.
-In the standalone CLI the export form is `result <jobId> --save-to <path>`. The receipt
-omits answer excerpts so export can be used without loading the answer into context.
+Use `/codex result <jobId>` to inspect or read the answer: `--mode info` returns receipt metadata
+only, `--mode summary` (default) returns the receipt plus a 20-line preview, and `--mode content`
+reads a line window (`--start-line 1 --max-lines 200` by default) or the full verbatim output
+(`--all`). Use `/codex export <jobId> <path>` (standalone CLI: `result <jobId> --save-to <path>`)
+to save the full verbatim answer directly to disk without loading it into main-agent context.
 
 ## Local data
 
@@ -350,7 +363,7 @@ CODEX_SMOKE=1 npm run smoke
 # Add workspace-write rescue edit and live git-commit approval-guard probe
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 npm run smoke
 
-# Add full protocol coverage (structured review outputSchema, --native-review, --fork + release, transfer + jobs, live cancel)
+# Add full protocol coverage (structured review outputSchema, --native-review, --fork + release, transfer + threads history/adopt + jobs, live cancel)
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 CODEX_SMOKE_FULL=1 npm run smoke
 ```
 

@@ -17,7 +17,7 @@ import { failQueuedJob } from "./lib/jobs.mjs";
 import {
   RUN_KINDS, UserError, cancelCommand, conversationsCommand, exportJobResult,
   getJobResult, jobsCommand, modelCommand, modelsCommand, prepareRun,
-  setupCommand, spawnDetachedWorker, statusCommand,
+  setupCommand, spawnDetachedWorker, statusCommand, threadsCommand,
 } from "./lib/service.mjs";
 import { WaitServer } from "./lib/wait-server.mjs";
 
@@ -75,16 +75,17 @@ const TOOLS = [
   {
     name: "codex_result",
     description:
-      "Read the output of a finished Codex job into context. Decoupled from waiting so the agent can choose full output, a compact summary, or a line slice.",
+      "Read the output of a finished Codex job into context. Defaults to mode='summary' (receipt + 20-line preview); use mode='info' for receipt metadata only, or mode='content' (startLine=1, maxLines=200, or all=true) for output text.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         jobId: { type: "string", description: "Explicit job ID." },
         workspace: { type: "string", description: "Optional workspace path." },
-        mode: { type: "string", enum: ["full", "summary", "slice"], description: "Retrieval mode (default: full)." },
-        startLine: { type: "integer", minimum: 1, description: "1-based start line when mode='slice'." },
-        maxLines: { type: "integer", minimum: 1, maximum: 2000, description: "Max lines to return when mode='slice' (default 200)." },
+        mode: { type: "string", enum: ["info", "summary", "content"], description: "Retrieval mode: info (receipt metadata only), summary (default: receipt + 20-line preview), or content (line-ranged or full output)." },
+        startLine: { type: "integer", minimum: 1, description: "1-based start line when mode='content' (default 1; mutually exclusive with all)." },
+        maxLines: { type: "integer", minimum: 1, maximum: 2000, description: "Max lines to return when mode='content' (default 200; mutually exclusive with all)." },
+        all: { type: "boolean", description: "Return all output lines when mode='content' (default false; mutually exclusive with startLine and maxLines)." },
       },
       required: ["jobId"],
     },
@@ -141,22 +142,46 @@ const TOOLS = [
   },
   {
     name: "codex_conversations",
-    description: "List, inspect, discover untracked non-archived Codex threads (action=discover), adopt them into plugin tracking (action=adopt), release, preview cleanup (action=clean), or delete (action=delete) plugin-tracked Codex threads. Both release and delete remove associated plugin jobs, logs, and unexported outputs (transfer jobs remain standalone; export first with codex_export_result if needed); release keeps the Codex thread, while action=delete deletes it in Codex after user confirmation.",
+    description: "List, inspect, release, preview cleanup (action=clean), or delete (action=delete) plugin-tracked Codex threads. Both release and delete remove associated plugin jobs, logs, and unexported outputs (transfer jobs remain standalone; export first with codex_export_result if needed); release keeps the Codex thread, while action=delete deletes it in Codex after user confirmation.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        action: { type: "string", enum: ["list", "show", "discover", "adopt", "release", "clean", "delete"], description: "Operation (default: list)." },
-        scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session), workspace|all for discover and clean without ids (default workspace)." },
+        action: { type: "string", enum: ["list", "show", "release", "clean", "delete"], description: "Operation (default: list)." },
+        scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session), workspace|all for clean without ids (default workspace)." },
         workspace: { type: "string", description: "Workspace path." },
-        conversationId: { type: "string", description: "Current Antigravity conversation ID (used for list default session scope and adopt host binding)." },
+        conversationId: { type: "string", description: "Current Antigravity conversation ID (used for list default session scope)." },
         session: { type: "string", description: "Specific Antigravity conversation ID to filter by (list only)." },
-        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, adopt, release, clean (explicit preview), or delete." },
+        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, release, clean (explicit preview), or delete." },
         olderThan: { type: "string", description: "Minimum inactivity duration for action=clean without ids, e.g. '7d', '24h', '2w' (default '7d'; mutually exclusive with all)." },
         all: { type: "boolean", description: "Select all tracked threads in scope regardless of age for action=clean without ids (mutually exclusive with olderThan)." },
-        lines: { type: "integer", minimum: 1, maximum: 100, description: "Maximum discoverable threads to return for action=discover (default 20, max 100)." },
-        force: { type: "boolean", description: "For action=adopt only: bind threads from another or missing directory to the current workspace." },
       },
+    },
+  },
+  {
+    name: "codex_threads",
+    description: "Inspect and onboard Codex threads directly from the local Codex store: discover untracked non-archived threads (action=discover), adopt them into plugin tracking (action=adopt), or read any Codex thread's turn history without model calls (action=history).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        action: { type: "string", enum: ["discover", "adopt", "history"], description: "Operation: discover, adopt, or history." },
+        workspace: { type: "string", description: "Workspace path." },
+        conversationId: { type: "string", description: "Current Antigravity conversation ID (host binding for adopt, artifact export root for history destPath)." },
+        scope: { type: "string", enum: ["workspace", "all"], description: "For action=discover: workspace (default) or all." },
+        lines: { type: "integer", minimum: 1, maximum: 100, description: "For action=discover: max threads to return (default 20, max 100)." },
+        ids: { type: "array", items: { type: "string" }, description: "For action=adopt: 1..100 full 36-char Codex thread UUIDs." },
+        force: { type: "boolean", description: "For action=adopt: bind threads from another or missing directory to the current workspace (default false)." },
+        threadId: { type: "string", description: "For action=history: single full 36-char Codex thread UUID (tracked or untracked)." },
+        mode: { type: "string", enum: ["info", "summary", "content"], description: "For action=history: info (all-turn structural table), summary (default: head/tail excerpts + tools), or content (full dialogue)." },
+        startTurn: { type: "integer", minimum: 1, description: "For action=history (mode=summary|content): 1-based start turn; omitted selects the latest maxTurns tail window (mutually exclusive with all)." },
+        maxTurns: { type: "integer", minimum: 1, maximum: 100, description: "For action=history (mode=summary|content): max turns to return (default 1; mutually exclusive with all)." },
+        all: { type: "boolean", description: "For action=history (mode=summary|content): include all turns (default false; mutually exclusive with startTurn and maxTurns)." },
+        includeToolOutput: { type: "boolean", description: "For action=history (mode=content only): expand command stdout and file diffs (default false)." },
+        destPath: { type: "string", description: "For action=history: export rendered Markdown directly to a workspace or artifact file without loading body into context." },
+        overwrite: { type: "boolean", description: "For action=history with destPath: replace an existing regular file (default false)." },
+      },
+      required: ["action"],
     },
   },
   {
@@ -514,17 +539,29 @@ export class CodexMcpServer {
       const res = await getJobResult({
         cwd: args.workspace || null,
         id: args.jobId || null,
-        mode: args.mode || "full",
-        startLine: args.startLine || 1,
-        maxLines: args.maxLines || 200,
+        mode: args.mode,
+        startLine: args.startLine,
+        maxLines: args.maxLines,
+        all: args.all,
       });
+      if (res.ready && res.mode === "info") {
+        return textResult(res.text, {
+          ...res.data,
+          mode: "info",
+          ready: true,
+          totalLines: res.totalLines,
+          totalBytes: res.totalBytes,
+          range: null,
+        });
+      }
       return textResult(res.text, {
         jobId: res.job?.id,
+        mode: res.mode,
         status: res.job?.status,
         ready: res.ready,
         totalLines: res.totalLines,
         totalBytes: res.totalBytes,
-        range: res.range,
+        range: res.range ?? null,
       });
     }
 
@@ -579,13 +616,38 @@ export class CodexMcpServer {
         ids: args.ids,
         olderThan: args.olderThan,
         all: args.all,
-        lines: args.lines,
-        force: args.force,
       }, { controlPlane: this.controlPlane, signal });
-      if (["delete", "release", "adopt"].includes(action)) this.deletionBatches.add(batch);
+      if (["delete", "release"].includes(action)) this.deletionBatches.add(batch);
       try {
         const { text, ...data } = await batch;
-        return textResult(text, ["clean", "delete", "release", "discover", "adopt"].includes(action) ? data : undefined);
+        return textResult(text, ["clean", "delete", "release"].includes(action) ? data : undefined);
+      } finally {
+        this.deletionBatches.delete(batch);
+      }
+    }
+
+    if (name === "codex_threads") {
+      const batch = threadsCommand({
+        cwd: args.workspace || process.cwd(),
+        action: args.action,
+        scope: args.scope,
+        lines: args.lines,
+        ids: args.ids,
+        force: args.force,
+        threadId: args.threadId,
+        mode: args.mode,
+        startTurn: args.startTurn,
+        maxTurns: args.maxTurns,
+        all: args.all,
+        includeToolOutput: args.includeToolOutput,
+        destPath: args.destPath,
+        overwrite: args.overwrite,
+        conversationId: args.conversationId || null,
+      }, { controlPlane: this.controlPlane, signal });
+      if (args.action === "adopt") this.deletionBatches.add(batch);
+      try {
+        const { text, ...data } = await batch;
+        return textResult(text, data);
       } finally {
         this.deletionBatches.delete(batch);
       }

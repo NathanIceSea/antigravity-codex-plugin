@@ -14,6 +14,7 @@ import { join, resolve as resolvePath } from "node:path";
 import { evaluateApproval } from "./access.mjs";
 import { isThreadId, MAX_TIMEOUT_SEC } from "./args.mjs";
 import { CodexRpcClient, RpcError, codexCommand } from "./codex-rpc.mjs";
+import { selectWindow } from "./history.mjs";
 import { cacheIsFresh, modelSlug, normalizeModelEntry, readModelCache, validateModelEffort, writeModelCache } from "./models.mjs";
 import {
   IS_WIN, findOnPath, isFullyAbsolute, isRegularFile, normalizeThreadId, readState, writeState,
@@ -146,7 +147,24 @@ function parseTimestampMs(value) {
   return null;
 }
 
-function normalizeThreadRecord(t, forcedArchived = null) {
+function normalizeTurnRecord(turn) {
+  if (!turn || typeof turn !== "object" || typeof turn.id !== "string" || !turn.id) return null;
+  const rawView = typeof turn.itemsView === "string" ? turn.itemsView : null;
+  const itemsView = ["full", "summary", "notLoaded"].includes(rawView) ? rawView : "full";
+  const errMsg = turn.error?.message || (typeof turn.error === "string" ? turn.error : null);
+  return {
+    id: turn.id,
+    status: typeof turn.status === "string" ? turn.status : "unknown",
+    startedAtMs: parseTimestampMs(turn.startedAt),
+    completedAtMs: parseTimestampMs(turn.completedAt),
+    durationMs: typeof turn.durationMs === "number" && Number.isFinite(turn.durationMs) ? turn.durationMs : null,
+    error: errMsg,
+    itemsView,
+    items: Array.isArray(turn.items) ? turn.items : [],
+  };
+}
+
+function normalizeThreadRecord(t, forcedArchived = null, { includeTurns = false } = {}) {
   if (!isThreadId(t?.id)) return null;
   const id = normalizeThreadId(t.id);
   if (!id) return null;
@@ -155,7 +173,7 @@ function normalizeThreadRecord(t, forcedArchived = null) {
   const parentFromSource = t.source?.subAgent?.thread_spawn?.parent_thread_id
     || t.source?.subAgent?.threadSpawn?.parentThreadId
     || null;
-  return {
+  const out = {
     id,
     name: t.name || null,
     preview: t.preview || "",
@@ -172,6 +190,10 @@ function normalizeThreadRecord(t, forcedArchived = null) {
     updatedAtMs,
     status: t.status || null,
   };
+  if (includeTurns) {
+    out.turns = Array.isArray(t.turns) ? t.turns.map(normalizeTurnRecord).filter(Boolean) : [];
+  }
+  return out;
 }
 
 function isNotFoundThreadError(err, id) {
@@ -518,14 +540,14 @@ export class ControlPlane {
    * Read an individual thread by ID (`thread/read`), covering both active and archived
    * threads across providers. Returns `{ state: "exists" | "not_found" | "unknown", thread, error }`.
    */
-  async readThread(exe, threadId, { timeoutMs = 15000, signal } = {}) {
+  async readThread(exe, threadId, { includeTurns = false, timeoutMs = 15000, signal } = {}) {
     const tid = normalizeThreadId(threadId);
     if (!tid) return { state: "unknown", thread: null, error: "invalid thread id" };
     try {
       return await this._withClient(exe, async (c) => {
-        const res = await c.request("thread/read", { threadId: tid, includeTurns: false }, { timeoutMs, signal });
+        const res = await c.request("thread/read", { threadId: tid, includeTurns: Boolean(includeTurns) }, { timeoutMs, signal });
         const raw = res?.thread || res;
-        const norm = normalizeThreadRecord(raw);
+        const norm = normalizeThreadRecord(raw, null, { includeTurns: Boolean(includeTurns) });
         if (norm?.id !== tid) return { state: "unknown", thread: null, error: "thread/read returned an unrecognized payload" };
         return { state: "exists", thread: norm, error: null };
       }, signal);
@@ -535,6 +557,322 @@ export class ControlPlane {
       }
       return { state: "unknown", thread: null, error: e.message };
     }
+  }
+
+  /**
+   * Paginate `thread/turns/list` to completion with strict turn validation, deduplication,
+   * optional per-page filtering/reduction, per-RPC timeout, and duplicate cursor detection.
+   * Returns `{ ok, unsupported, turns, error }`.
+   */
+  async listThreadTurns(
+    exe,
+    threadId,
+    {
+      itemsView = "notLoaded",
+      sortDirection = "asc",
+      limit = 100,
+      filterIds = null,
+      transformTurn = null,
+      timeoutMs = 20000,
+      signal,
+    } = {},
+  ) {
+    const tid = normalizeThreadId(threadId);
+    if (!tid) return { ok: false, unsupported: false, turns: [], error: "invalid thread id" };
+    try {
+      ensureRequestActive(signal);
+      return await this._withClient(exe, async (c) => {
+        const turns = [];
+        const seenIds = new Set();
+        const seenCursors = new Set();
+        let cursor = null;
+        let seenIndex = 0;
+        for (;;) {
+          ensureRequestActive(signal);
+          const params = { threadId: tid, itemsView, sortDirection, limit };
+          if (cursor !== null) params.cursor = cursor;
+          let res;
+          try {
+            res = await c.request("thread/turns/list", params, { timeoutMs, signal });
+          } catch (err) {
+            if (cursor === null && err instanceof RpcError && (err.code === -32601 || err.code === -32602)) {
+              return { ok: false, unsupported: true, turns: [], error: err.message };
+            }
+            if (isNotFoundThreadError(err, tid)) {
+              return { ok: false, notFound: true, unsupported: false, turns: [], error: err.message };
+            }
+            throw err;
+          }
+          if (!res || !Array.isArray(res.data)) {
+            return { ok: false, unsupported: false, turns: [], error: "thread/turns/list returned an unrecognized payload" };
+          }
+          for (const rawTurn of res.data) {
+            const norm = normalizeTurnRecord(rawTurn);
+            if (!norm) {
+              return { ok: false, unsupported: false, turns: [], error: "thread/turns/list returned an invalid turn record" };
+            }
+            if (seenIds.has(norm.id)) continue;
+            seenIds.add(norm.id);
+            const idx = seenIndex++;
+            if (filterIds && !filterIds.has(norm.id)) continue;
+            turns.push(transformTurn ? transformTurn(norm, idx) : norm);
+          }
+          if (res.nextCursor === null || res.nextCursor === undefined) {
+            break;
+          }
+          if (filterIds && turns.length >= filterIds.size) {
+            break;
+          }
+          if (typeof res.nextCursor !== "string" || !res.nextCursor || seenCursors.has(res.nextCursor)) {
+            return { ok: false, unsupported: false, turns: [], error: "thread/turns/list returned an invalid or duplicate nextCursor" };
+          }
+          seenCursors.add(res.nextCursor);
+          cursor = res.nextCursor;
+        }
+        return { ok: true, unsupported: false, turns, error: null };
+      }, signal);
+    } catch (e) {
+      if (e?.code === "ABORT_ERR") throw e;
+      return { ok: false, unsupported: false, turns: [], error: e.message };
+    }
+  }
+
+  /**
+   * Paginate `thread/items/list` for a single `turnId` to completion with envelope validation,
+   * turn ownership verification, item deduplication, per-RPC timeout, and duplicate cursor detection.
+   * Returns `{ ok, unsupported, items, outputDeferredCount, error }`.
+   */
+  async listTurnItems(
+    exe,
+    threadId,
+    turnId,
+    {
+      sortDirection = "asc",
+      limit = 200,
+      timeoutMs = 20000,
+      signal,
+    } = {},
+  ) {
+    const tid = normalizeThreadId(threadId);
+    if (!tid || !turnId) {
+      return { ok: false, unsupported: false, items: [], outputDeferredCount: 0, error: "invalid thread or turn id" };
+    }
+    try {
+      ensureRequestActive(signal);
+      return await this._withClient(exe, async (c) => {
+        const items = [];
+        const seenItemIds = new Set();
+        let outputDeferredCount = 0;
+        const seenCursors = new Set();
+        let cursor = null;
+        for (;;) {
+          ensureRequestActive(signal);
+          const params = { threadId: tid, turnId, sortDirection, limit };
+          if (cursor !== null) params.cursor = cursor;
+          let res;
+          try {
+            res = await c.request("thread/items/list", params, { timeoutMs, signal });
+          } catch (err) {
+            if (cursor === null && err instanceof RpcError && (err.code === -32601 || err.code === -32602)) {
+              return { ok: false, unsupported: true, items: [], outputDeferredCount: 0, error: err.message };
+            }
+            throw err;
+          }
+          if (!res || !Array.isArray(res.data)) {
+            return { ok: false, unsupported: false, items: [], outputDeferredCount: 0, error: "thread/items/list returned an unrecognized payload" };
+          }
+          for (const entry of res.data) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+              return { ok: false, unsupported: false, items: [], outputDeferredCount: 0, error: "thread/items/list returned an invalid item entry" };
+            }
+            if (entry.turnId !== undefined && entry.turnId !== null && String(entry.turnId) !== String(turnId)) {
+              return { ok: false, unsupported: false, items: [], outputDeferredCount: 0, error: `thread/items/list returned an item belonging to turn ${entry.turnId} instead of ${turnId}` };
+            }
+            const item = Object.hasOwn(entry, "item") ? entry.item : entry;
+            if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.type !== "string" || !item.type) {
+              return { ok: false, unsupported: false, items: [], outputDeferredCount: 0, error: "thread/items/list returned a malformed item payload" };
+            }
+            if (typeof item.id === "string" && item.id) {
+              if (seenItemIds.has(item.id)) continue;
+              seenItemIds.add(item.id);
+            }
+            items.push(item);
+            if (entry.outputDeferred) outputDeferredCount++;
+          }
+          if (res.nextCursor === null || res.nextCursor === undefined) {
+            break;
+          }
+          if (typeof res.nextCursor !== "string" || !res.nextCursor || seenCursors.has(res.nextCursor)) {
+            return { ok: false, unsupported: false, items: [], outputDeferredCount: 0, error: "thread/items/list returned an invalid or duplicate nextCursor" };
+          }
+          seenCursors.add(res.nextCursor);
+          cursor = res.nextCursor;
+        }
+        return { ok: true, unsupported: false, items, outputDeferredCount, error: null };
+      }, signal);
+    } catch (e) {
+      if (e?.code === "ABORT_ERR") throw e;
+      return { ok: false, unsupported: false, items: [], outputDeferredCount: 0, error: e.message };
+    }
+  }
+
+  /**
+   * Read thread metadata and selected turn history using Codex 0.173+ paginated
+   * `thread/turns/list` + `thread/items/list`, hydrating ONLY requested turns.
+   * Falls back to `thread/read(includeTurns: true)` ONLY when paginated methods
+   * return `-32601`/`-32602`.
+   */
+  async readThreadHistory(
+    exe,
+    threadId,
+    {
+      mode = "summary",
+      startTurn = null,
+      maxTurns = 1,
+      all = false,
+      transformInfoTurn = null,
+      timeoutMs = 20000,
+      signal,
+    } = {},
+  ) {
+    const tid = normalizeThreadId(threadId);
+    if (!tid) return { state: "unknown", thread: null, turns: [], totalTurns: 0, error: "invalid thread id" };
+    const needAllItems = mode === "info" || all === true;
+
+    const metaRes = await this.readThread(exe, tid, { includeTurns: false, timeoutMs: Math.min(15000, timeoutMs), signal });
+    if (metaRes.state !== "exists") {
+      return { state: metaRes.state, thread: null, turns: [], totalTurns: 0, error: metaRes.error };
+    }
+    const thread = metaRes.thread;
+
+    const fallbackFullRead = async () => {
+      const fullRes = await this.readThread(exe, tid, { includeTurns: true, timeoutMs: Math.max(30000, timeoutMs), signal });
+      if (fullRes.state !== "exists") {
+        return { state: fullRes.state, thread: null, turns: [], totalTurns: 0, error: fullRes.error };
+      }
+      const allTurns = fullRes.thread.turns || [];
+      const totalTurns = allTurns.length;
+      const win = mode === "info"
+        ? selectWindow(totalTurns, { all: true })
+        : selectWindow(totalTurns, { start: startTurn, max: maxTurns, all, defaultFromHead: false });
+      const sliced = win.start != null && win.end != null ? allTurns.slice(win.start - 1, win.end) : [];
+      const turns = mode === "info" && transformInfoTurn
+        ? sliced.map((t, i) => transformInfoTurn(t, i))
+        : sliced;
+      return {
+        state: "exists",
+        thread: fullRes.thread,
+        turns,
+        totalTurns,
+        range: win.start != null && win.end != null ? { startTurn: win.start, endTurn: win.end } : null,
+        hasMoreBefore: win.hasMoreBefore,
+        hasMoreAfter: win.hasMoreAfter,
+        paginated: false,
+        error: null,
+      };
+    };
+
+    if (needAllItems) {
+      const fullPages = await this.listThreadTurns(exe, tid, {
+        itemsView: "full",
+        sortDirection: "asc",
+        limit: 20,
+        transformTurn: mode === "info" ? transformInfoTurn : null,
+        timeoutMs,
+        signal,
+      });
+      if (fullPages.unsupported) return fallbackFullRead();
+      if (fullPages.notFound) return { state: "not_found", thread: null, turns: [], totalTurns: 0, error: fullPages.error };
+      if (!fullPages.ok) return { state: "unknown", thread: null, turns: [], totalTurns: 0, error: fullPages.error };
+      const count = fullPages.turns.length;
+      return {
+        state: "exists",
+        thread,
+        turns: fullPages.turns,
+        totalTurns: count,
+        range: count > 0 ? { startTurn: 1, endTurn: count } : null,
+        hasMoreBefore: false,
+        hasMoreAfter: false,
+        paginated: true,
+        error: null,
+      };
+    }
+
+    // Windowed summary/content: fetch lightweight notLoaded turn index first.
+    const indexRes = await this.listThreadTurns(exe, tid, {
+      itemsView: "notLoaded",
+      sortDirection: "asc",
+      limit: 100,
+      timeoutMs,
+      signal,
+    });
+    if (indexRes.unsupported) return fallbackFullRead();
+    if (indexRes.notFound) return { state: "not_found", thread: null, turns: [], totalTurns: 0, error: indexRes.error };
+    if (!indexRes.ok) return { state: "unknown", thread: null, turns: [], totalTurns: 0, error: indexRes.error };
+
+    const totalTurns = indexRes.turns.length;
+    const win = selectWindow(totalTurns, { start: startTurn, max: maxTurns, all: false, defaultFromHead: false });
+    let selectedTurns = win.start != null && win.end != null ? indexRes.turns.slice(win.start - 1, win.end) : [];
+    const range = win.start != null && win.end != null ? { startTurn: win.start, endTurn: win.end } : null;
+
+    if (!selectedTurns.length) {
+      return {
+        state: "exists",
+        thread,
+        turns: [],
+        totalTurns,
+        range,
+        hasMoreBefore: win.hasMoreBefore,
+        hasMoreAfter: win.hasMoreAfter,
+        paginated: true,
+        error: null,
+      };
+    }
+
+    // Hydrate ONLY the selected turns via thread/items/list (never re-fetching unselected turns).
+    for (const turn of selectedTurns) {
+      const itemRes = await this.listTurnItems(exe, tid, turn.id, {
+        sortDirection: "asc",
+        limit: 200,
+        timeoutMs,
+        signal,
+      });
+      if (itemRes.unsupported) {
+        const wantIds = new Set(selectedTurns.map((t) => t.id));
+        const fullFallback = await this.listThreadTurns(exe, tid, {
+          itemsView: "full",
+          sortDirection: "asc",
+          limit: 20,
+          filterIds: wantIds,
+          timeoutMs,
+          signal,
+        });
+        if (fullFallback.unsupported) return fallbackFullRead();
+        if (!fullFallback.ok) {
+          return { state: "unknown", thread: null, turns: [], totalTurns: 0, error: fullFallback.error };
+        }
+        const byId = new Map(fullFallback.turns.map((t) => [t.id, t]));
+        selectedTurns = selectedTurns.map((t) => byId.get(t.id) || t);
+        break;
+      }
+      if (!itemRes.ok) {
+        return { state: "unknown", thread: null, turns: [], totalTurns: 0, error: itemRes.error };
+      }
+      turn.items = itemRes.items;
+      turn.itemsView = itemRes.outputDeferredCount === 0 ? "full" : "summary";
+    }
+
+    return {
+      state: "exists",
+      thread,
+      turns: selectedTurns,
+      totalTurns,
+      range,
+      hasMoreBefore: win.hasMoreBefore,
+      hasMoreAfter: win.hasMoreAfter,
+      paginated: true,
+      error: null,
+    };
   }
 
   async deleteThread(exe, threadId, { timeoutMs = 20000, signal, beforeDispatch } = {}) {

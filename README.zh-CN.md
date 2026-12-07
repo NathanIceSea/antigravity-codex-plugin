@@ -14,7 +14,7 @@
 
 - **权限级别（`read` / `write` / `auto`）**：决定 Codex 能不能改文件、能不能跑会改动东西的命令，以及是否继承外部 MCP 工具。每个任务的权限仅对当次运行临时生效，**永不修改 `~/.codex/config.toml`**，同时会在提示词开头用**会话权限说明**同步告知 Codex。
 - **工作区**：Codex 运行的根目录。在 Git 仓库内是仓库根目录；在仓库之外是当前工作目录。
-- **等待与结果分离**：任务结束时，Antigravity 先收到一份精简的**完成回执**（状态、线程 ID、字数、被拦操作和变更文件数）。之后你可以让主 Agent 把全文、摘要或指定行段读入对话，也可以直接将原样 Markdown 导出成文件，先自己审阅长方案或审查报告，避免占用主对话上下文。
+- **等待与结果分离**：任务结束时，Antigravity 先收到一份精简的**完成回执**（状态、线程 ID、字数、被拦操作和变更文件数）。之后你可以让主 Agent 按需读取结构元信息（`info`）、摘要预览（`summary`）、指定行段或全文（`content`），也可以直接将原样 Markdown 导出成文件，先自己审阅长方案或审查报告，避免占用主对话上下文。
 
 Codex 读到的一切都会发送给 OpenAI，包括提示词、代码、diff，以及 `/codex transfer` 交接时的 Antigravity 会话记录私有副本。不能交给第三方的内容，不要让它处理。
 
@@ -109,7 +109,8 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | `/codex transfer` | 将当前任务与会话记录副本交接给 `codex resume <id>` | 首轮只读，不能提升 |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | 查询/筛选任务、按需读入上下文、导出到文件或取消任务 | - |
 | `/codex jobs` | 预览（`clean`）或删除（`delete`）终态独立任务（`transfer` 交接与未建线程的失败/取消任务） | - |
-| `/codex conversations` | 查看、发现未纳管非归档线程（`discover`）、纳管（`adopt`）、释放、预览清理（`clean`）或删除插件受管线程 | - |
+| `/codex conversations` | 查看、释放、预览清理（`clean`）或删除插件受管线程 | - |
+| `/codex threads` | 直接操作 Codex 线程：发现未纳管非归档线程（`discover`）、纳管（`adopt`）或只读查看任意线程历史（`history`） | - |
 | `/codex models` `/codex model` | 查看账号实时可用模型与思考强度；查看或设置默认模型 | - |
 | `/codex setup` | 健康检查（`--probe` 零模型沙盒探针，`--doctor` 调 `codex doctor`） | - |
 
@@ -127,8 +128,8 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | `--native-review` | 仅在新线程标准目标的 `review` 上启用 Codex 原生 `review/start`（需要焦点、显式 `--effort`、`--resume` 或 `--fork` 时请用默认结构化审查）。 |
 | `--web-search <live\|cached\|disabled>` | 覆盖本次运行的 Codex 原生网页搜索模式。 |
 | `--source <transcript.jsonl>` | `/codex transfer` 时显式指定 Antigravity 会话记录路径。 |
-| `--save-to <path>` / `--overwrite` | 将任务结果保存到文件（`result` 默认不覆盖已有文件，需显式 `--overwrite`）。 |
-| `--force` | 配合 `/codex cancel <job-id> --force` 在核实 Worker 后仅本地结案单条失联任务（不能与 `--all` 同用）；配合 `/codex conversations adopt --force <uuid...>` 将其他工作区或原目录已缺失的线程绑定到当前工作区。 |
+| `--save-to <path>` / `--overwrite` | 将任务结果（`result`）或线程历史（`threads history`）保存到文件（默认不覆盖已有文件，需显式 `--overwrite`）。 |
+| `--force` | 配合 `/codex cancel <job-id> --force` 在核实 Worker 后仅本地结案单条失联任务（不能与 `--all` 同用）；配合 `/codex threads adopt --force <uuid...>` 将其他工作区或原目录已缺失的线程绑定到当前工作区。 |
 
 ## 权限级别
 
@@ -185,11 +186,13 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 - **续聊与分叉**：
   - 在 Antigravity（MCP）中，裸 `--resume` 要求已绑定当前宿主会话，且仅续接**当前对话**最近一条 Codex 线程（不会串到其他对话，也不会选到 `/codex transfer` 交接线程）；
   - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接线程并打印所选线程 ID；
-  - 续聊、分叉和线程管理（`show` / `release` / `clean` / `delete`）的显式线程 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID；如需将已有的非归档 Codex 对话（含 `/codex transfer` 线程）纳入插件管理，请先运行 `/codex conversations discover [--scope workspace|all] [--lines 1..100]` 发现，再用 `/codex conversations adopt [--force] <uuid...>` 显式纳管。
+  - 续聊、分叉和线程管理（`show` / `release` / `clean` / `delete`）的显式线程 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID；如需将已有的非归档 Codex 对话（含 `/codex transfer` 线程）纳入插件管理，请先运行 `/codex threads discover [--scope workspace|all] [--lines 1..100]` 发现，再用 `/codex threads adopt [--force] <uuid...>` 显式纳管。
   - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
-- **发现、纳管、释放与交互删除**：
-  - `/codex conversations discover`（只读，默认 `--scope workspace`、`--lines 20`，上限 `100`）只查 Codex 非归档分区，列出尚未被插件纳管的线程，自动排除子代理与 `ephemeral` 临时线程，并对本地已知的 `transfer` 交接线程做标注。
-  - `/codex conversations adopt [--force] <uuid...>` 核实每条完整 UUID 属于 Codex 中存在、非归档、非子代理、非临时的线程，并以与新开对话相同的方式绑定到当前工作区与当前 Antigravity 会话（`--force` 仅跳过远端 `cwd` 存在性与工作区一致检查，不覆盖已纳管条目）。裸 `--resume` 仍只选通过插件聊过的线程（首次续聊需传 `--resume <uuid>`）；原 `transfer` 任务及迁移稿副本始终保持独立，归 `/codex jobs` 管理。
+- **直接操作 Codex 线程（`/codex threads`）**：
+  - `/codex threads discover`（只读，默认 `--scope workspace`、`--lines 20`，上限 `100`）只查 Codex 非归档分区，列出尚未被插件纳管的线程，自动排除子代理与 `ephemeral` 临时线程，并对本地已知的 `transfer` 交接线程做标注。
+  - `/codex threads adopt [--force] <uuid...>` 核实每条完整 UUID 属于 Codex 中存在、非归档、非子代理、非临时的线程，并以与新开对话相同的方式绑定到当前工作区与当前 Antigravity 会话（`--force` 仅跳过远端 `cwd` 存在性与工作区一致检查，不覆盖已纳管条目）。裸 `--resume` 仍只选通过插件聊过的线程（首次续聊需传 `--resume <uuid>`）；原 `transfer` 任务及迁移稿副本始终保持独立，归 `/codex jobs` 管理。
+  - `/codex threads history <uuid>` 可只读查看任意 Codex 线程（无论是否已纳管）的历史回合，不消耗模型调用且不写台账：`--mode info` 输出全部回合的结构表（状态、消息与工具计数、行数与字节数），`--mode summary`（默认）输出所选回合的确定性首尾摘要（默认最近 1 轮，支持 `--start-turn <N>`、`--max-turns <1..100>` 或 `--all`），`--mode content` 输出完整回合正文（可加 `--include-tool-output` 展开命令输出与文件 diff）。传入 `--save-to <path> [--overwrite]`（MCP 为 `destPath` / `overwrite`）可直接导出到当前工作区或当前会话产物目录。
+- **受管线程列表、释放与交互删除（`/codex conversations`）**：
   - `/codex conversations list`（默认 `--scope session`，无宿主会话回退 `workspace`）和 `/codex conversations clean`（支持按显式 `<uuid...>` 预览，或按 `--scope workspace|all`（默认 `workspace`）配合 `--older-than 7d` / `--all` 筛选预览）对线程台账、`ledger.ack` 与任务清理队列严格只读（活跃任务存活状态仍可按需对账 `meta.json`）：在 Codex 端已缺失的受管线程会标为 `[missing in Codex]`，不自动删台账或清理任务，也不写确认状态。
   - `/codex conversations release <uuid...>` 将线程移出插件管理，并级联清除其关联的插件任务、日志与未导出结果（Codex 端对话仍完整保留，`transfer` 独立任务与纳管前历史孤儿不受影响；如需留存某次输出请先用 `/codex export` 导出）。
   - 删除时，Antigravity 会列明子代理级联影响及本地任务清理范围并让用户选择，再提交确认过的完整 UUID。插件工作流面向交互式 Antigravity 会话，不支持无头模式。
@@ -203,8 +206,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 
 不传 `jobId` 时，`/codex status` 按最后更新时间倒序列出近期任务，支持 `--state <all|active|finished>`、`--category <all|thread|standalone>`、`--thread-id <uuid>`（默认 `--scope all`，与 `--category standalone` 互斥）、`--scope <workspace|all>`（默认 `workspace`）和 `--lines <数量>`。传入具体 `jobId` 时返回实时进度或完成回执，单任务可加 `--wait`。
 
-用 `/codex result <jobId>` 读取回答，或用 `/codex export <jobId> <path>` 直接导出。
-独立 CLI 的导出形式为 `result <jobId> --save-to <path>`。回执不含回答摘录，直接导出时正文无需进入主代理上下文。
+用 `/codex result <jobId>` 查看任务元信息或正文：`--mode info` 仅返回回执元信息，`--mode summary`（默认）返回回执加前 20 行预览，`--mode content` 按行段（默认 `--start-line 1 --max-lines 200`）或全文（`--all`）读取。用 `/codex export <jobId> <path>`（独立 CLI 为 `result <jobId> --save-to <path>`）可将完整原文直接保存到磁盘，避免正文进入主代理上下文。
 
 ## 本地数据
 
@@ -228,7 +230,7 @@ CODEX_SMOKE=1 npm run smoke
 # 写入档：附加工作区改文件与真实 git commit 审批拦截探针
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 npm run smoke
 
-# 全协议档：附加结构化 review（真实 outputSchema）、--native-review、--fork + release、transfer + jobs 与实时中断取消
+# 全协议档：附加结构化 review（真实 outputSchema）、--native-review、--fork + release、transfer + threads history/adopt + jobs 与实时中断取消
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 CODEX_SMOKE_FULL=1 npm run smoke
 ```
 

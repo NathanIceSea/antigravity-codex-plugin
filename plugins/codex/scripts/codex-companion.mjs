@@ -9,7 +9,7 @@ import { ControlPlane } from "./lib/codex-runtime.mjs";
 import {
   RUN_KINDS, UserError, cancelCommand, conversationsCommand, executeJob,
   exportJobResult, getJobResult, jobsCommand, modelCommand, modelsCommand,
-  prepareRun, setupCommand, spawnDetachedWorker, statusCommand,
+  prepareRun, setupCommand, spawnDetachedWorker, statusCommand, threadsCommand,
 } from "./lib/service.mjs";
 
 const out = (s = "") => process.stdout.write(s.endsWith("\n") ? s : s + "\n");
@@ -49,18 +49,22 @@ function printHelp() {
     "agy-codex companion CLI",
     "",
     "Run commands:   ask | plan | research | review | adversarial-review | rescue | transfer",
-    "Job commands:   status [jobId] | result <jobId> [--mode <full|summary|slice> --start-line <n> --max-lines <n>]",
+    "Job commands:   status [jobId] | result <jobId> [--mode <info|summary|content>] [--start-line <n> --max-lines <n>|--all]",
     "                result <jobId> --save-to <path> [--overwrite] | cancel [jobId|--all|--force]",
     "                jobs <clean|delete>",
     "Status list:    --scope <workspace|all> --state <all|active|finished>",
     "                --category <all|thread|standalone> --thread-id <uuid> --lines <count>",
     "Single status:  --wait [--max-wait-sec <seconds>]",
-    "Threads:        conversations [list|show <uuid>|discover|adopt <uuid...>|release <uuid...>|clean|delete <uuid...>]",
-    "                (list: --scope <session|workspace|all> [--session <id>];",
-    "                 discover: [--scope <workspace|all>] [--lines <1..100>];",
-    "                 adopt: [--force] <uuid...>;",
+    "Conversations:  conversations [list|show <uuid>|release <uuid...>|clean|delete <uuid...>]",
+    "                (plugin-tracked threads only;",
+    "                 list: --scope <session|workspace|all> [--session <id>];",
     "                 clean: [--scope <workspace|all>] [--older-than <dur>|--all] | <uuid...>;",
     "                 release and delete also purge associated plugin jobs and unexported outputs)",
+    "Codex threads:  threads <discover|adopt <uuid...>|history <uuid>>",
+    "                (discover: [--scope <workspace|all>] [--lines <1..100>];",
+    "                 adopt: [--force] <uuid...>;",
+    "                 history: [--mode <info|summary|content>] [--start-turn <n> --max-turns <n>|--all]",
+    "                          [--include-tool-output] [--save-to <path> [--overwrite]])",
     "Standalone:     jobs clean [--scope <workspace|all>] [--older-than <dur>|--all] | jobs clean <jobId...>",
     "                jobs delete <jobId...>",
     "Models & setup: models [--refresh] | model [slug|alias|default] [--effort <e>] | setup [--probe] [--doctor]",
@@ -129,6 +133,9 @@ async function main() {
     if (sub === "result") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
       if (flags["save-to"]) {
+        if (flags.mode !== undefined || flags["start-line"] !== undefined || flags["max-lines"] !== undefined || flags.all) {
+          throw new ArgError("--save-to exports full verbatim output and cannot be combined with --mode, --start-line, --max-lines, or --all.");
+        }
         const exp = exportJobResult({
           cwd: transport.cwd ? cwd : null,
           id: positionals[0] || null,
@@ -142,9 +149,10 @@ async function main() {
       const res = await getJobResult({
         cwd: transport.cwd ? cwd : null,
         id: positionals[0] || null,
-        mode: flags.mode || "full",
-        startLine: flags["start-line"] ? Number(flags["start-line"]) : 1,
-        maxLines: flags["max-lines"] ? Number(flags["max-lines"]) : 200,
+        mode: flags.mode,
+        startLine: flags["start-line"] === undefined ? undefined : parseSeconds(flags["start-line"], "start-line", ""),
+        maxLines: flags["max-lines"] === undefined ? undefined : parseSeconds(flags["max-lines"], "max-lines", ""),
+        all: flags.all ? true : undefined,
       });
       out(res.text);
       return res.ready && res.job?.status === "done" ? 0 : (res.ready ? 1 : 0);
@@ -174,14 +182,13 @@ async function main() {
     if (sub === "conversations") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
       const first = positionals[0];
-      const knownActions = new Set(["list", "show", "discover", "adopt", "release", "clean", "delete"]);
+      const knownActions = new Set(["list", "show", "release", "clean", "delete"]);
       if (first && !knownActions.has(first)) {
-        throw new ArgError(`Unknown conversations action "${first}". Use list, show, discover, adopt, release, clean, or delete.`);
+        throw new ArgError(`Unknown conversations action "${first}". Use list, show, release, clean, or delete.`);
       }
       const action = first || "list";
       const rawIds = first ? positionals.slice(1) : [];
       const explicitSession = flags.session ?? transport.session ?? null;
-      const lines = flags.lines === undefined ? undefined : parseSeconds(flags.lines, "lines", "");
       const res = await conversationsCommand({
         cwd,
         action,
@@ -191,8 +198,38 @@ async function main() {
         ids: rawIds.length ? rawIds : undefined,
         olderThan: flags["older-than"],
         all: flags.all ? true : undefined,
-        lines,
+      }, { controlPlane: cp });
+      out(res.text);
+      return 0;
+    }
+
+    if (sub === "threads") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      const first = positionals[0];
+      if (!first || !["discover", "adopt", "history"].includes(first)) {
+        throw new ArgError("Specify a threads action: discover, adopt, or history.");
+      }
+      const rest = positionals.slice(1);
+      if (first === "history" && rest.length > 1) {
+        throw new ArgError("Provide exactly one full thread UUID for threads history.");
+      }
+      const res = await threadsCommand({
+        cwd,
+        action: first,
+        scope: flags.scope,
+        lines: flags.lines === undefined ? undefined : parseSeconds(flags.lines, "lines", ""),
+        ids: first === "adopt" ? rest : (first === "discover" && rest.length ? rest : undefined),
         force: flags.force ? true : undefined,
+        threadId: first === "history" ? rest[0] : undefined,
+        mode: flags.mode,
+        startTurn: flags["start-turn"] === undefined ? undefined : parseSeconds(flags["start-turn"], "start-turn", ""),
+        maxTurns: flags["max-turns"] === undefined ? undefined : parseSeconds(flags["max-turns"], "max-turns", ""),
+        all: flags.all ? true : undefined,
+        includeToolOutput: flags["include-tool-output"] ? true : undefined,
+        destPath: flags["save-to"],
+        overwrite: flags.overwrite ? true : undefined,
+        session: transport.session ?? null,
+        conversationId: null,
       }, { controlPlane: cp });
       out(res.text);
       return 0;

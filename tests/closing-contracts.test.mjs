@@ -92,7 +92,7 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     assert.equal(syncJobOps(jobs), 2);
     assert.deepEqual(new Set(get(threadId).jobIds), new Set(jobs.map((job) => job.id)));
     assert.equal(syncJobOps(jobs), 0);
-    assert.equal((await getJobResult({ cwd: repo, id: jobs[0].id, mode: "slice", startLine: 300 })).range, null);
+    assert.equal((await getJobResult({ cwd: repo, id: jobs[0].id, mode: "content", startLine: 300 })).range, null);
 
     const id = reserveJobId();
     createJob(repo, { id });

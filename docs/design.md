@@ -62,7 +62,8 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
                                       |-- WaitServer (lib/wait-server.mjs)
                                       |-- ControlPlane (lazy, idle-reaped codex app-server --stdio)
                                       |     account/read, config/read, model/list, thread/list,
-                                      |     thread/read, thread/delete, windowsSandbox/readiness,
+                                      |     thread/read, thread/turns/list, thread/items/list,
+                                      |     thread/delete, windowsSandbox/readiness,
                                       |     command/exec (read-only sandbox probe)
                                       |
                                       +-- spawns per-job owner worker:
@@ -93,7 +94,8 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
 | `plugins/codex/scripts/wait-client.mjs` | Authenticated IPC NDJSON stream client; validates runtime metadata strictly from `--runtime` (or errors on multiple active servers). |
 | `plugins/codex/scripts/codex-companion.mjs` | Thin standalone CLI adapter sharing 100% of `lib/service.mjs` for terminal use, debugging, and smoke tests. |
 | `plugins/codex/scripts/session-hook.mjs` | Silent `SessionStart` recorder writing `0600` session records and returning `{}`. |
-| `plugins/codex/scripts/lib/service.mjs` | Domain service layer: `prepareRun`, `executeJob`, `getJobResult`, `exportJobResult`, `statusCommand`, `cancelCommand`, `conversationsCommand`, `jobsCommand`, `modelsCommand`, `modelCommand`, `setupCommand`. |
+| `plugins/codex/scripts/lib/service.mjs` | Domain service layer: `prepareRun`, `executeJob`, `getJobResult`, `exportJobResult`, `statusCommand`, `cancelCommand`, `threadsCommand`, `conversationsCommand`, `jobsCommand`, `modelsCommand`, `modelCommand`, `setupCommand`. |
+| `plugins/codex/scripts/lib/history.mjs` | Deterministic zero-LLM turn windowing, plugin `SESSION POLICY:` stripping, codepoint-safe head/tail excerpting, turn analysis, and `info`/`summary`/`content` Markdown rendering for `threads history`. |
 | `plugins/codex/scripts/lib/access.mjs` | Access-level config builder (`buildCodexConfig`), programmatic `ServerRequest` approval engine (`evaluateApproval`), and `SESSION POLICY` generator (`buildPolicy`). |
 | `plugins/codex/scripts/lib/codex-rpc.mjs` | JSON-RPC 2.0 stdio client for `codex app-server`, safe Windows `.cmd` shim resolution (no `cmd.exe /c`), and process-tree teardown. |
 | `plugins/codex/scripts/lib/codex-runtime.mjs` | Binary discovery, sandbox readiness, `ControlPlane`, and `runCodexTurn` (deadline, stop/interrupt separation, `-32001` overload retry, fail-closed checks). |
@@ -144,9 +146,9 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
      lock section, and triggers best-effort ledger sync.
 4. **Decoupled Consumption:**
    - `agy-codex-wait` or `codex_wait` returns only a compact **completion receipt** (~8-12 lines).
-   - The main agent chooses `codex_result` (`full`, `summary`, or sequential streaming `slice`) or
-     `codex_export_result` (symlink-safe, kernel-atomic export into the workspace or conversation
-     artifact directory).
+   - The main agent chooses `codex_result` (`summary` default, `info` metadata-only, or `content`
+     with `startLine`/`maxLines` or `all: true`) or `codex_export_result` (shared symlink-safe,
+     atomic export `writeExportFile` into the workspace or current conversation artifact directory).
 
 ## 5. Access Levels, Sandbox, and Policy Enforcement
 
@@ -309,8 +311,11 @@ queued -> cancelled | failed
   and then draining `appliedOps[opId]`. Jobs are never auto-pruned by a rolling count cap; instead,
   tracked-thread jobs stay until `conversations release`/`delete`, and terminal standalone jobs are
   removed explicitly via `codex_jobs(action="delete")`.
-- `codex_result(mode="summary"|"slice")` reads output sequentially via readline streams without
-  loading the full file; out-of-range slices return an empty string and `range: null`.
+- `codex_result` uses zero parameter-dependent defaults (`mode="summary"` default; `info` returns
+  receipt metadata only; `content` reads line windows sequentially via readline streams defaulting to
+  `startLine=1`, `maxLines=200`, or full verbatim output when `all: true`; out-of-range slices and
+  0-line outputs return empty text with `range: null`, and `startLine`/`maxLines`/`all` are rejected
+  outside `mode="content"`).
 
 ### Retry Boundaries (Explicit Exception Over Zero-Retry)
 
@@ -379,12 +384,12 @@ code-based exception** for `codex app-server`:
   threadId }`). `lastUsedAt` advances monotonically; activity calculation keeps
   `max(codexAt, lastUsedAt)` when both timestamps are finite and falls back cleanly when either is
   missing.
-- **Read-only listing, discovery, and previews (zero ledger/ACK/purge writes):** read-only views
-  (`status` list, `conversations list`/`show`/`discover`/`clean`, `jobs clean`) read one in-memory
-  snapshot overlaying unacknowledged `ledgerOp`s via `revision`-checked reads without acquiring
-  `conversations.lock` or writing `conversations.json`, `ledger.ack`, or `pendingJobPurges`
-  (active-job liveness checks may still update `meta.json`). `normalizeThreadRecord` faithfully
-  reflects Codex runtime state with `createdAtMs`, `ephemeral`, and tri-state `archived`
+- **Read-only listing, discovery, history, and previews (zero ledger/ACK/purge writes):** read-only
+  views (`status` list, `threads discover`/`history`, `conversations list`/`show`/`clean`, `jobs
+  clean`) read one in-memory snapshot overlaying unacknowledged `ledgerOp`s via `revision`-checked
+  reads without acquiring `conversations.lock` or writing `conversations.json`, `ledger.ack`, or
+  `pendingJobPurges` (active-job liveness checks may still update `meta.json`). `normalizeThreadRecord`
+  faithfully reflects Codex runtime state with `createdAtMs`, `ephemeral`, and tri-state `archived`
   (`true` / `false` from `thread/list` partitions; `null` when `thread/read` omits `archived`),
   while `ledger.annotate()` keeps a boolean `archived` projection (`t?.archived === true`) for
   `list`/`clean`. Listing queries both `archived: false` and `archived: true` with
@@ -396,15 +401,15 @@ code-based exception** for `codex app-server`:
   previews (`scope="workspace"|"all"`, default `"workspace"`, `olderThan` default `"7d"` or
   `all: true`), returning candidates (including verified missing threads), skipped entries, and
   known descendant UUIDs without storing confirmation state or deleting threads.
-- **Discovery and zero-new-field `adopt` (`discover` / `adopt`):**
-  - `codex_conversations(action="discover")` queries only the `archived: false` partition, excludes
+- **Direct Codex thread operations (`codex_threads`: `discover` / `adopt` / `history`):**
+  - `codex_threads(action="discover")` queries only the `archived: false` partition, excludes
     tracked threads, subagents (`parentThreadId` / `source.subAgent`), and `ephemeral` threads,
     flags known local `transfer` handoffs from read-only job scanning, resolves existing `cwd`s via
     a per-call deduplicated cache with time/count budget when `scope="workspace"` (displaying raw
     `cwd` without git calls for `scope="all"`), sorts by `updatedAtMs` descending (UUID tie-break),
     truncates to `lines` (`1..100`, default `20`), and reports `complete` and
     `sourceCoverageComplete` honestly.
-  - `codex_conversations(action="adopt", ids=[...], force?)` validates the full 36-char UUID batch
+  - `codex_threads(action="adopt", ids=[...], force?)` validates the full 36-char UUID batch
     upfront (up to 100 unique IDs per call) and runs under sorted per-thread locks with one shared
     wait budget (`withThreadLocks`), draining settled purges, short-circuiting already-tracked IDs
     under `withStrictSyncedLedgerLock`, and verifying remaining IDs under one shared remote budget
@@ -418,6 +423,23 @@ code-based exception** for `codex app-server`:
     `pendingJobPurges` guards. Adopted entries use the exact existing 9 ledger fields (`kind:
     "adopted"`, `workspace: root`, `hostSession` via `resolveHostSession`, `createdAt` from remote
     `createdAtMs` or now, `lastUsedAt: now`, `jobIds: []`) with zero extra persisted fields.
+  - `codex_threads(action="history", threadId, ...)` reads any tracked or untracked Codex thread
+    strictly read-only (zero model calls, zero ledger writes). On Codex >= 0.173 it fetches metadata
+    via `thread/read(includeTurns: false)` and paginates turns via `thread/turns/list` to completion
+    (guarded by duplicate cursor detection, per-RPC timeout, `AbortSignal`, and strict turn/item
+    payload validation), hydrating only the selected turns via `thread/items/list` (discarding
+    unselected turns per page if falling back to `thread/turns/list(itemsView: "full")`, and falling
+    back to `thread/read(includeTurns: true)` on `-32601`/`-32602`). Modes match `codex_result` with
+    zero parameter-dependent defaults: `info` (full turn structural table, rejecting windowing flags
+    and reducing turn metrics per page), `summary` (default, deterministic zero-LLM head+tail
+    excerpting after unambiguously stripping verified `agy-codex` `SESSION POLICY:` framing), and
+    `content` (verbatim user, assistant, review, and plan blocks, optionally expanding verbatim tool
+    stdout/diffs via `includeToolOutput`, with no artificial inline byte/line truncation). Windowing
+    (`startTurn` omitted = tail latest `maxTurns` turns, `maxTurns` `1..100` default `1`, or `all:
+    true`) is valid only in `summary`/`content`. Setting `destPath` / `--save-to` writes the rendered
+    Markdown atomically through shared `writeExportFile` strictly within the caller's workspace or
+    current conversation artifact directory (never remote `thread.cwd` or other sessions), returning
+    only a compact export receipt.
   - To prevent historical pre-adopt orphan jobs from hijacking bare `--resume` or being purged on
     subsequent `release`/`delete`, `jobBelongsToTrackedEntry(job, entry)` restricts terminal job
     ownership of `kind === "adopted"` entries strictly to `entry.jobIds` across `latestThreadJob`,
@@ -478,10 +500,11 @@ code-based exception** for `codex app-server`:
   last update (`updatedAt || endedAt || createdAt`) is > 7 days old, tailoring the command hint to
   the current workspace vs `--scope all` when stale items exist only in other workspaces.
 - **Unified `scope` / `--scope` naming:** `conversations list` defaults to `session` (falling back
-  to `workspace`); `status` list (without `threadId`), `conversations discover`, `conversations
-  clean` (without `ids`), and `jobs clean` (without `ids`) all default to `workspace`. `--all` means
-  only "all active jobs in workspace" on `cancel`, or "all ages" on `conversations clean` and
-  `jobs clean`.
+  to `workspace`); `status` list (without `threadId`), `threads discover`, `conversations clean`
+  (without `ids`), and `jobs clean` (without `ids`) all default to `workspace`. `--all` selects all
+  active workspace jobs on `cancel`, all ages on `conversations clean` and `jobs clean`, all output
+  lines on `result` (`mode="content"`), and all turns on `threads history`
+  (`mode="summary"|"content"`).
 - `codex_result` and `codex_export_result` require an explicit job ID, including the standalone CLI.
   Export writes the answer to disk and returns file metadata.
 - `codex_status(jobId)` returns progress for a live job or the shared receipt for a terminal job.
@@ -535,8 +558,9 @@ fingerprint, and exposes `supportedReasoningEfforts`, `defaultReasoningEffort`, 
     probe verifying real `item/commandExecution/requestApproval` decline of `git commit`, and `HEAD`
     invariance.
   - Full (`CODEX_SMOKE_FULL=1`): adds structured `review` (real `outputSchema` validation),
-    `--native-review` (`review/start`), `--fork` + `conversations release`, `transfer` + `jobs clean`/
-    `delete` (with private transcript copy), and live MCP `codex_cancel` (`turn/interrupt`).
+    `--native-review` (`review/start`), `--fork` + `conversations release`, `transfer` +
+    `threads discover`/`history`/`adopt` + `jobs clean`/`delete` (with private transcript copy),
+    and live MCP `codex_cancel` (`turn/interrupt`).
 - **When changing protocol or lifecycle code:**
   1. Keep all wire framing and `codex app-server` quirks isolated in `lib/codex-rpc.mjs` and
      `lib/codex-runtime.mjs`.

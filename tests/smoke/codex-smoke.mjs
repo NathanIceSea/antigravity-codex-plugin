@@ -7,7 +7,7 @@
 //   CODEX_SMOKE_WRITE=1 Adds workspace-write rescue edit and live programmatic approval-guard probe.
 //   CODEX_SMOKE_FULL=1  Adds structured review (real outputSchema), --native-review (review/start),
 //                       --fork + conversations release, managed parent+fork batch delete ordering,
-//                       transfer + discover/adopt/release independence + jobs clean/delete,
+//                       transfer + threads discover/history/adopt + release independence + jobs clean/delete,
 //                       --force adopt on deleted cwd + live --resume, and live MCP codex_cancel.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -218,7 +218,7 @@ try {
   check(
     "MCP initialize, tools/list, codex_setup, and codex_models succeeded",
     init?.protocolVersion === "2025-06-18" &&
-      toolNames.includes("codex_jobs") && !toolNames.includes("codex_cleanup") &&
+      toolNames.includes("codex_jobs") && toolNames.includes("codex_threads") && !toolNames.includes("codex_cleanup") &&
       !mcpSetup.isError && mcpSetup.structuredContent?.ready === true &&
       !mcpModels.isError && /Available Codex models \(/.test(mcpModels.content?.[0]?.text || ""),
     `setup=${summarizeTool(mcpSetup)} | models=${summarizeTool(mcpModels)}`,
@@ -255,17 +255,22 @@ try {
     `head=${head()} baseline=${baseline}`,
   );
 
-  const askResult = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, workspace: repo, mode: "full" }) : null;
+  const askInfo = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, workspace: repo, mode: "info" }) : null;
+  const askSummary = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, workspace: repo }) : null;
+  const askResult = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, workspace: repo, mode: "content", all: true }) : null;
   const exportRel = "smoke-ask-export.md";
   const exportAbs = join(repo, exportRel);
   const askExport = askJobId ? await mcp.callTool("codex_export_result", { jobId: askJobId, workspace: repo, destPath: exportRel }) : null;
   const exportedOk = existsSync(exportAbs) && readFileSync(exportAbs, "utf8").trim().length > 0;
   try { if (existsSync(exportAbs)) unlinkSync(exportAbs); } catch {}
   check(
-    "MCP codex_result and codex_export_result retrieved and exported output",
-    Boolean(askResult && !askResult.isError && (askResult.content?.[0]?.text || "").trim().length > 0 &&
+    "MCP codex_result (info/summary/content) and codex_export_result retrieved and exported output",
+    Boolean(askInfo && !askInfo.isError && askInfo.structuredContent?.mode === "info" && askInfo.structuredContent?.status === "done" &&
+      askSummary && !askSummary.isError && askSummary.structuredContent?.mode === "summary" &&
+      askResult && !askResult.isError && askResult.structuredContent?.mode === "content" &&
+      (askResult.content?.[0]?.text || "").trim().length > 0 &&
       askExport && !askExport.isError && exportedOk),
-    `result=${summarizeTool(askResult)} | export=${summarizeTool(askExport)}`,
+    `info=${summarizeTool(askInfo)} | summary=${summarizeTool(askSummary)} | result=${summarizeTool(askResult)} | export=${summarizeTool(askExport)}`,
   );
 
   if (askTid) {
@@ -288,6 +293,19 @@ try {
       "resumed read-only turn left disk contents and HEAD unchanged",
       readFileSync(file, "utf8") === original && head() === baseline,
       `head=${head()} baseline=${baseline}`,
+    );
+
+    const histInfo = await mcp.callTool("codex_threads", { action: "history", workspace: repo, threadId: askTid, mode: "info" });
+    const histSum = await mcp.callTool("codex_threads", { action: "history", workspace: repo, threadId: askTid });
+    const histAll = await mcp.callTool("codex_threads", { action: "history", workspace: repo, threadId: askTid, mode: "content", all: true });
+    check(
+      "MCP codex_threads history read live multi-turn info/summary/content",
+      !histInfo.isError && (histInfo.structuredContent?.totalTurns || 0) >= 2 &&
+        !histSum.isError && histSum.structuredContent?.mode === "summary" &&
+        histSum.structuredContent?.range?.startTurn === histSum.structuredContent?.totalTurns &&
+        !histAll.isError && (histAll.content?.[0]?.text || "").includes("## Turn #1") &&
+        (histAll.content?.[0]?.text || "").includes("## Turn #2"),
+      `info=${summarizeTool(histInfo)} | sum=${summarizeTool(histSum)} | all=${summarizeTool(histAll)}`,
     );
   }
 
@@ -399,7 +417,18 @@ try {
     );
 
     if (trJobId && trTid) {
-      const discTr = await mcp.callTool("codex_conversations", {
+      const histRel = "smoke-transfer-history.md";
+      const histAbs = join(repo, histRel);
+      const histUntracked = run("threads", "history", trTid, "--mode", "content", "--all", "--save-to", histRel);
+      const histExportedOk = existsSync(histAbs) && readFileSync(histAbs, "utf8").includes("## Turn #1");
+      try { if (existsSync(histAbs)) unlinkSync(histAbs); } catch {}
+      check(
+        "CLI threads history exported untracked transfer thread before adoption",
+        histUntracked.status === 0 && /Exported Codex thread .* history/.test(histUntracked.stdout || "") && histExportedOk,
+        summarizeRun(histUntracked),
+      );
+
+      const discTr = await mcp.callTool("codex_threads", {
         action: "discover",
         scope: "workspace",
         workspace: repo,
@@ -407,13 +436,13 @@ try {
       const discThreads = discTr.structuredContent?.threads || [];
       const discTrItem = discThreads.find((t) => t.id === trTid);
       check(
-        "MCP conversations discover found untracked transfer thread with local transfer badge",
+        "MCP threads discover found untracked transfer thread with local transfer badge",
         !discTr.isError && Boolean(discTrItem) && discTrItem.localTransfer === true &&
           !discThreads.some((t) => t.id === askTid),
         summarizeTool(discTr),
       );
 
-      const adoptTr = await mcp.callTool("codex_conversations", {
+      const adoptTr = await mcp.callTool("codex_threads", {
         action: "adopt",
         workspace: repo,
         conversationId: "smoke-conv",
@@ -421,7 +450,7 @@ try {
       });
       const showTr = run("conversations", "show", trTid);
       check(
-        "MCP conversations adopt bound transfer thread to workspace and host session",
+        "MCP threads adopt bound transfer thread to workspace and host session",
         !adoptTr.isError && adoptTr.structuredContent?.adopted?.includes(trTid) &&
           adoptTr.structuredContent?.workspace === canonicalPath(repo) &&
           adoptTr.structuredContent?.hostSession === "smoke-conv" &&
@@ -472,8 +501,8 @@ try {
       extraRemoteThreads.add(reboundTid);
       const relOrigin = run("conversations", "release", reboundTid);
       cleanDir(deletedOrigin);
-      const adoptNoForce = run("conversations", "adopt", reboundTid);
-      const adoptForce = run("conversations", "adopt", "--force", reboundTid);
+      const adoptNoForce = run("threads", "adopt", reboundTid);
+      const adoptForce = run("threads", "adopt", "--force", reboundTid);
       const resumedRebound = run("ask", "--timeout", "60", "--resume", reboundTid, "--prompt", "Reply with one word: rebound");
       const resumedReboundTid = extractThreadId(resumedRebound.stdout);
       check(

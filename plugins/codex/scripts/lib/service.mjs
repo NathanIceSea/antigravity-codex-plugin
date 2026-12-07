@@ -19,6 +19,9 @@ import {
   compareSemver, findCodex, runCodexTurn, sandboxStatus, saveSandboxProbe,
 } from "./codex-runtime.mjs";
 import {
+  analyzeTurn, countTextLines, renderThreadHistory,
+} from "./history.mjs";
+import {
   HEARTBEAT_MS, JOB_ID_RE, appendLog, assertJobId, beat, cancelRequested, claimJob,
   compareJobsNewestFirst, createJob, failQueuedJob, findJobById, finishJob, heartbeatAge,
   isActive, isTerminal, jobBelongsToTrackedEntry, jobCategory, jobLedgerAcknowledged, jobOutputPath, jobPaths,
@@ -820,8 +823,9 @@ export function buildJobReceiptData(root, job, { waitTimedOut = false } = {}) {
     }
   }
   const notice = job.cancelNotice || null;
-  const extraLines = notice ? notice.replace(/\n$/, "").split("\n").length : 0;
-  const outputLines = outputPresent ? job.outputLines ?? null : 0;
+  const effectiveNotice = cancelNoticePrefix(job, outputPresent && outputBytes > 0);
+  const extraLines = effectiveNotice ? countTextLines(effectiveNotice) : 0;
+  const outputLines = outputPresent ? (outputBytes === 0 ? 0 : (job.outputLines ?? null)) : 0;
   const changedFiles = Array.isArray(job.changedFiles) ? job.changedFiles : null;
   const changesStatus = job.changesStatus ??
     (changedFiles ? "checked" : job.changesCount === null ? "unchecked" : "unknown");
@@ -835,7 +839,7 @@ export function buildJobReceiptData(root, job, { waitTimedOut = false } = {}) {
     model: renderModelLabel(job.modelReceipt, job.actualModelEffort || job.modelEffort || "unspecified"),
     threadId: job.threadId ?? null,
     outputPresent,
-    outputBytes: outputBytes + Buffer.byteLength(notice || ""),
+    outputBytes: outputBytes + Buffer.byteLength(effectiveNotice, "utf8"),
     outputLines: outputLines == null ? null : outputLines + extraLines,
     changesStatus,
     changesCount: changedFiles?.length ?? job.changesCount ?? null,
@@ -866,13 +870,37 @@ function noOutput(job) {
   return "(no output recorded; status: " + job.status + (job.summary ? " - " + job.summary : "") + ")\n";
 }
 
-async function outputPage(path, job, start, limit) {
+function cancelNoticePrefix(job, hasFileContent) {
   const notice = job.cancelNotice || "";
-  const prefix = notice ? notice.replace(/\n$/, "").split("\n") : [];
-  const present = existsSync(path);
-  const totalBytes = (present ? job.outputBytes ?? lstatSync(path).size : Buffer.byteLength(noOutput(job))) + Buffer.byteLength(notice);
-  const total = present && Number.isSafeInteger(job.outputLines) ? job.outputLines + prefix.length : null;
-  if (total != null && start > total) return { lines: [], totalLines: total, totalBytes };
+  if (!notice) return "";
+  return hasFileContent && !notice.endsWith("\n") ? notice + "\n" : notice;
+}
+
+async function outputPage(path, job, start, limit) {
+  let present = false;
+  let fileBytes = 0;
+  try {
+    const st = lstatSync(path);
+    present = st.isFile();
+    if (present) fileBytes = st.size;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const notice = cancelNoticePrefix(job, present && fileBytes > 0);
+  const prefix = notice ? notice.replace(/\r?\n$/, "").split(/\r?\n/) : [];
+  const noticeBytes = Buffer.byteLength(notice, "utf8");
+  const totalBytes = (present ? fileBytes : 0) + noticeBytes;
+  if (!present && !prefix.length) {
+    return { lines: [], totalLines: 0, totalBytes: 0, present: false };
+  }
+  if (present && fileBytes === 0 && !prefix.length) {
+    return { lines: [], totalLines: 0, totalBytes: 0, present: true };
+  }
+  const knownFileLines = present
+    ? (fileBytes === 0 ? 0 : (Number.isSafeInteger(job.outputLines) ? job.outputLines : null))
+    : 0;
+  const total = knownFileLines != null ? knownFileLines + prefix.length : null;
+  if (total != null && start > total) return { lines: [], totalLines: total, totalBytes, present };
   const lines = [];
   let number = 0;
   const add = (line) => {
@@ -880,7 +908,7 @@ async function outputPage(path, job, start, limit) {
     if (number >= start && number - start < limit) lines.push(line);
   };
   prefix.forEach(add);
-  if (present && (total == null || lines.length < limit)) {
+  if (present && fileBytes > 0 && (total == null || lines.length < limit)) {
     const stream = createReadStream(path, { encoding: "utf8" });
     const reader = createInterface({ input: stream, crlfDelay: Infinity });
     try {
@@ -892,37 +920,113 @@ async function outputPage(path, job, start, limit) {
       reader.close();
       stream.destroy();
     }
-  } else if (!present) add(noOutput(job).trimEnd());
-  return { lines, totalLines: total ?? number, totalBytes };
+  }
+  return { lines, totalLines: total ?? number, totalBytes, present };
 }
 
 function requireResultJobId(id) {
   if (typeof id !== "string" || !JOB_ID_RE.test(id)) throw new ArgError("A valid jobId is required.");
 }
 
-export async function getJobResult({ cwd = null, id = null, mode = "full", startLine = 1, maxLines = 200 } = {}) {
-  if (!["full", "summary", "slice"].includes(mode)) throw new ArgError("Invalid result mode.");
-  if (!Number.isSafeInteger(startLine) || startLine < 1 ||
-      !Number.isSafeInteger(maxLines) || maxLines < 1 || maxLines > 2000) {
-    throw new ArgError("Result range requires positive integers and maxLines <= 2000.");
+export async function getJobResult({ cwd = null, id = null, mode, startLine, maxLines, all } = {}) {
+  if (mode !== undefined && (typeof mode !== "string" || !["info", "summary", "content"].includes(mode))) {
+    throw new ArgError("Invalid result mode. Use info, summary, or content.");
+  }
+  const effectiveMode = mode ?? "summary";
+  const hasStart = startLine !== undefined;
+  const hasMax = maxLines !== undefined;
+  const hasAll = all !== undefined;
+
+  if (effectiveMode !== "content" && (hasStart || hasMax || hasAll)) {
+    throw new ArgError("startLine, maxLines, and all apply only when mode is content.");
+  }
+  if (hasAll && typeof all !== "boolean") {
+    throw new ArgError("all must be a boolean.");
+  }
+  if (all === true && (hasStart || hasMax)) {
+    throw new ArgError("all cannot be combined with startLine or maxLines.");
+  }
+  if (hasStart && (!Number.isSafeInteger(startLine) || startLine < 1)) {
+    throw new ArgError("startLine must be a positive integer.");
+  }
+  if (hasMax && (!Number.isSafeInteger(maxLines) || maxLines < 1 || maxLines > 2000)) {
+    throw new ArgError("maxLines must be an integer between 1 and 2000.");
   }
   requireResultJobId(id);
+
   const { root, job } = resolveJobRecord(cwd, id);
-  if (isActive(job)) return { ready: false, job, text: "Job " + job.id + " is still " + job.status + "." };
+  if (isActive(job)) {
+    return { ready: false, mode: effectiveMode, job, text: "Job " + job.id + " is still " + job.status + "." };
+  }
+
   const path = jobOutputPath(job);
-  if (mode === "full") {
-    const raw = (job.cancelNotice || "") + (existsSync(path) ? readFileSync(path, "utf8") : noOutput(job));
-    return { ready: true, job, totalLines: raw.replace(/\r?\n$/, "").split(/\r?\n/).length,
-      totalBytes: Buffer.byteLength(raw), text: raw.trimEnd() };
+  if (effectiveMode === "info") {
+    const receipt = getJobReceipt(root, job.id, job);
+    return {
+      ready: true,
+      mode: "info",
+      job,
+      totalLines: receipt.data.outputLines,
+      totalBytes: receipt.data.outputBytes ?? 0,
+      range: null,
+      data: receipt.data,
+      text: receipt.receipt,
+    };
   }
-  const start = mode === "summary" ? 1 : startLine;
-  const { lines, totalLines, totalBytes } = await outputPage(path, job, start, mode === "summary" ? 20 : maxLines);
-  const result = { ready: true, job, totalLines, totalBytes };
-  if (mode === "summary") {
-    const more = totalLines > lines.length ? "\n… (" + (totalLines - lines.length) + " more lines)" : "";
-    return { ...result, text: getJobReceipt(root, job.id).receipt + "\n\n---\n" + lines.join("\n") + more };
+
+  if (effectiveMode === "summary") {
+    const receipt = getJobReceipt(root, job.id, job);
+    const page = await outputPage(path, job, 1, 20);
+    const body = page.lines.length
+      ? "\n\n---\n" + page.lines.join("\n") +
+        (page.totalLines > page.lines.length ? "\n... (" + (page.totalLines - page.lines.length) + " more lines)" : "")
+      : (page.present ? "" : "\n\n" + noOutput(job).trimEnd());
+    return {
+      ready: true,
+      mode: "summary",
+      job,
+      totalLines: page.totalLines,
+      totalBytes: page.totalBytes,
+      range: null,
+      text: receipt.receipt + body,
+    };
   }
-  return { ...result, range: lines.length ? { startLine: start, endLine: start + lines.length - 1 } : null, text: lines.join("\n") };
+
+  // effectiveMode === "content"
+  if (all === true) {
+    let present = false;
+    try { present = lstatSync(path).isFile(); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    const fileText = present ? readFileSync(path, "utf8") : "";
+    const notice = cancelNoticePrefix(job, fileText.length > 0);
+    if (!present && !notice) {
+      return { ready: true, mode: "content", job, totalLines: 0, totalBytes: 0, range: null, text: "" };
+    }
+    const raw = notice + fileText;
+    const totalLines = countTextLines(raw);
+    const totalBytes = Buffer.byteLength(raw, "utf8");
+    return {
+      ready: true,
+      mode: "content",
+      job,
+      totalLines,
+      totalBytes,
+      range: totalLines ? { startLine: 1, endLine: totalLines } : null,
+      text: raw,
+    };
+  }
+
+  const effectiveStart = startLine ?? 1;
+  const effectiveMax = maxLines ?? 200;
+  const page = await outputPage(path, job, effectiveStart, effectiveMax);
+  return {
+    ready: true,
+    mode: "content",
+    job,
+    totalLines: page.totalLines,
+    totalBytes: page.totalBytes,
+    range: page.lines.length ? { startLine: effectiveStart, endLine: effectiveStart + page.lines.length - 1 } : null,
+    text: page.lines.join("\n"),
+  };
 }
 
 function writeBufferAll(fd, buf) {
@@ -996,17 +1100,24 @@ function ensureAllowedRootReal(rootSpec) {
 }
 
 /**
- * Decoupled result export API (`codex_export_result`): writes verbatim `output.md` to
- * a workspace file or the conversation's artifact directory without loading the body
- * into the main agent's LLM context. Validates every path segment below the allowed root
- * against symlinks/reparse points and enforces kernel-atomic no-overwrite when `overwrite=false`.
+ * Shared safe file export primitive for `exportJobResult` and `threads history --save-to`.
+ * Restricts destinations to the caller's workspace root or current conversation artifact directory,
+ * checks every path segment below the root via `lstatSync` against symlinks/reparse points, and
+ * uses `O_EXCL` (no-overwrite) or exclusive temp file + `renameSync` (overwrite).
+ * Note: path validation assumes a non-adversarial local filesystem (concurrent parent-directory
+ * swaps between `lstatSync` and `openSync`/`renameSync` cannot be prevented without OS openat fds).
  */
-export function exportJobResult({ cwd = null, id = null, destPath, overwrite = false, conversationId = null } = {}) {
+function writeExportFile({
+  root,
+  cwd = null,
+  conversationId = null,
+  fallbackHostSession = null,
+  destPath,
+  overwrite = false,
+  text,
+}) {
   if (typeof destPath !== "string" || !destPath.trim()) throw new UserError("destPath is required.");
   if (/\0/.test(destPath)) throw new UserError("destPath contains an invalid NUL byte.");
-  requireResultJobId(id);
-  const { root, job } = resolveJobRecord(cwd, id);
-  if (isActive(job)) throw new UserError(`Job ${job.id} is still ${job.status}; wait for it to finish before exporting.`);
 
   const allowedRoots = [{ raw: resolve(root), real: canonicalPath(root) }];
   if (cwd && !samePhysicalPath(resolve(cwd), resolve(root))) {
@@ -1015,7 +1126,7 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
       allowedRoots.push({ raw: rawCwd, real: canonicalPath(root) });
     }
   }
-  const hostId = resolveHostSession(conversationId).id || job.hostSession;
+  const hostId = resolveHostSession(conversationId).id || fallbackHostSession;
   const hostRec = hostId ? readHostSession(hostId) : null;
   if (hostRec?.artifactDirectoryPath) {
     allowedRoots.push({
@@ -1051,11 +1162,8 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
     throw new UserError(`Refusing to export to unsafe path: ${rawTarget}`);
   }
 
-  const outputPath = jobOutputPath(job);
-  if (!existsSync(outputPath)) throw new UserError(`Job ${job.id} has no saved output file.`);
-  const raw = (job.cancelNotice || "") + readFileSync(outputPath, "utf8");
+  const raw = String(text ?? "");
   const buf = Buffer.from(raw, "utf8");
-
   const baseReal = ensureAllowedRootReal(matched);
   const parentDir = ensureRealSubdirChain(baseReal, segs.slice(0, -1));
   const leaf = segs[segs.length - 1];
@@ -1081,7 +1189,6 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
 
   const noFollow = fsConstants.O_NOFOLLOW || 0;
   if (!overwrite) {
-    // Kernel-atomic exclusive creation prevents TOCTOU overwrite races on both POSIX and Windows.
     let fd;
     try {
       fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow, 0o600);
@@ -1114,7 +1221,6 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
       writeBufferAll(fd, buf);
       closeSync(fd);
       fd = null;
-      // Re-verify parent containment and target leaf identity right before atomic replace.
       if (!samePhysicalPath(canonicalPath(parentDir), parentDir)) {
         throw new UserError(`Refusing to export through redirected parent directory: ${parentDir}`);
       }
@@ -1131,11 +1237,38 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
   }
 
   return {
-    jobId: job.id,
     savedTo: target,
     bytes: buf.length,
-    lines: raw.replace(/\r?\n$/, "").split(/\r?\n/).length,
+    lines: countTextLines(raw),
   };
+}
+
+/**
+ * Decoupled result export API (`codex_export_result`): writes verbatim `output.md` to
+ * a workspace file or the conversation's artifact directory without loading the body
+ * into the main agent's LLM context.
+ */
+export function exportJobResult({ cwd = null, id = null, destPath, overwrite = false, conversationId = null } = {}) {
+  if (typeof destPath !== "string" || !destPath.trim()) throw new UserError("destPath is required.");
+  if (/\0/.test(destPath)) throw new UserError("destPath contains an invalid NUL byte.");
+  requireResultJobId(id);
+  const { root, job } = resolveJobRecord(cwd, id);
+  if (isActive(job)) throw new UserError(`Job ${job.id} is still ${job.status}; wait for it to finish before exporting.`);
+
+  const outputPath = jobOutputPath(job);
+  if (!existsSync(outputPath)) throw new UserError(`Job ${job.id} has no saved output file.`);
+  const fileText = readFileSync(outputPath, "utf8");
+  const raw = cancelNoticePrefix(job, fileText.length > 0) + fileText;
+  const written = writeExportFile({
+    root,
+    cwd,
+    conversationId,
+    fallbackHostSession: job.hostSession,
+    destPath,
+    overwrite: Boolean(overwrite),
+    text: raw,
+  });
+  return { jobId: job.id, ...written };
 }
 
 function lastLogLine(id) {
@@ -2078,7 +2211,7 @@ async function discoverThreads(exe, cp, { root, scope, lines, snapshot, signal }
     outLines.push("", `Note: discovery was incomplete (${parts.join("; ")}).`);
   }
   if (shown.length) {
-    outLines.push("", "Adopt with `/codex conversations adopt <uuid>` (add `--force` to bind a thread from another or missing directory to this workspace).");
+    outLines.push("", "Adopt with `/codex threads adopt <uuid>` (add `--force` to bind a thread from another or missing directory to this workspace), or inspect history with `/codex threads history <uuid>`.");
   }
   return {
     scope,
@@ -2274,13 +2407,273 @@ async function adoptThreadBatch(exe, cp, ids, { root, hostSession = null, force 
   }, { signal });
 }
 
-export async function conversationsCommand(
-  { cwd = process.cwd(), action = "list", scope, session = null, conversationId = null, ids, olderThan, all, lines, force } = {},
+const HISTORY_DEFAULT_MAX_TURNS = 1;
+const HISTORY_MAX_TURNS = 100;
+
+async function readThreadHistoryAction(
+  exe,
+  cp,
+  {
+    threadId,
+    root,
+    cwd,
+    conversationId = null,
+    mode = "summary",
+    startTurn = null,
+    maxTurns = HISTORY_DEFAULT_MAX_TURNS,
+    all = false,
+    includeToolOutput = false,
+    destPath = null,
+    overwrite = false,
+    snapshot,
+    signal = null,
+  },
+) {
+  if (!exe) throw new UserError("Codex CLI not found. Install Codex CLI and verify with `/codex setup`.");
+  const tid = normalizeThreadId(threadId);
+  const historyRes = await cp.readThreadHistory(exe, tid, {
+    mode,
+    startTurn,
+    maxTurns,
+    all,
+    transformInfoTurn: mode === "info" ? (t, idx) => analyzeTurn(t, idx + 1, { keepItems: false }) : null,
+    signal,
+  });
+  throwIfAborted(signal);
+  if (historyRes.state === "not_found") {
+    throw new UserError(`No Codex thread found with id ${tid}.`);
+  }
+  if (historyRes.state !== "exists" || !historyRes.thread) {
+    throw new UserError(`Could not read Codex thread ${tid}: ${historyRes.error || "Codex unavailable"}`);
+  }
+
+  const selectedTurns = historyRes.turns || [];
+  const totalTurns = historyRes.totalTurns ?? selectedTurns.length;
+  const range = historyRes.range ?? null;
+  const hasMoreBefore = Boolean(historyRes.hasMoreBefore);
+  const hasMoreAfter = Boolean(historyRes.hasMoreAfter);
+  const trackedEntry = Object.hasOwn(snapshot.conversations, tid) ? snapshot.conversations[tid] : null;
+
+  const rendered = renderThreadHistory({
+    thread: historyRes.thread,
+    trackedEntry,
+    turns: selectedTurns,
+    totalTurns,
+    mode,
+    range,
+    includeToolOutput,
+  });
+
+  if (destPath) {
+    // Allowed export roots come strictly from caller workspace + current conversationId artifact dir
+    // (never remote thread.cwd or another session's binding).
+    const written = writeExportFile({
+      root,
+      cwd,
+      conversationId,
+      fallbackHostSession: null,
+      destPath,
+      overwrite,
+      text: rendered.text + "\n",
+    });
+    const spanLabel = range ? `turns ${range.startTurn}..${range.endTurn} of ${totalTurns}` : `0 of ${totalTurns} turns`;
+    return {
+      threadId: tid,
+      tracked: Boolean(trackedEntry),
+      mode,
+      totalTurns,
+      range,
+      hasMoreBefore,
+      hasMoreAfter,
+      savedTo: written.savedTo,
+      bytes: written.bytes,
+      lines: written.lines,
+      text: `Exported Codex thread ${tid} history (${mode}, ${spanLabel}, ${written.lines} lines, ${written.bytes} bytes) to: ${written.savedTo}`,
+    };
+  }
+
+  return {
+    threadId: tid,
+    tracked: Boolean(trackedEntry),
+    mode,
+    totalTurns,
+    range,
+    hasMoreBefore,
+    hasMoreAfter,
+    turns: rendered.turns,
+    text: rendered.text,
+  };
+}
+
+export async function threadsCommand(
+  {
+    cwd = process.cwd(),
+    action,
+    scope,
+    lines,
+    ids,
+    force,
+    threadId,
+    mode,
+    startTurn,
+    maxTurns,
+    all,
+    includeToolOutput,
+    destPath,
+    overwrite,
+    session = null,
+    conversationId = null,
+  } = {},
   { controlPlane = null, signal = null } = {},
 ) {
   throwIfAborted(signal);
-  if (!["list", "show", "discover", "adopt", "release", "clean", "delete"].includes(action)) {
-    throw new ArgError(`Unknown conversations action "${action}". Use list, show, discover, adopt, release, clean, or delete.`);
+  if (!["discover", "adopt", "history"].includes(action)) {
+    throw new ArgError(`Specify a threads action: discover, adopt, or history.`);
+  }
+  if (session != null) {
+    throw new ArgError("session applies only to conversations list.");
+  }
+
+  const hasScope = scope !== undefined;
+  const hasLines = lines !== undefined;
+  const hasIds = ids !== undefined;
+  const hasForce = force !== undefined;
+  const hasThreadId = threadId !== undefined;
+  const hasMode = mode !== undefined;
+  const hasStartTurn = startTurn !== undefined;
+  const hasMaxTurns = maxTurns !== undefined;
+  const hasAll = all !== undefined;
+  const hasIncludeToolOutput = includeToolOutput !== undefined;
+  const hasDestPath = destPath !== undefined;
+  const hasOverwrite = overwrite !== undefined;
+
+  let targets = null;
+  let effectiveMode = "summary";
+  let effectiveMaxTurns = HISTORY_DEFAULT_MAX_TURNS;
+
+  if (action === "discover") {
+    if (hasIds || hasForce || hasThreadId || hasMode || hasStartTurn || hasMaxTurns || hasAll || hasIncludeToolOutput || hasDestPath || hasOverwrite) {
+      throw new ArgError("Only scope and lines apply to threads discover.");
+    }
+    if (hasScope && (typeof scope !== "string" || !["workspace", "all"].includes(scope))) {
+      throw new ArgError("threads discover scope must be workspace or all.");
+    }
+    if (hasLines && (!Number.isSafeInteger(lines) || lines < 1 || lines > DISCOVER_MAX_LINES)) {
+      throw new ArgError(`lines must be an integer between 1 and ${DISCOVER_MAX_LINES}.`);
+    }
+  } else if (action === "adopt") {
+    if (hasScope || hasLines || hasThreadId || hasMode || hasStartTurn || hasMaxTurns || hasAll || hasIncludeToolOutput || hasDestPath || hasOverwrite) {
+      throw new ArgError("Only ids and force apply to threads adopt.");
+    }
+    if (hasForce && typeof force !== "boolean") {
+      throw new ArgError("force must be a boolean.");
+    }
+    if (!Array.isArray(ids) || !ids.length || !ids.every(isThreadId)) {
+      throw new ArgError("Provide one or more full thread UUIDs.");
+    }
+    targets = [...new Set(ids.map((id) => id.toLowerCase()))];
+    if (targets.length > ADOPT_MAX_BATCH) {
+      throw new ArgError(`Adopt at most ${ADOPT_MAX_BATCH} threads per call.`);
+    }
+  } else {
+    // action === "history"
+    if (hasScope || hasLines || hasIds || hasForce) {
+      throw new ArgError("scope, lines, ids, and force do not apply to threads history.");
+    }
+    if (!isThreadId(threadId)) {
+      throw new ArgError("Provide exactly one full thread UUID for threads history.");
+    }
+    if (hasMode && (typeof mode !== "string" || !["info", "summary", "content"].includes(mode))) {
+      throw new ArgError("Invalid history mode. Use info, summary, or content.");
+    }
+    effectiveMode = mode ?? "summary";
+    if (effectiveMode === "info" && (hasStartTurn || hasMaxTurns || hasAll)) {
+      throw new ArgError("startTurn, maxTurns, and all apply only when mode is summary or content.");
+    }
+    if (hasAll && typeof all !== "boolean") {
+      throw new ArgError("all must be a boolean.");
+    }
+    if (all === true && (hasStartTurn || hasMaxTurns)) {
+      throw new ArgError("all cannot be combined with startTurn or maxTurns.");
+    }
+    if (hasStartTurn && (!Number.isSafeInteger(startTurn) || startTurn < 1)) {
+      throw new ArgError("startTurn must be a positive integer.");
+    }
+    if (hasMaxTurns && (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > HISTORY_MAX_TURNS)) {
+      throw new ArgError(`maxTurns must be an integer between 1 and ${HISTORY_MAX_TURNS}.`);
+    }
+    effectiveMaxTurns = maxTurns ?? HISTORY_DEFAULT_MAX_TURNS;
+    if (hasIncludeToolOutput) {
+      if (effectiveMode !== "content") {
+        throw new ArgError("includeToolOutput applies only when mode is content.");
+      }
+      if (typeof includeToolOutput !== "boolean") {
+        throw new ArgError("includeToolOutput must be a boolean.");
+      }
+    }
+    if (hasDestPath && (typeof destPath !== "string" || !destPath.trim() || /\0/.test(destPath))) {
+      throw new ArgError("destPath must be a non-empty file path.");
+    }
+    if (hasOverwrite) {
+      if (!hasDestPath) throw new ArgError("overwrite requires destPath (--save-to).");
+      if (typeof overwrite !== "boolean") throw new ArgError("overwrite must be a boolean.");
+    }
+  }
+
+  const exe = findCodex();
+  const root = resolveWorkspaceRoot(cwd);
+  const cp = controlPlane || new ControlPlane({ idleMs: 0 });
+  const ownCp = !controlPlane;
+
+  try {
+    if (action === "adopt") {
+      await reconcileAllActiveJobs(signal, true);
+      return await adoptThreadBatch(exe, cp, targets, {
+        root,
+        hostSession: resolveHostSession(conversationId).id,
+        force: force === true,
+        signal,
+      });
+    }
+
+    const readSnapshot = ledger.readSnapshotWithPending().data;
+    if (action === "discover") {
+      return await discoverThreads(exe, cp, {
+        root,
+        scope: scope ?? "workspace",
+        lines,
+        snapshot: readSnapshot,
+        signal,
+      });
+    }
+
+    return await readThreadHistoryAction(exe, cp, {
+      threadId: threadId.toLowerCase(),
+      root,
+      cwd,
+      conversationId,
+      mode: effectiveMode,
+      startTurn: hasStartTurn ? startTurn : null,
+      maxTurns: effectiveMaxTurns,
+      all: all === true,
+      includeToolOutput: includeToolOutput === true,
+      destPath: hasDestPath ? destPath : null,
+      overwrite: overwrite === true,
+      snapshot: readSnapshot,
+      signal,
+    });
+  } finally {
+    if (ownCp) await cp.close();
+  }
+}
+
+export async function conversationsCommand(
+  { cwd = process.cwd(), action = "list", scope, session = null, conversationId = null, ids, olderThan, all } = {},
+  { controlPlane = null, signal = null } = {},
+) {
+  throwIfAborted(signal);
+  if (!["list", "show", "release", "clean", "delete"].includes(action)) {
+    throw new ArgError(`Unknown conversations action "${action}". Use list, show, release, clean, or delete.`);
   }
   const idsProvided = ids !== undefined && ids !== null;
   if (idsProvided && !Array.isArray(ids)) {
@@ -2294,23 +2687,11 @@ export async function conversationsCommand(
   if (hasAllOpt && typeof all !== "boolean") {
     throw new ArgError("all must be a boolean.");
   }
-  if (force !== undefined && action !== "adopt") {
-    throw new ArgError("force applies only to conversations adopt.");
-  }
-  if (force !== undefined && typeof force !== "boolean") {
-    throw new ArgError("force must be a boolean.");
-  }
-  if (lines !== undefined && action !== "discover") {
-    throw new ArgError("lines applies only to conversations discover.");
-  }
-  if (lines !== undefined && (!Number.isSafeInteger(lines) || lines < 1 || lines > DISCOVER_MAX_LINES)) {
-    throw new ArgError(`lines must be an integer between 1 and ${DISCOVER_MAX_LINES}.`);
-  }
   let targets = null;
   let maxAgeMs = null;
 
   if (action === "list") {
-    if (idsProvided) throw new ArgError("ids apply only to show, adopt, release, clean, or delete.");
+    if (idsProvided) throw new ArgError("ids apply only to show, release, clean, or delete.");
     if (selectAll || hasAgeOpt) throw new ArgError("olderThan and all apply only to conversations clean.");
     if (scope !== undefined && !["session", "workspace", "all"].includes(scope)) {
       throw new ArgError("scope must be session, workspace, or all.");
@@ -2320,13 +2701,6 @@ export async function conversationsCommand(
     }
     if (session != null && !String(session).trim()) {
       throw new ArgError("session cannot be empty.");
-    }
-  } else if (action === "discover") {
-    if (idsProvided) throw new ArgError("ids do not apply to conversations discover.");
-    if (session != null) throw new ArgError("session applies only to conversations list.");
-    if (hasAllOpt || hasAgeOpt) throw new ArgError("olderThan and all apply only to conversations clean.");
-    if (scope !== undefined && !["workspace", "all"].includes(scope)) {
-      throw new ArgError("conversations discover scope must be workspace or all.");
     }
   } else if (action === "clean") {
     if (session != null) throw new ArgError("session applies only to conversations list.");
@@ -2346,17 +2720,14 @@ export async function conversationsCommand(
       if (!selectAll && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + effectiveOlderThan);
     }
   } else {
-    if (scope !== undefined || session != null || (action === "adopt" ? hasAllOpt : selectAll) || hasAgeOpt) {
+    if (scope !== undefined || session != null || selectAll || hasAgeOpt) {
       throw new ArgError("scope, session, olderThan, and all do not apply to conversations " + action + ".");
     }
-    if (action === "adopt" || action === "release" || action === "delete") {
+    if (action === "release" || action === "delete") {
       if (!hasIds || !idList.every(isThreadId)) {
         throw new ArgError("Provide one or more full thread UUIDs.");
       }
       targets = [...new Set(idList.map((id) => id.toLowerCase()))];
-      if (action === "adopt" && targets.length > ADOPT_MAX_BATCH) {
-        throw new ArgError(`Adopt at most ${ADOPT_MAX_BATCH} threads per call.`);
-      }
     }
   }
 
@@ -2368,8 +2739,8 @@ export async function conversationsCommand(
   const ownCp = !controlPlane;
 
   try {
-    const isWriteAction = action === "adopt" || action === "release" || action === "delete";
-    if (action === "release" || action === "delete") {
+    const isWriteAction = action === "release" || action === "delete";
+    if (isWriteAction) {
       syncPendingLedger({ drainPurges: true });
     }
     const readSnapshot = isWriteAction ? null : ledger.readSnapshotWithPending().data;
@@ -2390,26 +2761,6 @@ export async function conversationsCommand(
         `Preview: ${entry.preview || "(none)"}`,
       ];
       return { entry, text: outLines.join("\n") };
-    }
-
-    if (action === "discover") {
-      return await discoverThreads(exe, cp, {
-        root,
-        scope: scope ?? "workspace",
-        lines,
-        snapshot: readSnapshot,
-        signal,
-      });
-    }
-
-    if (action === "adopt") {
-      await reconcileAllActiveJobs(signal, true);
-      return await adoptThreadBatch(exe, cp, targets, {
-        root,
-        hostSession: resolvedHostSession,
-        force: Boolean(force),
-        signal,
-      });
     }
 
     if (action === "release") {

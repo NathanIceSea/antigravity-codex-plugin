@@ -428,15 +428,34 @@ async function runTurn({ threadId, turnId: fixedTurnId = null, prompt, cwd, mode
       }
     }
 
-    // Update thread timestamp in persistent state
+    const item = isNativeReview ? { id: "review", type: "exitedReviewMode", review: answer }
+      : { id: "msg_1", type: "agentMessage", text: answer };
+
+    // Update thread timestamp & persisted turn history in persistent state
     const st2 = loadState();
     if (st2.threads[threadId]) {
-      st2.threads[threadId].updatedAt = Math.floor(Date.now() / 1000);
+      const nowSec = Math.floor(Date.now() / 1000);
+      st2.threads[threadId].updatedAt = nowSec;
+      const turnItems = [
+        { id: `u_${turnId}`, type: "userMessage", content: [{ type: "text", text: prompt }] },
+        { ...item, id: `${item.id}_${turnId}` },
+      ];
+      st2.threads[threadId].turns = [
+        ...(Array.isArray(st2.threads[threadId].turns) ? st2.threads[threadId].turns : []),
+        {
+          id: turnId,
+          status: "completed",
+          startedAt: nowSec - 1,
+          completedAt: nowSec,
+          durationMs: 1000,
+          error: null,
+          itemsView: "full",
+          items: turnItems,
+        },
+      ];
       saveState(st2);
     }
 
-    const item = isNativeReview ? { id: "review", type: "exitedReviewMode", review: answer }
-      : { id: "msg_1", type: "agentMessage", text: answer };
     notify({ method: "item/completed", params: { item } });
     notify({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
   } finally {
@@ -579,8 +598,8 @@ async function handleRequest(msg) {
     if (params.cwd) list = list.filter((t) => t.cwd === params.cwd);
     const cursor = params.cursor ? Number(params.cursor) : 0;
     const pageSize = 2;
-    // Match real Codex 0.150/0.173: Thread records omit `archived`; partition determines archived status.
-    const slice = list.slice(cursor, cursor + pageSize).map(({ archived: _ignored, ...rest }) => rest);
+    // Match real Codex 0.150/0.173: Thread records omit `archived` and `turns` in thread/list; partition determines archived status.
+    const slice = list.slice(cursor, cursor + pageSize).map(({ archived: _ignored, turns: _turns, ...rest }) => rest);
     let nextCursor = cursor + pageSize < list.length ? String(cursor + pageSize) : null;
     if (process.env.FAKE_CODEX_DUPLICATE_CURSOR === "1" && slice.length) {
       nextCursor = String(cursor);
@@ -600,8 +619,100 @@ async function handleRequest(msg) {
       send({ id, error: { code: -32600, message: `thread not loaded: ${params.threadId}` } });
       return;
     }
-    const { archived: _ignored, ...rest } = existing;
-    send({ id, result: { thread: rest } });
+    const { archived: _ignored, turns: storedTurns, ...rest } = existing;
+    const includeTurns = params.includeTurns === true;
+    const turns = includeTurns
+      ? (Array.isArray(storedTurns) ? storedTurns : []).map((t) => ({
+        ...t,
+        itemsView: t.itemsView || "full",
+        items: Array.isArray(t.items) ? t.items : [],
+      }))
+      : [];
+    send({ id, result: { thread: { ...rest, turns } } });
+    return;
+  }
+
+  if (method === "thread/turns/list") {
+    if (process.env.FAKE_CODEX_REJECT_TURNS_LIST === "1") {
+      send({ id, error: { code: -32601, message: "Method not found: thread/turns/list" } });
+      return;
+    }
+    const st = loadState();
+    const existing = st.threads[params.threadId];
+    if (!existing) {
+      send({ id, error: { code: -32600, message: `thread not loaded: ${params.threadId}` } });
+      return;
+    }
+    const rawTurns = Array.isArray(existing.turns) ? [...existing.turns] : [];
+    if (params.sortDirection === "desc") rawTurns.reverse();
+    const cursor = params.cursor ? Number(params.cursor) : 0;
+    const maxPage = Number(process.env.FAKE_CODEX_TURNS_PAGE_SIZE) || 2;
+    const pageSize = Math.max(1, Math.min(Number(params.limit) || maxPage, maxPage));
+    const view = params.itemsView || "notLoaded";
+    const mapItemSummary = (it) => {
+      if (!it || typeof it !== "object") return it;
+      if (it.type === "commandExecution") {
+        const { aggregatedOutput: _o, ...r } = it;
+        return r;
+      }
+      if (it.type === "fileChange" && Array.isArray(it.changes)) {
+        return { ...it, changes: it.changes.map(({ diff: _d, ...cr }) => cr) };
+      }
+      return it;
+    };
+    const slice = rawTurns.slice(cursor, cursor + pageSize).map((t) => {
+      const items = Array.isArray(t.items) ? t.items : [];
+      if (t.forceItemsView === "notLoaded") {
+        return { ...t, itemsView: "notLoaded", items: [] };
+      }
+      if (view === "notLoaded") {
+        return { ...t, itemsView: "notLoaded", items: [] };
+      }
+      if (view === "summary") {
+        return { ...t, itemsView: t.forceItemsView || "summary", items: items.map(mapItemSummary) };
+      }
+      return { ...t, itemsView: t.forceItemsView || "full", items };
+    });
+    if (process.env.FAKE_CODEX_MALFORMED_TURN === "1") {
+      slice.push({ broken: true });
+    }
+    let nextCursor = cursor + pageSize < rawTurns.length ? String(cursor + pageSize) : null;
+    if (process.env.FAKE_CODEX_DUPLICATE_CURSOR === "1" && slice.length) {
+      nextCursor = String(cursor);
+    }
+    send({ id, result: { data: slice, nextCursor } });
+    return;
+  }
+
+  if (method === "thread/items/list") {
+    if (process.env.FAKE_CODEX_REJECT_ITEMS_LIST === "1") {
+      send({ id, error: { code: -32601, message: "Method not found: thread/items/list" } });
+      return;
+    }
+    const st = loadState();
+    const existing = st.threads[params.threadId];
+    if (!existing) {
+      send({ id, error: { code: -32600, message: `thread not loaded: ${params.threadId}` } });
+      return;
+    }
+    const rawTurns = Array.isArray(existing.turns) ? existing.turns : [];
+    const entries = [];
+    for (const t of rawTurns) {
+      if (params.turnId && t.id !== params.turnId) continue;
+      for (const item of (Array.isArray(t.items) ? t.items : [])) {
+        entries.push({ item, turnId: t.id, outputDeferred: false });
+      }
+    }
+    if (params.sortDirection === "desc") entries.reverse();
+    const cursor = params.cursor ? Number(params.cursor) : 0;
+    const maxPage = Number(process.env.FAKE_CODEX_ITEMS_PAGE_SIZE) || 2;
+    const pageSize = Math.max(1, Math.min(Number(params.limit) || maxPage, maxPage));
+    const slice = entries.slice(cursor, cursor + pageSize);
+    if (process.env.FAKE_CODEX_WRONG_ITEM_TURN === "1" && slice.length) {
+      slice[0] = { ...slice[0], turnId: "foreign-turn-id" };
+    }
+    const nextCursor = cursor + pageSize < entries.length ? String(cursor + pageSize) : null;
+    send({ id, result: { data: slice, nextCursor } });
     return;
   }
 
@@ -691,6 +802,7 @@ async function handleRequest(msg) {
       id: tid,
       forkedFromId: source.id,
       model,
+      turns: Array.isArray(source.turns) ? JSON.parse(JSON.stringify(source.turns)) : [],
       createdAt: Math.floor(Date.now() / 1000),
       updatedAt: Math.floor(Date.now() / 1000),
     };
