@@ -3,8 +3,8 @@
 // Connects to the MCP Server's authenticated local IPC wait endpoint (Windows Named Pipe
 // or POSIX Unix Domain Socket), validates runtime metadata strictly against the explicit
 // `--runtime` path (without relying on terminal inheriting `AGY_CODEX_DATA_DIR`), streams
-// compact progress lines, prints the completion receipt, and drops the connection on stop
-// signals so the MCP Server interrupts Codex cleanly.
+// compact progress lines, and prints the completion receipt. Stopping the wait leaves the
+// Codex job running unless `--cancel-on-abort` is explicitly passed.
 import {
   closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readFileSync,
 } from "node:fs";
@@ -20,20 +20,19 @@ const MAX_CLIENT_LINE_BUF = 262144;
 const TOKEN_HEX_RE = /^[0-9a-f]{64}$/;
 
 function parseArgs(argv) {
-  const opts = { runtime: null, jobId: null, workspace: null, noCancel: false, maxWaitSec: null };
+  const opts = { runtime: null, jobId: null, cancelOnAbort: false, timeout: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--runtime") opts.runtime = argv[++i];
-    else if (a === "--workspace") opts.workspace = argv[++i];
-    else if (a === "--no-cancel") opts.noCancel = true;
-    else if (a === "--max-wait") opts.maxWaitSec = Number(argv[++i]);
+    else if (a === "--cancel-on-abort") opts.cancelOnAbort = true;
+    else if (a === "--timeout") opts.timeout = Number(argv[++i]);
     else if (!a.startsWith("-") && !opts.jobId) opts.jobId = a;
     else throw new Error(`Unknown or unexpected argument: ${a}`);
   }
-  if (!opts.jobId) throw new Error("Usage: agy-codex-wait [--runtime <runtime.json>] [--workspace <dir>] [--no-cancel] <job-id>");
+  if (!opts.jobId) throw new Error("Usage: agy-codex-wait [--runtime <runtime.json>] [--cancel-on-abort] [--timeout <seconds>] <job-id>");
   assertJobId(opts.jobId);
-  if (opts.maxWaitSec != null && (!Number.isFinite(opts.maxWaitSec) || opts.maxWaitSec <= 0 || opts.maxWaitSec > MAX_TIMEOUT_SEC)) {
-    throw new Error(`Invalid --max-wait value (must be 1..${MAX_TIMEOUT_SEC}).`);
+  if (opts.timeout != null && (!Number.isInteger(opts.timeout) || opts.timeout <= 0 || opts.timeout > MAX_TIMEOUT_SEC)) {
+    throw new Error(`Invalid --timeout value (must be an integer 1..${MAX_TIMEOUT_SEC}).`);
   }
   return opts;
 }
@@ -144,10 +143,9 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const info = readRuntimeInfo(opts.runtime);
   const qs = new URLSearchParams();
-  if (opts.workspace) qs.set("workspace", opts.workspace);
-  if (opts.noCancel) qs.set("cancelOnAbort", "0");
-  if (opts.maxWaitSec != null && Number.isFinite(opts.maxWaitSec) && opts.maxWaitSec > 0) {
-    qs.set("maxWaitSec", String(Math.floor(opts.maxWaitSec)));
+  if (opts.cancelOnAbort) qs.set("cancelOnAbort", "1");
+  if (opts.timeout != null && Number.isInteger(opts.timeout) && opts.timeout > 0) {
+    qs.set("timeout", String(opts.timeout));
   }
   const path = `/jobs/${encodeURIComponent(opts.jobId)}/wait${qs.toString() ? `?${qs.toString()}` : ""}`;
 

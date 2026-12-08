@@ -88,10 +88,14 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       const jobsTool = list.tools.find((t) => t.name === "codex_jobs");
       assert.match(jobsTool.description, /after user confirmation/);
 
-      const setup = await mcp.callTool("codex_setup", { workspace: repo, session: "conv-e2e", probe: true });
+      const setup = await mcp.callTool("codex_setup", { session: "conv-e2e", probe: true });
       assert.deepEqual(setup.structuredContent.probe, { ok: true, exitCode: 0, error: null });
       assert.equal(setup.structuredContent.ready, true);
       assert.match(setup.content[0].text, /Model list: OK \(3 models, live\)/);
+      // codex_setup takes no workspace parameter
+      const setupWithWs = await mcp.callTool("codex_setup", { workspace: repo });
+      assert.equal(setupWithWs.isError, true);
+      assert.match(setupWithWs.content[0].text, /Unknown argument "workspace"/);
 
       const started = await mcp.callTool("codex_start", {
         kind: "ask",
@@ -110,7 +114,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       }
 
       // Simulate Antigravity Background Task running wait-client (even without inheriting AGY_CODEX_HOME)
-      const waited = await runWaitClient(["--runtime", runtimeFile, "--workspace", repo, jobId], env);
+      const waited = await runWaitClient(["--runtime", runtimeFile, jobId], env);
       assert.equal(waited.code, 0, waited.stderr);
       assert.match(waited.stdout, /finished: done/);
       assert.match(waited.stdout, /codex_result/);
@@ -118,7 +122,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.ok(!waited.stdout.includes("Overrides:"));
       assert.ok(!waited.stdout.includes("Fake Codex reply"));
       assert.ok(!waited.stdout.includes("[codex] preview:"));
-      const waitedMcp = await mcp.callTool("codex_wait", { jobId, workspace: repo });
+      const waitedMcp = await mcp.callTool("codex_wait", { jobId });
       const terminal = await mcp.callTool("codex_status", { jobId, workspace: repo });
       assert.equal(terminal.content[0].text, waitedMcp.content[0].text);
       const ipcReceipt = waited.stdout.slice(waited.stdout.indexOf("[codex] job " + jobId + " finished:")).trimEnd();
@@ -128,15 +132,17 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.equal(terminal.structuredContent.waitTimedOut, false);
       assert.ok(!JSON.stringify(terminal.structuredContent).includes("Fake Codex reply"));
       assert.equal(terminal.structuredContent.preview, undefined);
-      assert.equal((await mcp.callTool("codex_status", { jobId, lines: 1 })).isError, true);
+      assert.equal((await mcp.callTool("codex_wait", { jobId, workspace: repo })).isError, true);
+      assert.equal((await mcp.callTool("codex_result", { jobId, workspace: repo })).isError, true);
+      assert.equal((await mcp.callTool("codex_status", { jobId, records: 1 })).isError, true);
       assert.equal((await mcp.callTool("codex_status", { jobId, state: "finished" })).isError, true);
       assert.equal((await mcp.callTool("codex_status", { wait: true })).isError, true);
       assert.equal((await mcp.callTool("codex_status", { wait: false })).isError, true);
-      assert.equal((await mcp.callTool("codex_result", { workspace: repo })).isError, true);
-      assert.equal((await mcp.callTool("codex_export_result", { workspace: repo, destPath: "missing.md" })).isError, true);
+      assert.equal((await mcp.callTool("codex_result", {})).isError, true);
+      assert.equal((await mcp.callTool("codex_export_result", { workspace: repo, dest: "missing.md" })).isError, true);
 
       // Now read info, summary (default), and content (window + all) via codex_result
-      const info = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "info" });
+      const info = await mcp.callTool("codex_result", { jobId, mode: "info" });
       assert.equal(info.isError, undefined);
       assert.equal(info.structuredContent.mode, "info");
       assert.equal(info.structuredContent.status, "done");
@@ -144,36 +150,36 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.match(info.content[0].text, /finished: done/);
       assert.ok(!info.content[0].text.includes("Fake Codex reply"));
 
-      const summary = await mcp.callTool("codex_result", { jobId, workspace: repo });
+      const summary = await mcp.callTool("codex_result", { jobId });
       assert.equal(summary.isError, undefined);
       assert.equal(summary.structuredContent.mode, "summary");
       assert.match(summary.content[0].text, /finished: done/);
 
-      const full = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "content", all: true });
+      const full = await mcp.callTool("codex_result", { jobId, mode: "content", all: true });
       assert.equal(full.isError, undefined);
       assert.equal(full.structuredContent.mode, "content");
       assert.match(full.content[0].text, /Fake Codex reply/);
       assert.match(full.content[0].text, /\[codex\] thread confirmed/);
 
-      const slice = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "content", startLine: 1, maxLines: 2 });
+      const slice = await mcp.callTool("codex_result", { jobId, mode: "content", startLine: 1, maxLines: 2 });
       assert.deepEqual(slice.structuredContent.range, { startLine: 1, endLine: 2 });
-      const empty = await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "content", startLine: 50000 });
+      const empty = await mcp.callTool("codex_result", { jobId, mode: "content", startLine: 50000 });
       assert.equal(empty.structuredContent.range, null);
       assert.equal(empty.content[0].text, "");
 
       // Reject window flags outside content and conflicting all + startLine/maxLines
-      assert.equal((await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "summary", startLine: 1 })).isError, true);
-      assert.equal((await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "info", all: false })).isError, true);
-      assert.equal((await mcp.callTool("codex_result", { jobId, workspace: repo, mode: "content", all: true, maxLines: 2 })).isError, true);
+      assert.equal((await mcp.callTool("codex_result", { jobId, mode: "summary", startLine: 1 })).isError, true);
+      assert.equal((await mcp.callTool("codex_result", { jobId, mode: "info", all: false })).isError, true);
+      assert.equal((await mcp.callTool("codex_result", { jobId, mode: "content", all: true, maxLines: 2 })).isError, true);
 
       // Export directly to workspace file
-      const exported = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "docs/codex-out.md" });
+      const exported = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: "docs/codex-out.md" });
       assert.equal(exported.isError, undefined);
       assert.ok(existsSync(join(repo, "docs/codex-out.md")));
       assert.match(readFileSync(join(repo, "docs/codex-out.md"), "utf8"), /Fake Codex reply/);
 
       // Path traversal outside workspace must be rejected
-      const badExport = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: join(tmp, "escaped.md") });
+      const badExport = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: join(tmp, "escaped.md") });
       assert.equal(badExport.isError, true);
       assert.match(badExport.content[0].text, /Refusing to export outside/);
     } finally {
@@ -182,7 +188,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
     }
   });
 
-  it("cancels running Codex job immediately when Background Task wait-client is killed (socket disconnect)", async () => {
+  it("leaves running Codex job active on default wait-client disconnect (cancelOnAbort=false) and cancels when --cancel-on-abort is set", async () => {
     const tmp = makeTempDir();
     const repo = makeGitRepo(join(tmp, "repo"));
     const env = makeFakeEnv(tmp);
@@ -190,6 +196,37 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
     try {
       await mcp.request("initialize", { protocolVersion: "2025-06-18" });
       mcp.notify("notifications/initialized", {});
+
+      // 1. Default wait-client disconnect (cancelOnAbort=false) leaves job running to completion
+      const keepStart = await mcp.callTool("codex_start", {
+        kind: "ask",
+        workspace: repo,
+        session: "conv-keep",
+        prompt: "TRIGGER_SLOW_TURN keep running",
+      });
+      const keepId = keepStart.structuredContent.id;
+      const keepRt = keepStart.structuredContent.runtimeFile;
+      const keepWaiter = spawn(process.execPath, [WAIT_CLIENT, "--runtime", keepRt, keepId], {
+        env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+      });
+      let keepExited = false;
+      const keepClosed = new Promise((r) => keepWaiter.once("close", () => { keepExited = true; r(); }));
+      await new Promise((resolve) => {
+        let seen = "";
+        keepWaiter.stdout.setEncoding("utf8");
+        keepWaiter.stdout.on("data", (d) => {
+          seen += d;
+          if (seen.includes("turn started") || seen.includes("commandExecution")) resolve();
+        });
+        keepWaiter.once("close", resolve);
+        setTimeout(resolve, 2000).unref?.();
+      });
+      if (!keepExited) keepWaiter.kill("SIGKILL");
+      await keepClosed;
+      const keepDone = await mcp.callTool("codex_wait", { jobId: keepId });
+      assert.match(keepDone.content[0].text, /finished: done/, "stopping default wait must NOT cancel the running Codex job");
+
+      // 2. Explicit --cancel-on-abort cancels running Codex job immediately on disconnect
       const started = await mcp.callTool("codex_start", {
         kind: "ask",
         workspace: repo,
@@ -199,7 +236,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       const jobId = started.structuredContent.id;
       const runtimeFile = started.structuredContent.runtimeFile;
 
-      const waiter = spawn(process.execPath, [WAIT_CLIENT, "--runtime", runtimeFile, "--workspace", repo, jobId], {
+      const waiter = spawn(process.execPath, [WAIT_CLIENT, "--runtime", runtimeFile, "--cancel-on-abort", jobId], {
         env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
       });
       let waiterExited = false;
@@ -229,7 +266,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
         await new Promise((r) => setTimeout(r, 150));
       }
       assert.ok(finalStatus, "job should transition to cancelled on wait socket disconnect");
-      const res = await mcp.callTool("codex_result", { jobId, workspace: repo });
+      const res = await mcp.callTool("codex_result", { jobId });
       assert.match(res.content[0].text, /Partial analysis before stop/);
     } finally {
       await mcp.close();
@@ -261,7 +298,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
         kind: "ask", workspace: repo, session: "conv-hand", detach: true, prompt: "first question",
       });
       assert.equal(det.structuredContent.mode, "detached");
-      const wait1 = await mcp.callTool("codex_wait", { jobId: det.structuredContent.id, workspace: repo });
+      const wait1 = await mcp.callTool("codex_wait", { jobId: det.structuredContent.id });
       assert.match(wait1.content[0].text, /finished: done/);
       const thread1 = wait1.structuredContent.threadId;
       assert.ok(thread1);
@@ -291,7 +328,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       const forked = await mcp.callTool("codex_start", {
         kind: "ask", workspace: repo, session: "conv-other", fork: thread1.toUpperCase(), sync: true, prompt: "try alternative",
       });
-      const waitFork = await mcp.callTool("codex_wait", { jobId: forked.structuredContent.id, workspace: repo });
+      const waitFork = await mcp.callTool("codex_wait", { jobId: forked.structuredContent.id });
       const threadFork = waitFork.structuredContent.threadId;
       assert.ok(threadFork && threadFork !== thread1);
 
@@ -299,9 +336,9 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       const trStart = await mcp.callTool("codex_start", {
         kind: "transfer", workspace: repo, session: "conv-hand", sync: true, prompt: "Handoff brief: continue refactor",
       });
-      const trWait = await mcp.callTool("codex_wait", { jobId: trStart.structuredContent.id, workspace: repo });
+      const trWait = await mcp.callTool("codex_wait", { jobId: trStart.structuredContent.id });
       assert.match(trWait.content[0].text, /finished: done/);
-      const trRes = await mcp.callTool("codex_result", { jobId: trStart.structuredContent.id, workspace: repo, mode: "content", all: true });
+      const trRes = await mcp.callTool("codex_result", { jobId: trStart.structuredContent.id, mode: "content", all: true });
       assert.match(trRes.content[0].text, /codex resume /);
       const transferThread = trWait.structuredContent.threadId;
 
@@ -348,11 +385,11 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       const jobsPreview = await mcp.callTool("codex_jobs", { workspace: repo, action: "clean", all: true });
       assert.ok(jobsPreview.structuredContent.candidates.some((c) => c.jobId === trStart.structuredContent.id && c.hasTranscript === true));
       // Presence-based validation on codex_jobs rejects all:false where inapplicable
-      assert.equal((await mcp.callTool("codex_jobs", { workspace: repo, action: "clean", ids: [trStart.structuredContent.id], all: false })).isError, true);
-      assert.equal((await mcp.callTool("codex_jobs", { workspace: repo, action: "delete", ids: [trStart.structuredContent.id], all: false })).isError, true);
-      const jobsDel = await mcp.callTool("codex_jobs", { workspace: repo, action: "delete", ids: [trStart.structuredContent.id] });
+      assert.equal((await mcp.callTool("codex_jobs", { workspace: repo, action: "clean", jobIds: [trStart.structuredContent.id], all: false })).isError, true);
+      assert.equal((await mcp.callTool("codex_jobs", { workspace: repo, action: "delete", jobIds: [trStart.structuredContent.id], all: false })).isError, true);
+      const jobsDel = await mcp.callTool("codex_jobs", { workspace: repo, action: "delete", jobIds: [trStart.structuredContent.id] });
       assert.deepEqual(jobsDel.structuredContent.deleted, [trStart.structuredContent.id]);
-      const trGone = await mcp.callTool("codex_result", { jobId: trStart.structuredContent.id, workspace: repo });
+      const trGone = await mcp.callTool("codex_result", { jobId: trStart.structuredContent.id });
       assert.equal(trGone.isError, true);
       const mixed = await mcp.callTool("codex_conversations", { workspace: repo, action: "delete", ids: [thread1, "deadbeef"] });
       assert.equal(mixed.isError, true);
@@ -384,7 +421,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.deepEqual(deletedFork.structuredContent.deleted, [threadFork]);
       assert.equal(deletedFork.structuredContent.purgedJobs, 1);
       // Purged job result is no longer accessible after deletion
-      const purgedResult = await mcp.callTool("codex_result", { jobId: forked.structuredContent.id, workspace: repo });
+      const purgedResult = await mcp.callTool("codex_result", { jobId: forked.structuredContent.id });
       assert.equal(purgedResult.isError, true);
 
     } finally {
@@ -411,7 +448,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       mcp.child.stdout.on("data", collect);
       const send = (message) => mcp.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
       send({ id: waitReqId, method: "tools/call",
-        params: { name: "codex_wait", arguments: { jobId, workspace: repo, cancelOnAbort: true } } });
+        params: { name: "codex_wait", arguments: { jobId, cancelOnAbort: true } } });
       mcp.notify("notifications/cancelled", { requestId: waitReqId, reason: "user stopped" });
       await mcp.request("ping", {});
       let finalStatus = null;
@@ -493,7 +530,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.equal(removedConvIdArg.isError, true);
       assert.match(removedConvIdArg.content[0].text, /Unknown argument "conversationId"/);
 
-      const emptyJobIds = await mcp.callTool("codex_jobs", { workspace: repo, action: "clean", ids: [] });
+      const emptyJobIds = await mcp.callTool("codex_jobs", { workspace: repo, action: "clean", jobIds: [] });
       assert.equal(emptyJobIds.isError, true);
       assert.match(emptyJobIds.content[0].text, /valid job ID/);
 
@@ -514,13 +551,50 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
       assert.equal(unknownArg.isError, true);
       assert.match(unknownArg.content[0].text, /Unknown argument "bogus"/);
 
-      const wrongKindFlag = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi", base: "main" });
+      const wrongKindFlag = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, prompt: "hi", target: "dirty" });
       assert.equal(wrongKindFlag.isError, true);
       assert.match(wrongKindFlag.content[0].text, /not allowed for ask/);
+
+      const removedBase = await mcp.callTool("codex_start", { kind: "review", workspace: repo, base: "main" });
+      assert.equal(removedBase.isError, true);
+      assert.match(removedBase.content[0].text, /Unknown argument "base"/);
+
+      const commitsWithoutTarget = await mcp.callTool("codex_start", { kind: "review", workspace: repo, commits: "HEAD" });
+      assert.equal(commitsWithoutTarget.isError, true);
+      assert.match(commitsWithoutTarget.content[0].text, /commits requires target="commits"/);
+
+      const targetCommitsNoCommits = await mcp.callTool("codex_start", { kind: "review", workspace: repo, target: "commits" });
+      assert.equal(targetCommitsNoCommits.isError, true);
+      assert.match(targetCommitsNoCommits.content[0].text, /target="commits" requires commits/);
+
+      const advReviewMode = await mcp.callTool("codex_start", { kind: "adversarial-review", workspace: repo, reviewMode: "structured" });
+      assert.equal(advReviewMode.isError, true);
+      assert.match(advReviewMode.content[0].text, /not allowed for adversarial-review/);
 
       const transferResume = await mcp.callTool("codex_start", { kind: "transfer", workspace: repo, prompt: "handoff", resume: true });
       assert.equal(transferResume.isError, true);
       assert.match(transferResume.content[0].text, /not allowed for transfer/);
+
+      // 2a. Strict MCP workspace discipline (zero silent process.cwd() fallback) & uniform presence-based false rejection on codex_start
+      const missingStartWs = await mcp.callTool("codex_start", { kind: "ask", prompt: "hi" });
+      assert.equal(missingStartWs.isError, true);
+      assert.match(missingStartWs.content[0].text, /Missing required argument "workspace"/);
+      const blankStartWs = await mcp.callTool("codex_start", { kind: "ask", workspace: "   ", prompt: "hi" });
+      assert.equal(blankStartWs.isError, true);
+      assert.match(blankStartWs.content[0].text, /workspace cannot be empty/);
+      assert.equal((await mcp.callTool("codex_status", {})).isError, true);
+      assert.equal((await mcp.callTool("codex_status", { scope: "all" })).isError, undefined);
+      assert.equal((await mcp.callTool("codex_cancel", { all: true })).isError, true);
+      assert.equal((await mcp.callTool("codex_conversations", { action: "list", scope: "workspace" })).isError, true);
+      assert.equal((await mcp.callTool("codex_conversations", { action: "clean" })).isError, true);
+      assert.equal((await mcp.callTool("codex_threads", { action: "discover" })).isError, true);
+      assert.equal((await mcp.callTool("codex_threads", { action: "discover", scope: "all" })).isError, undefined);
+      assert.equal((await mcp.callTool("codex_threads", { action: "adopt", threadIds: ["11111111-1111-4111-8111-111111111111"] })).isError, true);
+      assert.equal((await mcp.callTool("codex_jobs", { action: "clean" })).isError, true);
+      assert.equal((await mcp.callTool("codex_jobs", { action: "clean", scope: "all" })).isError, undefined);
+      const transferResumeFalse = await mcp.callTool("codex_start", { kind: "transfer", workspace: repo, prompt: "handoff", resume: false });
+      assert.equal(transferResumeFalse.isError, true);
+      assert.match(transferResumeFalse.content[0].text, /not allowed for transfer/);
 
       // 2b. Verify level & kind are completely decoupled: ask, plan, research, review, and transfer
       // at level="read" produce identical codexConfig (including identical default web_search="cached")
@@ -538,7 +612,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
         ]) {
           const st = await mcp.callTool("codex_start", { kind: k, workspace: repo, sync: true, prompt });
           assert.equal(st.isError, undefined, `${k} failed: ${st.content?.[0]?.text}`);
-          await mcp.callTool("codex_wait", { jobId: st.structuredContent.id, workspace: repo });
+          await mcp.callTool("codex_wait", { jobId: st.structuredContent.id });
           const spec = JSON.parse(readFileSync(jobPaths(st.structuredContent.id).spec, "utf8"));
           readSpecs.push({ kind: k, codexConfig: spec.codexConfig });
         }
@@ -554,24 +628,33 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
         else process.env.AGY_CODEX_HOME = prevHome;
       }
 
-      // 3. Complete one real job to test safe export semantics
-      const okStart = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, sync: true, prompt: "export test" });
+      // 3. Complete one real job to test safe export semantics (including applicable false boolean + cross-workspace export)
+      const okStart = await mcp.callTool("codex_start", { kind: "ask", workspace: repo, detach: false, sync: true, prompt: "export test" });
       assert.equal(okStart.isError, undefined);
       assert.ok(Array.isArray(okStart.structuredContent.waitArgv));
+      assert.ok(!okStart.structuredContent.waitCommand.includes("--workspace"), "waitCommand should omit --workspace for globally unique jobId");
       const jobId = okStart.structuredContent.id;
-      await mcp.callTool("codex_wait", { jobId, workspace: repo });
+      await mcp.callTool("codex_wait", { jobId });
+
+      const otherRepo = makeGitRepo(join(tmp, "repo-other"));
+      const crossStatus = await mcp.callTool("codex_status", { jobId, workspace: otherRepo });
+      assert.equal(crossStatus.isError, undefined);
+      assert.equal(crossStatus.structuredContent.jobId, jobId);
+      const crossExport = await mcp.callTool("codex_export_result", { jobId, workspace: otherRepo, dest: "cross/out.md" });
+      assert.equal(crossExport.isError, undefined);
+      assert.ok(existsSync(join(otherRepo, "cross/out.md")));
 
       // Export rejects overwrite="false" string (type error) and refuses existing file when overwrite=false
-      const badOverwriteType = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md", overwrite: "false" });
+      const badOverwriteType = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: "out.md", overwrite: "false" });
       assert.equal(badOverwriteType.isError, true);
       assert.match(badOverwriteType.content[0].text, /Invalid argument "overwrite"/);
 
-      const exp1 = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md" });
+      const exp1 = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: "out.md" });
       assert.equal(exp1.isError, undefined);
-      const expDup = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md", overwrite: false });
+      const expDup = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: "out.md", overwrite: false });
       assert.equal(expDup.isError, true);
       assert.match(expDup.content[0].text, /Destination already exists/);
-      const expOv = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "out.md", overwrite: true });
+      const expOv = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: "out.md", overwrite: true });
       assert.equal(expOv.isError, undefined);
 
       // Export rejects parent directory symlink escape & leaf symlink (when OS allows creating links)
@@ -582,7 +665,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
         parentLinked = true;
       } catch {}
       if (parentLinked) {
-        const expParentLink = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "escaped-dir/leak.md" });
+        const expParentLink = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: "escaped-dir/leak.md" });
         assert.equal(expParentLink.isError, true);
         assert.match(expParentLink.content[0].text, /symlink|redirected/i);
         assert.equal(existsSync(join(outsideDir, "leak.md")), false);
@@ -597,7 +680,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
         leafLinked = true;
       } catch {}
       if (leafLinked) {
-        const expLeafLink = await mcp.callTool("codex_export_result", { jobId, workspace: repo, destPath: "leaf-link.md", overwrite: true });
+        const expLeafLink = await mcp.callTool("codex_export_result", { jobId, workspace: repo, dest: "leaf-link.md", overwrite: true });
         assert.equal(expLeafLink.isError, true);
         assert.match(expLeafLink.content[0].text, /symlink/i);
         assert.equal(readFileSync(insideTarget, "utf8"), "KEEP_ME\n");
@@ -630,7 +713,7 @@ describe("MCP Server + Background Task WaitServer + decoupled result APIs E2E", 
     try {
       await noSbMcp.request("initialize", { protocolVersion: "2025-06-18" });
       noSbMcp.notify("notifications/initialized", {});
-      const setupNoSb = await noSbMcp.callTool("codex_setup", { workspace: repo });
+      const setupNoSb = await noSbMcp.callTool("codex_setup", {});
       assert.equal(setupNoSb.structuredContent.ready, false);
       assert.match(setupNoSb.content[0].text, /Sandbox: UNAVAILABLE/);
       assert.match(setupNoSb.content[0].text, /Ready: NO/);

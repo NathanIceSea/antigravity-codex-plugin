@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { gitChildEnv, isInside } from "../plugins/codex/scripts/lib/paths.mjs";
 import { effectivePatterns, makePathMatcher, patternsText } from "../plugins/codex/scripts/lib/sensitive.mjs";
-import { changeSummary, diffSnapshots, isSecretEntry, snapshot } from "../plugins/codex/scripts/lib/workspace.mjs";
+import { changeSummary, diffSnapshots, isSecretEntry, parseCommitsSpec, snapshot } from "../plugins/codex/scripts/lib/workspace.mjs";
 import { cleanDir, makeGitRepo, makeTempDir, runGit } from "./helpers.mjs";
 
 describe("sensitive pattern matcher & workspace inspection", () => {
@@ -34,7 +34,7 @@ describe("sensitive pattern matcher & workspace inspection", () => {
     assert.match(patternsText(), /secrets\//);
   });
 
-  it("collects review summaries for uncommitted, --base, and --commit, filters secret entries, and hardens path/git helpers", () => {
+  it("collects review summaries for dirty, staged, unstaged, and commits targets, filters secret entries, and hardens path/git helpers", () => {
     const tmp = makeTempDir();
     try {
       const repo = makeGitRepo(join(tmp, "repo"), {
@@ -46,22 +46,42 @@ describe("sensitive pattern matcher & workspace inspection", () => {
       runGit(repo, ["commit", "-m", "fix add"]);
       const headSha = runGit(repo, ["rev-parse", "HEAD"]).trim();
 
-      const baseSum = changeSummary(repo, { base: "main" });
-      assert.equal(baseSum.files.length, 1);
-      assert.equal(baseSum.files[0].path, "src/calc.js");
+      // parseCommitsSpec handles single, two-dot, three-dot (including right-omitted HEAD), and rejects injection
+      assert.equal(parseCommitsSpec("HEAD").mode, "single");
+      assert.deepEqual(parseCommitsSpec("main..."), {
+        mode: "three-dot", left: "main", right: "HEAD", rightExplicit: false, rightIsHead: true, raw: "main...",
+      });
+      assert.equal(parseCommitsSpec("main..HEAD").mode, "two-dot");
+      assert.throws(() => parseCommitsSpec("-bad"), /must not start with "-"/);
+      assert.throws(() => parseCommitsSpec("main.. --evil"), /whitespace/);
 
-      const commitSum = changeSummary(repo, { commit: headSha });
+      const threeDotSum = changeSummary(repo, { target: "commits", commits: "main..." });
+      assert.equal(threeDotSum.files.length, 1);
+      assert.equal(threeDotSum.files[0].path, "src/calc.js");
+
+      const twoDotSum = changeSummary(repo, { target: "commits", commits: "main..HEAD" });
+      assert.equal(twoDotSum.files.length, 1);
+      assert.equal(twoDotSum.files[0].path, "src/calc.js");
+
+      const commitSum = changeSummary(repo, { target: "commits", commits: headSha });
       assert.equal(commitSum.files.length, 1);
       assert.equal(commitSum.commit, headSha);
 
-      // Uncommitted changes including a secret file
+      // Staged, unstaged, and dirty changes (including an untracked secret file)
       const before = snapshot(repo);
       writeFileSync(join(repo, "src/calc.js"), "export const add = (a, b) => Number(a) + Number(b);\n");
+      runGit(repo, ["add", "src/calc.js"]);
+      writeFileSync(join(repo, "src/calc.js"), "export const add = (a, b) => Number(a) + Number(b) + 0;\n");
       writeFileSync(join(repo, ".env"), "TOP_SECRET=999\n");
       const after = snapshot(repo);
       const changed = diffSnapshots(before, after);
       assert.ok(changed.includes("src/calc.js"));
       assert.ok(changed.includes(".env"));
+
+      const staged = changeSummary(repo, { target: "staged" });
+      assert.deepEqual(staged.files.map((f) => f.path), ["src/calc.js"]);
+      const unstaged = changeSummary(repo, { target: "unstaged" });
+      assert.deepEqual(unstaged.files.map((f) => f.path), ["src/calc.js"]);
 
       const uncomm = changeSummary(repo);
       const isSecret = makePathMatcher();

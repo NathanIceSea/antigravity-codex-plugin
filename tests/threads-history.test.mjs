@@ -372,7 +372,7 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
       assert.ok(inlineBig.text.includes(bigBody), "inline content must return verbatim assistant body");
 
       const exportBig = await threadsCommand({
-        cwd: repo, action: "history", threadId: tidBig, mode: "content", includeToolOutput: true, destPath: "exports/big-history.md",
+        cwd: repo, action: "history", threadId: tidBig, mode: "content", includeToolOutput: true, dest: "exports/big-history.md",
       });
       assert.equal(exportBig.savedTo, canonicalPath(join(repo, "exports/big-history.md")));
       assert.equal(exportBig.turns, undefined);
@@ -385,19 +385,19 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
 
       // Overwrite guard: default false rejects, overwrite=true replaces
       await assert.rejects(
-        () => threadsCommand({ cwd: repo, action: "history", threadId: tidBig, destPath: "exports/big-history.md" }),
+        () => threadsCommand({ cwd: repo, action: "history", threadId: tidBig, dest: "exports/big-history.md" }),
         (e) => e instanceof UserError && /already exists/i.test(e.message),
       );
-      // Default mode with destPath MUST stay "summary" unconditionally (zero parameter-dependent defaults!)
+      // Default mode with dest MUST stay "summary" unconditionally (zero parameter-dependent defaults!)
       const exportDefaultMode = await threadsCommand({
-        cwd: repo, action: "history", threadId: tidArchived, destPath: "exports/big-history.md", overwrite: true,
+        cwd: repo, action: "history", threadId: tidArchived, dest: "exports/big-history.md", overwrite: true,
       });
       assert.equal(exportDefaultMode.mode, "summary");
       assert.match(readFileSync(join(repo, "exports/big-history.md"), "utf8"), /Archived codex answer/);
 
       // Export root security: MUST reject remote thread.cwd (otherRepo) and other conversation's artifact dir, while allowing caller's own artifact dir
       await assert.rejects(
-        () => threadsCommand({ cwd: repo, action: "history", threadId: tid, destPath: join(otherRepo, "escape.md") }),
+        () => threadsCommand({ cwd: repo, action: "history", threadId: tid, dest: join(otherRepo, "escape.md") }),
         (e) => e instanceof UserError && /Refusing to export outside/i.test(e.message),
       );
       const myArtDir = join(env.AGY_APP_DATA_DIR, "brain", "conv-mine");
@@ -407,13 +407,13 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
       recordHostSession({ conversationId: "conv-mine", artifactDirectoryPath: myArtDir, workspacePaths: [repo] });
       recordHostSession({ conversationId: "conv-other", artifactDirectoryPath: otherArtDir, workspacePaths: [repo] });
       const okArt = await threadsCommand({
-        cwd: repo, session: "conv-mine", action: "history", threadId: tid, destPath: join(myArtDir, "hist.md"),
+        cwd: repo, session: "conv-mine", action: "history", threadId: tid, dest: join(myArtDir, "hist.md"),
       });
       assert.equal(okArt.savedTo, canonicalPath(join(myArtDir, "hist.md")));
       assert.equal(existsSync(join(myArtDir, "hist.md")), true);
       await assert.rejects(
         () => threadsCommand({
-          cwd: repo, session: "conv-mine", action: "history", threadId: tid, destPath: join(otherArtDir, "steal.md"),
+          cwd: repo, session: "conv-mine", action: "history", threadId: tid, dest: join(otherArtDir, "steal.md"),
         }),
         (e) => e instanceof UserError && /Refusing to export outside/i.test(e.message),
       );
@@ -423,7 +423,7 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
         const linkPath = join(repo, "exports/sym.md");
         symlinkSync(join(otherRepo, "target.md"), linkPath);
         await assert.rejects(
-          () => threadsCommand({ cwd: repo, action: "history", threadId: tid, destPath: "exports/sym.md", overwrite: true }),
+          () => threadsCommand({ cwd: repo, action: "history", threadId: tid, dest: "exports/sym.md", overwrite: true }),
           (e) => e instanceof UserError && /symlink/i.test(e.message),
         );
       } catch (e) {
@@ -456,7 +456,7 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "history", threadId: tid, mode: "content", all: true, startTurn: 1 }), (e) => e instanceof ArgError);
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "history", threadId: tid, mode: "content", all: true, maxTurns: 2 }), (e) => e instanceof ArgError);
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "history", threadId: tid, overwrite: true }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "history", threadId: tid, ids: [tid] }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "history", threadId: tid, threadIds: [tid] }), (e) => e instanceof ArgError);
     });
 
     // 9. CLI & MCP end-to-end history checks
@@ -467,7 +467,7 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
     assert.match(cliHist.stdout, /Turn #1/);
     assert.match(cliHist.stdout, /Turn #3/);
 
-    const cliSave = spawnSync(process.execPath, [COMPANION, "threads", "history", tid, "--mode", "content", "--all", "--save-to", "exports/cli-hist.md"], {
+    const cliSave = spawnSync(process.execPath, [COMPANION, "threads", "history", tid, "--mode", "content", "--all", "--dest", "exports/cli-hist.md"], {
       cwd: repo, env, encoding: "utf8", windowsHide: true,
     });
     assert.equal(cliSave.status, 0, cliSave.stderr);
@@ -483,7 +483,7 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
 
     const cliArtExport = spawnSync(
       process.execPath,
-      [COMPANION, "threads", "history", tid, "--session", "conv-mine", "--save-to", join(env.AGY_APP_DATA_DIR, "brain", "conv-mine", "cli-hist.md")],
+      [COMPANION, "threads", "history", tid, "--session", "conv-mine", "--dest", join(env.AGY_APP_DATA_DIR, "brain", "conv-mine", "cli-hist.md")],
       { cwd: repo, env, encoding: "utf8", windowsHide: true },
     );
     assert.equal(cliArtExport.status, 0, cliArtExport.stderr);
@@ -499,7 +499,7 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
       assert.deepEqual(mcpHist.structuredContent.range, { startTurn: 3, endTurn: 3 });
 
       const mcpExport = await mcp.callTool("codex_threads", {
-        action: "history", workspace: repo, threadId: tid, mode: "content", all: true, destPath: "exports/mcp-hist.md",
+        action: "history", workspace: repo, threadId: tid, mode: "content", all: true, dest: "exports/mcp-hist.md",
       });
       assert.equal(Boolean(mcpExport.isError), false);
       assert.equal(mcpExport.structuredContent.savedTo, canonicalPath(join(repo, "exports/mcp-hist.md")));
@@ -598,7 +598,7 @@ test("result refactor: info/summary/content modes, 0-line empty output, cancelNo
       // info, summary, content(all), and export MUST agree to the exact byte and line count!
       const cInfo = await getJobResult({ cwd: repo, id: jCancel, mode: "info" });
       const cSum = await getJobResult({ cwd: repo, id: jCancel, mode: "summary" });
-      const cExp = exportJobResult({ cwd: repo, id: jCancel, destPath: "exports/cancel-exact.md" });
+      const cExp = exportJobResult({ cwd: repo, id: jCancel, dest: "exports/cancel-exact.md" });
       assert.equal(cInfo.totalBytes, cAll.totalBytes);
       assert.equal(cSum.totalBytes, cAll.totalBytes);
       assert.equal(cExp.bytes, cAll.totalBytes);
@@ -629,8 +629,9 @@ test("result refactor: info/summary/content modes, 0-line empty output, cancelNo
       await assert.rejects(() => getJobResult({ cwd: repo, id: jMulti, mode: "content", all: true, startLine: 1 }), (e) => e instanceof ArgError);
       await assert.rejects(() => getJobResult({ cwd: repo, id: jMulti, mode: "content", all: true, maxLines: 10 }), (e) => e instanceof ArgError);
 
-      // 5. CLI `result` rejects removed `--save-to`/`--overwrite` and inapplicable `--all`; `export <jobId> <path>` handles file export
+      // 5. CLI `result` rejects `--dest`/`--save-to`/`--overwrite` and inapplicable `--all`; `export <jobId> <dest>` handles file export
       for (const badArgs of [
+        ["result", jMulti, "--dest", "out.md"],
         ["result", jMulti, "--save-to", "out.md"],
         ["result", jMulti, "--overwrite"],
         ["result", jMulti, "--all"],
@@ -740,7 +741,7 @@ test("audit regressions: deep pagination (>50 pages), 6-turn on-demand hydration
       assert.match(info101.text, /Turn #101/);
 
       const export101 = await threadsCommand({
-        cwd: repo, action: "history", threadId: tid101, mode: "content", all: true, destPath: "exports/full-101.md",
+        cwd: repo, action: "history", threadId: tid101, mode: "content", all: true, dest: "exports/full-101.md",
       });
       assert.equal(export101.totalTurns, 101);
       assert.deepEqual(export101.range, { startTurn: 1, endTurn: 101 });
@@ -751,7 +752,7 @@ test("audit regressions: deep pagination (>50 pages), 6-turn on-demand hydration
       assert.equal(manyItems.turns[0].toolCounts.commands, 103);
       assert.match(manyItems.text, /Done 103 commands/);
       const expItems = await threadsCommand({
-        cwd: repo, action: "history", threadId: tidManyItems, mode: "content", includeToolOutput: true, destPath: "exports/full-items.md",
+        cwd: repo, action: "history", threadId: tidManyItems, mode: "content", includeToolOutput: true, dest: "exports/full-items.md",
       });
       assert.equal(expItems.totalTurns, 1);
       assert.match(readFileSync(join(repo, "exports/full-items.md"), "utf8"), /out 103/);

@@ -50,11 +50,11 @@ function printHelp() {
     "",
     "Run commands:   ask | plan | research | review | adversarial-review | rescue | transfer",
     "Job commands:   status [jobId] | result <jobId> [--mode <info|summary|content>] [--start-line <n> --max-lines <n>|--all]",
-    "                export <jobId> <path> [--overwrite] | cancel <jobId [--force] | --all>",
+    "                export <jobId> <dest> [--overwrite] | cancel <jobId [--force] | --all>",
     "                jobs <clean|delete>",
     "Status list:    --state <all|active|finished> --category <all|conversation|standalone>",
-    "                [--scope <workspace|all> | --thread-id <uuid>] --lines <count>",
-    "Single status:  --wait [--max-wait-sec <seconds>]",
+    "                [--scope <workspace|all> | --thread-id <uuid>] --records <1..2000>",
+    "Single status:  --wait [--timeout <seconds>]",
     "Conversations:  conversations [list|show <uuid>|release <uuid...>|clean|delete <uuid...>]",
     "                (plugin-tracked conversations only;",
     "                 list: --scope <session|workspace|all> [--session <id>];",
@@ -62,10 +62,10 @@ function printHelp() {
     "                 clean: [--scope <workspace|all>] [--older-than <dur>|--all] | <uuid...>;",
     "                 release and delete also purge associated plugin jobs and unexported outputs)",
     "Codex threads:  threads <discover|adopt <uuid...>|history <uuid>>",
-    "                (discover: [--scope <workspace|all>] [--lines <1..100>];",
+    "                (discover: [--scope <workspace|all>] [--records <1..100>];",
     "                 adopt: [--force] <uuid...>;",
     "                 history: [--mode <info|summary|content>] [--start-turn <n> --max-turns <n>|--all]",
-    "                          [--include-tool-output] [--save-to <path> [--overwrite]])",
+    "                          [--include-tool-output] [--dest <path> [--overwrite]])",
     "Standalone:     jobs clean [--scope <workspace|all>] [--older-than <dur>|--all] | jobs clean <jobId...>",
     "                jobs delete <jobId...>",
     "Models & setup: models [--refresh] | model [slug|alias|default] [--effort <e>] | setup [--probe] [--doctor]",
@@ -74,8 +74,9 @@ function printHelp() {
     "Common run options: --read | --write | --auto | --model <m> | --effort <e> |",
     "                    --resume [uuid] | --fork <uuid> | --detach | --sync | --timeout <s> |",
     "                    --web-search <live|cached|disabled> (default: cached for read/write, live for auto;",
-    "                    Antigravity /codex research passes live) | --base <ref> | --commit <sha> |",
-    "                    --native-review | --source <transcript.jsonl>",
+    "                    Antigravity /codex research passes live) | --dirty | --staged | --unstaged |",
+    "                    --commits <rev|from..to|base...head> | --review-mode <structured|codex> |",
+    "                    --source <transcript.jsonl>",
     "Global transport:   --cwd <dir> | --session <id> | --input <file>",
     "Place request text after the final --prompt option. Use one quoted argument",
     "or an --input file for exact whitespace. Multiple arguments are joined with a space.",
@@ -122,12 +123,12 @@ async function main() {
         cwd: transport.cwd ? cwd : null,
         id: positionals[0] ?? null,
         wait: flags.wait ? true : undefined,
-        lines: flags.lines === undefined ? undefined : parseSeconds(flags.lines, "lines", ""),
+        records: flags.records === undefined ? undefined : parseSeconds(flags.records, "records", ""),
         state: flags.state,
         category: flags.category,
         threadId: flags["thread-id"],
         scope: flags.scope,
-        maxWaitSec: flags["max-wait-sec"] === undefined ? undefined : parseSeconds(flags["max-wait-sec"], "max-wait-sec"),
+        timeout: flags.timeout === undefined ? undefined : parseSeconds(flags.timeout, "timeout"),
       });
       out(res.text);
       return 0;
@@ -150,12 +151,12 @@ async function main() {
     if (sub === "export") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
       if (positionals.length !== 2) {
-        throw new ArgError("Usage: export <jobId> <path> [--overwrite]");
+        throw new ArgError("Usage: export <jobId> <dest> [--overwrite]");
       }
       const exp = exportJobResult({
-        cwd: transport.cwd ? cwd : null,
+        cwd,
         id: positionals[0],
-        destPath: positionals[1],
+        dest: positionals[1],
         overwrite: Boolean(flags.overwrite),
         session,
       });
@@ -229,8 +230,8 @@ async function main() {
         cwd,
         action: first,
         scope: flags.scope,
-        lines: flags.lines === undefined ? undefined : parseSeconds(flags.lines, "lines", ""),
-        ids: first === "adopt" ? rest : (first === "discover" && rest.length ? rest : undefined),
+        records: flags.records === undefined ? undefined : parseSeconds(flags.records, "records", ""),
+        threadIds: first === "adopt" ? rest : (first === "discover" && rest.length ? rest : undefined),
         force: flags.force ? true : undefined,
         threadId: first === "history" ? rest[0] : undefined,
         mode: flags.mode,
@@ -238,7 +239,7 @@ async function main() {
         maxTurns: flags["max-turns"] === undefined ? undefined : parseSeconds(flags["max-turns"], "max-turns", ""),
         all: flags.all ? true : undefined,
         includeToolOutput: flags["include-tool-output"] ? true : undefined,
-        destPath: flags["save-to"],
+        dest: flags.dest,
         overwrite: flags.overwrite ? true : undefined,
         session,
       }, { controlPlane: cp });
@@ -257,7 +258,7 @@ async function main() {
         cwd: transport.cwd ? cwd : null,
         action: first,
         scope: flags.scope,
-        ids: rawIds.length ? rawIds : undefined,
+        jobIds: rawIds.length ? rawIds : undefined,
         olderThan: flags["older-than"],
         all: flags.all ? true : undefined,
       });
@@ -267,7 +268,7 @@ async function main() {
 
     if (sub === "setup") {
       const { flags } = readAdminInput(sub, transport, tokens);
-      const res = await setupCommand({ cwd, probe: Boolean(flags.probe), doctor: Boolean(flags.doctor), session }, { controlPlane: cp });
+      const res = await setupCommand({ probe: Boolean(flags.probe), doctor: Boolean(flags.doctor), session }, { controlPlane: cp });
       out(res.text);
       return res.ready ? 0 : 1;
     }

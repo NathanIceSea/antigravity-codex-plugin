@@ -204,11 +204,11 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       assert.equal(existsSync(i1.runtimeFile), false);
       assert.equal(existsSync(i2.runtimeFile), true);
 
-      // Malformed percent encoding & out-of-range maxWaitSec return 400 cleanly (no unhandled throw)
+      // Malformed percent encoding & out-of-range timeout return 400 cleanly (no unhandled throw)
       const h = { Authorization: `Bearer ${s2.token}` };
       const badPct = await httpOnSocket(i2.socketPath, "/jobs/%E0%A4%A/wait", h);
       assert.equal(badPct.statusCode, 400);
-      const badMax = await httpOnSocket(i2.socketPath, `/jobs/20261204-010203-0123456789abcdef/wait?maxWaitSec=${MAX_TIMEOUT_SEC + 1}`, h);
+      const badMax = await httpOnSocket(i2.socketPath, `/jobs/20261204-010203-0123456789abcdef/wait?timeout=${MAX_TIMEOUT_SEC + 1}`, h);
       assert.equal(badMax.statusCode, 400);
 
       // wait-client works with explicit --runtime even when AGY_CODEX_HOME/AGY_CODEX_DATA_DIR are NOT inherited
@@ -224,7 +224,7 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       delete cleanEnv.AGY_CODEX_DATA_DIR;
       delete cleanEnv.PLUGIN_DATA;
       const clientRes = await new Promise((resolve) => {
-        const c = spawn(process.execPath, [WAIT_CLIENT, "--runtime", i2.runtimeFile, "--workspace", repo, jid], {
+        const c = spawn(process.execPath, [WAIT_CLIENT, "--runtime", i2.runtimeFile, jid], {
           env: cleanEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
         });
         let stdout = "", stderr = "";
@@ -740,7 +740,7 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     unlinkSync(jobPaths(concJob).lock);
 
     // Explicit `jobs delete` deletes the unattached job and clears its pendingJobPurges entry
-    const manualDel = await jobsCommand({ cwd: repo, action: "delete", ids: [concJob] });
+    const manualDel = await jobsCommand({ cwd: repo, action: "delete", jobIds: [concJob] });
     assert.deepEqual(manualDel.deleted, [concJob]);
     assert.equal(existsSync(jobPaths(concJob).dir), false);
     assert.equal(ledger.hasPendingJobPurges(), false);

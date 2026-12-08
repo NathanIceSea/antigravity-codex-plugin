@@ -218,7 +218,7 @@ test("discover filters tracked/archived/subagent/ephemeral, matches subdirectori
       assert.equal(statSync(ledgerPath).mtimeMs, beforeMtime);
 
       // Truncation with lines=1 preserves totalMatched and sorts by updatedAtMs desc first
-      const truncated = await threadsCommand({ cwd: repoA, action: "discover", lines: 1 });
+      const truncated = await threadsCommand({ cwd: repoA, action: "discover", records: 1 });
       assert.equal(truncated.totalMatched, 2);
       assert.equal(truncated.truncated, true);
       assert.deepEqual(truncated.threads.map((t) => t.id), [tTransfer]);
@@ -275,7 +275,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
     await withEnv(env, async () => {
       // Invalid UUID in batch rejects entire batch before any write
       await assert.rejects(
-        () => threadsCommand({ cwd: repoA, action: "adopt", ids: [tGood, "not-a-uuid"] }),
+        () => threadsCommand({ cwd: repoA, action: "adopt", threadIds: [tGood, "not-a-uuid"] }),
         (e) => e instanceof ArgError,
       );
       assert.equal(ledger.isTracked(tGood), false);
@@ -285,7 +285,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
         cwd: repoA,
         action: "adopt",
         session: "conv-agy-1",
-        ids: [tGood.toUpperCase(), tGood, tArchived, tSubagent, tEph, tOtherWs, tDeletedCwd, tNotFound],
+        threadIds: [tGood.toUpperCase(), tGood, tArchived, tSubagent, tEph, tOtherWs, tDeletedCwd, tNotFound],
       });
       assert.deepEqual(res1.adopted, [tGood]);
       assert.equal(res1.workspace, repoA);
@@ -321,7 +321,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
         action: "adopt",
         session: "conv-other",
         force: true,
-        ids: [tGood],
+        threadIds: [tGood],
       });
       assert.deepEqual(resAlready.alreadyTracked, [tGood]);
       assert.deepEqual(resAlready.adopted, []);
@@ -339,7 +339,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
         action: "adopt",
         session: "conv-agy-2",
         force: true,
-        ids: [tOtherWs, tDeletedCwd, tArchived, tSubagent, tEph],
+        threadIds: [tOtherWs, tDeletedCwd, tArchived, tSubagent, tEph],
       });
       assert.deepEqual(resForce.adopted, [tOtherWs, tDeletedCwd]);
       assert.equal(resForce.skipped.length, 3);
@@ -350,7 +350,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
 
       // Codex regression #3: archived unknown + sourceKinds fallback fails closed as verification_unavailable
       await withEnv({ FAKE_CODEX_REJECT_SOURCE_KINDS: "1", FAKE_CODEX_OMIT_IDS: tOmitted }, async () => {
-        const resDegraded = await threadsCommand({ cwd: repoA, action: "adopt", ids: [tOmitted] });
+        const resDegraded = await threadsCommand({ cwd: repoA, action: "adopt", threadIds: [tOmitted] });
         assert.deepEqual(resDegraded.adopted, []);
         assert.equal(resDegraded.failed.length, 1);
         assert.match(resDegraded.failed[0].error, /verification_unavailable/);
@@ -380,7 +380,7 @@ test("regression: historical pre-adopt orphan job stays standalone, never hijack
       assert.ok(claimJob(orphanJobId, { pid: process.pid, nonce: "orp1" }));
       assert.ok(finishJob(orphanJobId, "orp1", { status: "done", threadId: tAdopted, outputFile: "output.md" }));
 
-      const adoptRes = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-1", ids: [tAdopted] });
+      const adoptRes = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-1", threadIds: [tAdopted] });
       assert.deepEqual(adoptRes.adopted, [tAdopted]);
 
       // 1. Orphan stays standalone in status and jobs clean (and can now be queried with threadId + category=standalone!)
@@ -448,7 +448,7 @@ test("regression: adopted transfer thread keeps original transfer job and transc
       assert.equal(existsSync(jobPaths(trJobId).transcriptDir), true);
 
       // Adopt the transfer thread
-      const adopt1 = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-tr", ids: [trTid] });
+      const adopt1 = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-tr", threadIds: [trTid] });
       assert.deepEqual(adopt1.adopted, [trTid]);
 
       // status --thread-id shows transfer job as standalone (also with category=standalone); category=conversation excludes it; show has Jobs: (none)
@@ -472,7 +472,7 @@ test("regression: adopted transfer thread keeps original transfer job and transc
 
       // Re-adopt, run one managed ask turn, then delete the thread:
       // managed ask job IS purged, while original transfer job + transcript copy STILL survive!
-      const adopt2 = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-tr", ids: [trTid] });
+      const adopt2 = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-tr", threadIds: [trTid] });
       assert.deepEqual(adopt2.adopted, [trTid]);
       const prepAsk = await prepareRun("ask", { cwd: repo, session: "conv-tr", flags: { resume: trTid }, text: "follow up" });
       const resAsk = await executeJob(prepAsk.root, prepAsk.id);
@@ -488,7 +488,7 @@ test("regression: adopted transfer thread keeps original transfer job and transc
       assert.equal(readable2.ready, true);
 
       // Standalone jobs delete removes the transfer job explicitly
-      const jDel = await jobsCommand({ cwd: repo, action: "delete", ids: [trJobId] });
+      const jDel = await jobsCommand({ cwd: repo, action: "delete", jobIds: [trJobId] });
       assert.deepEqual(jDel.deleted, [trJobId]);
       assert.equal(existsSync(jobPaths(trJobId).dir), false);
     });
@@ -531,7 +531,7 @@ test("regression: per-thread lock serializes in-flight delete and concurrent ado
 
         // Concurrently fire release + adopt on the same UUID; both MUST wait behind the thread lock!
         let adoptDone = false;
-        const adoptPromise = threadsCommand({ cwd: repo, action: "adopt", ids: [tid] }).then((r) => {
+        const adoptPromise = threadsCommand({ cwd: repo, action: "adopt", threadIds: [tid] }).then((r) => {
           adoptDone = true;
           return r;
         });
@@ -573,21 +573,21 @@ test("CLI and MCP enforce strict discover/adopt parameter matrices and ambient s
 
       // Service-level parameter matrix on threadsCommand
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", scope: "session" }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", ids: [] }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", threadIds: [] }), (e) => e instanceof ArgError);
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", threadId: tid }), (e) => e instanceof ArgError);
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", all: false }), (e) => e instanceof ArgError);
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", force: true }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", lines: 0 }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", lines: 101 }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", records: 0 }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "discover", records: 101 }), (e) => e instanceof ArgError);
 
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", ids: [] }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", ids: [tid], scope: "workspace" }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", ids: [tid], lines: 5 }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", ids: [tid], all: false }), (e) => e instanceof ArgError);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", ids: [tid], mode: "summary" }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", threadIds: [] }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", threadIds: [tid], scope: "workspace" }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", threadIds: [tid], records: 5 }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", threadIds: [tid], all: false }), (e) => e instanceof ArgError);
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", threadIds: [tid], mode: "summary" }), (e) => e instanceof ArgError);
       // Batch cap (> 100 unique UUIDs)
       const overCap = Array.from({ length: 101 }, (_, i) => `77777777-7777-4777-8777-${String(i + 1).padStart(12, "0")}`);
-      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", ids: overCap }), (e) => e instanceof ArgError && /at most 100/i.test(e.message));
+      await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", threadIds: overCap }), (e) => e instanceof ArgError && /at most 100/i.test(e.message));
     });
 
     // Ambient CLI transport `--session` is ignored on threads discover, bound as host session on threads adopt;
@@ -623,7 +623,7 @@ test("CLI and MCP enforce strict discover/adopt parameter matrices and ambient s
       const oldConvDisc = await mcp.callTool("codex_conversations", { action: "discover", workspace: repo });
       assert.equal(oldConvDisc.isError, true);
 
-      const disc = await mcp.callTool("codex_threads", { action: "discover", workspace: repo, lines: 10, session: "mcp-conv-9" });
+      const disc = await mcp.callTool("codex_threads", { action: "discover", workspace: repo, records: 10, session: "mcp-conv-9" });
       assert.equal(Boolean(disc.isError), false);
       assert.deepEqual(disc.structuredContent.threads.map((t) => t.id), [tid]);
 
@@ -631,7 +631,7 @@ test("CLI and MCP enforce strict discover/adopt parameter matrices and ambient s
         action: "adopt",
         workspace: repo,
         session: "mcp-conv-9",
-        ids: [tid],
+        threadIds: [tid],
       });
       assert.equal(Boolean(adopt.isError), false);
       assert.deepEqual(adopt.structuredContent.adopted, [tid]);
@@ -677,7 +677,7 @@ test("regression: mid-batch archive race, absent-from-both fail-closed, included
         return res;
       };
       try {
-        const raceRes = await threadsCommand({ cwd: repo, action: "adopt", ids: [tA, tB] }, { controlPlane: cp });
+        const raceRes = await threadsCommand({ cwd: repo, action: "adopt", threadIds: [tA, tB] }, { controlPlane: cp });
         assert.deepEqual(raceRes.adopted, []);
         assert.equal(raceRes.skipped.some((s) => s.id === tA && /archived/i.test(s.reason)), true);
         assert.equal(raceRes.skipped.some((s) => s.id === tB && /archived/i.test(s.reason)), true);
@@ -688,7 +688,7 @@ test("regression: mid-batch archive race, absent-from-both fail-closed, included
 
       // 2. Absent from BOTH complete partitions while thread/read returns exists (archived: null) -> verification_unavailable (not falsely "archived")
       await withEnv({ FAKE_CODEX_OMIT_IDS: tAbsentBoth }, async () => {
-        const absentRes = await threadsCommand({ cwd: repo, action: "adopt", ids: [tAbsentBoth] });
+        const absentRes = await threadsCommand({ cwd: repo, action: "adopt", threadIds: [tAbsentBoth] });
         assert.deepEqual(absentRes.adopted, []);
         assert.deepEqual(absentRes.skipped, []);
         assert.equal(absentRes.failed.length, 1);
@@ -698,7 +698,7 @@ test("regression: mid-batch archive race, absent-from-both fail-closed, included
 
       // 3. includedThreadIds rejected with -32602 falls back cleanly to full partition pagination
       await withEnv({ FAKE_CODEX_REJECT_INCLUDED_IDS: "1" }, async () => {
-        const fbRes = await threadsCommand({ cwd: repo, action: "adopt", ids: [tFallback] });
+        const fbRes = await threadsCommand({ cwd: repo, action: "adopt", threadIds: [tFallback] });
         assert.deepEqual(fbRes.adopted, [tFallback]);
         assert.equal(ledger.isTracked(tFallback), true);
       });
@@ -718,7 +718,7 @@ test("regression: mid-batch archive race, absent-from-both fail-closed, included
       rawBefore.pendingJobPurges[0].workspace = join(dir, "mismatch-workspace");
       writeFileSync(ledgerFile, JSON.stringify(rawBefore, null, 2), "utf8");
 
-      const blockedAdopt = await threadsCommand({ cwd: repo, action: "adopt", ids: [tPurgeBlocked] });
+      const blockedAdopt = await threadsCommand({ cwd: repo, action: "adopt", threadIds: [tPurgeBlocked] });
       assert.deepEqual(blockedAdopt.adopted, []);
       assert.equal(blockedAdopt.skipped.some((s) => s.id === tPurgeBlocked && /cleanup is still pending/i.test(s.reason)), true);
       assert.equal(ledger.listPendingJobPurges().some((e) => e.id === stuckJobId), true);
@@ -727,7 +727,7 @@ test("regression: mid-batch archive race, absent-from-both fail-closed, included
       const rawFix = JSON.parse(readFileSync(ledgerFile, "utf8"));
       rawFix.pendingJobPurges[0].workspace = repo;
       writeFileSync(ledgerFile, JSON.stringify(rawFix, null, 2), "utf8");
-      const unblockedAdopt = await threadsCommand({ cwd: repo, action: "adopt", ids: [tPurgeBlocked] });
+      const unblockedAdopt = await threadsCommand({ cwd: repo, action: "adopt", threadIds: [tPurgeBlocked] });
       assert.deepEqual(unblockedAdopt.adopted, [tPurgeBlocked]);
       assert.equal(ledger.listPendingJobPurges().some((e) => e.id === stuckJobId), false);
       assert.equal(existsSync(jobPaths(stuckJobId).dir), false);
@@ -794,7 +794,7 @@ test("regression: cross-process thread lock serializes release/adopt and AbortSi
       assert.match(childOut, new RegExp(`Released: ${tid}`));
       assert.equal(ledger.isTracked(tid), false);
 
-      const reAdopt = await threadsCommand({ cwd: repo, action: "adopt", force: true, ids: [tid] });
+      const reAdopt = await threadsCommand({ cwd: repo, action: "adopt", force: true, threadIds: [tid] });
       assert.deepEqual(reAdopt.adopted, [tid]);
       assert.equal(ledger.isTracked(tid), true);
     });

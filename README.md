@@ -20,7 +20,7 @@ When you run a `/codex` command (or ask in plain language), `agy-codex` starts a
 searches, writes an answer, and exits. Antigravity stays responsive while Codex works, shows live
 progress in **Background Tasks**, and wakes up automatically when the job ends.
 
-Three core concepts control every run:
+Core concepts controlling every run:
 
 - **Access level (`read`, `write`, or `auto`):** decides whether Codex can edit files, run
   mutating commands, or use your configured external MCP servers. Each job applies its level
@@ -94,7 +94,7 @@ Common slash commands:
 /codex ask Where does this repository invalidate its cache?
 /codex plan
 /codex research What are the trade-offs between Node's built-in test runner and Vitest?
-/codex review --base main
+/codex review --commits main...
 /codex adversarial-review focus on cancellation races and error recovery
 /codex rescue Fix the add() bug in calc.js and verify with npm test
 /codex transfer
@@ -102,8 +102,8 @@ Common slash commands:
 
 Natural language works the same way across Antigravity: *"Have Codex write an independent plan for
 this refactor and save it to docs/codex-plan.md for me to read first"*, *"Resume the last Codex
-thread at --write level and apply finding #2"*, or *"Fork that Codex thread to try an event-driven
-alternative"*.
+thread at --write level and apply the caching finding"*, or *"Fork that Codex thread to try an
+event-driven alternative"*.
 
 `/codex plan` and `/codex transfer` work without extra arguments: Antigravity writes a brief from
 the current conversation. For `/codex plan`, the brief states only goals, constraints, and
@@ -126,18 +126,18 @@ A review without focus can omit `--prompt`.
 
 ### What you see during a run
 
-1. **Start line** (printed before waiting):
+- **Start line** (printed before waiting):
 
 ```text
 [codex] starting ask · gpt-5.4-high (Codex default) · read
 ```
 
-2. **Completion receipt** (returned when the Background Task finishes): status, elapsed time,
-   model and effort, thread ID, output size, workspace changes, review verdict and finding counts,
-   blocked actions, retries, and exit diagnostics. The receipt contains no answer text.
-3. **Info lines** (appended to the saved Markdown output, prefixed with `[codex]`): thread-confirmed
-   model and effort, requested values, any observed model rerouting, access level, thread and job
-   IDs, blocked actions, workspace file changes, observed Git `HEAD` changes, and run warnings.
+- **Completion receipt** (returned when the Background Task finishes): status, elapsed time,
+  model and effort, thread ID, output size, workspace changes, review verdict and finding counts,
+  blocked actions, retries, and exit diagnostics. The receipt contains no answer text.
+- **Info lines** (appended to the saved Markdown output, prefixed with `[codex]`): thread-confirmed
+  model and effort, requested values, any observed model rerouting, access level, thread and job
+  IDs, blocked actions, workspace file changes, observed Git `HEAD` changes, and run warnings.
 
 ## Commands and options
 
@@ -146,8 +146,8 @@ A review without focus can omit `--prompt`.
 | `/codex ask` | One-shot question about code or design | `read` |
 | `/codex plan` | Independent blind plan, compared side by side with Antigravity's | `read` |
 | `/codex research` | Web-sourced research with citations (Antigravity skill passes `--web-search live`; standalone CLI inherits `read`'s `cached` default unless `--web-search live` is given) | `read` |
-| `/codex review` | Structured review of uncommitted changes, `--base <ref>`, or `--commit <sha>` | `read` (locked) |
-| `/codex adversarial-review` | Challenge design, assumptions, and failure scenarios (same Git scope) | `read` (locked) |
+| `/codex review` | Structured (or `--review-mode codex`) review of a Git change (`--dirty` default, `--staged`, `--unstaged`, or `--commits <rev\|A..B\|ref...B>`) | `read` (locked) |
+| `/codex adversarial-review` | Adversarial challenge of a Git change (same Git targets; for other audits, pick an appropriate command and level) | `read` (locked) |
 | `/codex rescue` | Delegate a scoped edit inside the workspace and verify it | `write` |
 | `/codex transfer` | Hand current work + transcript copy over to `codex resume <id>` | `read` first turn (locked) |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | Inspect/filter jobs, read output into chat, export to a file, or stop jobs | - |
@@ -166,12 +166,12 @@ A review without focus can omit `--prompt`.
 | `--resume [uuid]` | Continue a plugin-tracked conversation by full UUID, or select the latest eligible conversation when omitted. |
 | `--fork <uuid>` | Branch a plugin-tracked conversation by full UUID. |
 | `--detach` / `--sync` | Run as a detached background worker, or block synchronously on MCP `codex_wait`. |
-| `--timeout <seconds>` | Optional job time limit (20s to 86400s). Omitted means no timeout. |
-| `--base <ref>` / `--commit <sha>` | Review committed changes against a base ref or a single commit. |
-| `--native-review` | Use Codex's native `review/start` on a fresh review with a standard target (no focus text, explicit `--effort`, `--resume`, or `--fork`). |
+| `--timeout <seconds>` | Optional timeout in seconds: job limit (`20..86400`, interrupts job on expiry) on run commands; wait limit (`1..86400`, stops waiting without cancelling job) on `status --wait` and `codex_wait`. Omitted means no timeout. |
+| `--dirty` / `--staged` / `--unstaged` / `--commits <revspec>` | Review target (`review` and `adversarial-review`; omitted defaults to `--dirty`; `--commits` accepts `<rev>`, `<A>..<B>`, or `<ref>...<B>`). |
+| `--review-mode <structured\|codex>` | Review execution mode (`review` only; default `structured` schema review; `codex` uses native `review/start` on fresh `dirty`, `<rev>`, or `<ref>...HEAD` / `<ref>...` without focus, `--effort`, `--resume`, or `--fork`). |
 | `--web-search <live\|cached\|disabled>` | Override Codex's native web search mode for this run. |
 | `--source <transcript.jsonl>` | Explicit Antigravity transcript path for `/codex transfer`. |
-| `--save-to <path>` / `--overwrite` | Save thread history (`threads history`) to a file, or allow overwriting an existing file on `export <jobId> <path> --overwrite` and `threads history --save-to <path> --overwrite`. |
+| `--dest <path>` / `--overwrite` | Export thread history (`threads history --dest <path>`) to a file, or allow overwriting an existing file on `export <jobId> <dest> --overwrite` and `threads history --dest <path> --overwrite`. |
 | `--force` | With `/codex cancel <job-id> --force`, close one verified stalled job locally (cannot combine with `--all`); with `/codex threads adopt --force <uuid...>`, bind threads from another or missing directory to the current workspace. |
 
 ## Access levels
@@ -187,7 +187,7 @@ Codex runtime configuration.
 | Capability | `read` | `write` | `auto` |
 |---|---|---|---|
 | Edit workspace files | No (`read-only` sandbox) | Yes (`workspace-write` sandbox; top-level `.git` protected natively + approval checks) | Yes (`workspace-write` sandbox) |
-| Terminal commands | Read-only sandbox (offline) | Workspace sandbox (offline) | Workspace sandbox (offline; Codex `auto_review`) |
+| Terminal commands | Read-only sandbox (shell offline) | Workspace sandbox (shell offline) | Workspace sandbox (shell offline; Codex `auto_review`) |
 | Local Git writes (`add`, `commit`, `reset`, `clean`, ...) | No | Declined via approval check | Left to Codex `auto_review` |
 | Push and publish (`git push`, `gh`, `* publish`, `docker push`) | No | Declined | Declined (when routed to client) |
 | Codex native `web_search` default | `cached` (Antigravity `/codex research` passes `live`; standalone CLI inherits `cached`) | `cached` | `live` |
@@ -235,12 +235,17 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
 - Use `--model <slug|alias>` and `--effort <level>` on any run. Display names are rejected (with
   the matching slug suggested when cached); unknown slug-shaped names pass through to Codex for
   backend validation.
-- Use `/codex model <slug|alias> --effort <level>` to save a plugin default (checked by the same
-  slug/alias rule), or `/codex model default` to inherit Codex's default.
-- When you change the saved model without an explicit effort, the plugin keeps a supported effort,
-  otherwise chooses the nearest supported lower effort and then the nearest higher one.
-  If the settings cannot be compared, the model's supported default is used or Codex selects its
-  default. The command reports every adjustment. Explicit unsupported efforts are rejected.
+- Use `/codex model <slug|alias> --effort <level>` to save a plugin default (validated strictly
+  against your account's available models and supported efforts), or `/codex model default` to reset
+  both saved model and effort to Codex's defaults (pair with `--effort <level>` to keep an effort
+  override).
+- When you switch the saved default model via `/codex model <slug|alias>` without an explicit
+  effort, the plugin keeps a supported saved effort, otherwise chooses the nearest supported lower
+  effort and then the nearest higher one (or falls back to the model's supported default / clears
+  the override) and reports every adjustment. On a single run (`/codex ask --model ...`), any saved
+  default effort is inherited as-is and rejected with an error if the chosen model does not support
+  it (except `--review-mode codex`, which ignores saved default effort while still rejecting
+  explicit `--effort`). Explicit unsupported efforts are always rejected.
 - Start lines, receipts, and footers use `action · <slug>[-<effort>]` where the action
   identifies the stage. The footer distinguishes a confirmed thread from a request. A reroute
   reports the observed model and origin without assigning an effort to the target model.
@@ -248,10 +253,12 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
 ## Running modes and cancellation
 
 - **Attached (default):** runs via Antigravity's native Background Task (`agy-codex-wait`). Keeps
-  chat non-blocking, streams live progress, consumes zero subagent quota, and interrupts Codex
-  immediately if you stop the task.
+  chat non-blocking, streams live progress, and consumes zero subagent quota. Stopping the
+  Background Task or wait leaves the Codex job running by default (`cancelOnAbort: false`); run
+  `/codex cancel <job-id>` to stop it (or pass `cancelOnAbort: true` / `--cancel-on-abort`).
 - **Sync (`--sync`):** blocks directly on MCP `codex_wait` without running a shell wait command
-  (useful when bypassing the terminal sandbox is not allowed).
+  (useful when bypassing the terminal sandbox is not allowed; stopping wait also leaves the job
+  running by default unless `cancelOnAbort: true`).
 - **Detached (`--detach`):** launches an independent background worker that survives MCP reloads
   and Antigravity restarts. Manage it with `/codex status`, `/codex result`, `/codex export`, and
   `/codex cancel <job-id>` (or `/codex cancel --all`).
@@ -271,11 +278,11 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
   - Copy the **full conversation UUID** from `/codex conversations` for `--resume`, `--fork`, or
     `conversations show / release / clean / delete`. Only plugin-tracked conversations are accepted.
     To bring an existing non-archived Codex thread (including a `/codex transfer` thread) under
-    plugin management, run `/codex threads discover [--scope workspace|all] [--lines 1..100]`
+    plugin management, run `/codex threads discover [--scope workspace|all] [--records 1..100]`
     and `/codex threads adopt [--force] <uuid...>`.
   - Concurrent `--resume` calls targeting the same active or stalled conversation are rejected safely.
 - **Direct Codex threads (`/codex threads`):**
-  - `/codex threads discover` (read-only, default `--scope workspace`, `--lines 20`, max `100`)
+  - `/codex threads discover` (read-only, default `--scope workspace`, `--records 20`, max `100`)
     lists untracked non-archived Codex threads, excluding subagents and ephemeral threads and
     flagging known local `transfer` handoffs.
   - `/codex threads adopt [--force] <uuid...>` verifies each full UUID is an existing,
@@ -290,18 +297,19 @@ aliases (`codex`, `gpt`, `mini`, `spark`, `o3`, `o4`).
     returns deterministic head-and-tail excerpts of selected turns (defaulting to the latest 1 turn;
     pass `--start-turn <N>`, `--max-turns <1..100>`, or `--all`), and `--mode content` returns full
     turn text (optionally `--include-tool-output` for command output and file diffs). Pass
-    `--save-to <path> [--overwrite]` (MCP `destPath` / `overwrite`) to export the rendered history
-    directly into the workspace or current session artifact directory.
+    `--dest <path> [--overwrite]` (MCP `dest` / `overwrite`) to export the rendered history directly
+    into the caller's workspace or current session artifact directory.
 - **Tracked conversation listing, release, and interactive deletion (`/codex conversations`):**
-  - `/codex conversations list` (omitting `--scope` defaults to `session` and falls back to
-    `workspace` when unbound; explicit `--scope session` requires a bound host session via MCP
-    `session`, CLI `--session`, `ANTIGRAVITY_CONVERSATION_ID`, or `AGY_CODEX_SESSION_ID`),
-    `/codex conversations show <uuid>` (MCP `id`), and `/codex conversations clean` (either explicit
-    `<uuid...>` or filtered by `--scope workspace|all`, default `workspace`, with `--older-than 7d`
-    or `--all`) keep the ledger, `ledger.ack`, and job directories strictly read-only (active-job
-    liveness checks may still reconcile `meta.json`): conversations removed externally in Codex are
-    marked `[missing in Codex]` rather than silently dropped, and no confirmation state or deletions
-    are written.
+  - `/codex conversations list` defaults strictly to `--scope session` (filtering across workspaces
+    by the current bound host session via MCP `session`, CLI `--session`,
+    `ANTIGRAVITY_CONVERSATION_ID`, or `AGY_CODEX_SESSION_ID`; errors when unbound - pass
+    `--scope workspace` or `--scope all` to list without a session), `/codex conversations show
+    <uuid>` (MCP `id`), and `/codex conversations clean` (either explicit `<uuid...>` or filtered by
+    `--scope workspace|all`, default `workspace`, with `--older-than 7d` or `--all`) keep the ledger,
+    `ledger.ack`, and job directories strictly read-only (active-job liveness checks may still
+    reconcile `meta.json`): conversations removed externally in Codex are marked
+    `[missing in Codex]` rather than silently dropped, and no confirmation state or deletions are
+    written.
   - `/codex conversations release <uuid...>` removes tracked conversation(s) from plugin management
     and purges their associated plugin jobs, logs, and unexported outputs while keeping the
     underlying Codex thread saved in Codex (`transfer` jobs and pre-adopt standalone jobs stay
@@ -332,16 +340,19 @@ Use `/codex status` without a job ID to list recent jobs (sorted by last update 
 filtering by `--state <all|active|finished>`, `--category <all|conversation|standalone>`, either
 `--scope <workspace|all>` (default `workspace`) or `--thread-id <uuid>` (searches across all
 workspaces, mutually exclusive with `--scope`, compatible with `--category standalone`), and
-`--lines <count>`. Use `/codex status <jobId>` for live progress or its completion receipt, and
-add `--wait` on a specific job.
+`--records <1..2000>` (default `10`). Explicit job IDs are globally unique and work across
+workspaces on `status`, `result`, `export`, `cancel`, and `jobs clean`/`delete`. Use
+`/codex status <jobId>` for live progress or its completion receipt, and add `--wait [--timeout <s>]`
+on a specific job (omitting `--timeout` waits until terminal without cancelling the job).
 
 Use `/codex result <jobId>` to inspect or read the answer: `--mode info` returns receipt metadata
 only, `--mode summary` (default) returns the receipt plus a 20-line preview, and `--mode content`
 reads a line window (`--start-line 1 --max-lines 200` by default) or the full verbatim output
-(`--all`). Use `/codex export <jobId> <path> [--overwrite]` (standalone CLI:
-`export <jobId> <path> [--overwrite]`) to save the full verbatim answer directly to disk without
-loading it into main-agent context. Use `/codex cancel <jobId> [--force]` or `/codex cancel --all`
-to stop active jobs (an explicit job ID or `--all` is required).
+(`--all`). Use `/codex export <jobId> <dest> [--overwrite]` (standalone CLI:
+`export <jobId> <dest> [--overwrite]`) to save the full verbatim answer directly into the caller's
+workspace or current session artifact directory (never falling back to the job's original workspace
+or session) without loading it into main-agent context. Use `/codex cancel <jobId> [--force]` or
+`/codex cancel --all` to stop active jobs (an explicit job ID or `--all` is required).
 
 ## Local data
 
@@ -369,7 +380,7 @@ CODEX_SMOKE=1 npm run smoke
 # Add workspace-write rescue edit and live git-commit approval-guard probe
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 npm run smoke
 
-# Add full protocol coverage (structured review outputSchema, --native-review, --fork + release, transfer + threads history/adopt + jobs, live cancel)
+# Add full protocol coverage (structured review outputSchema, --review-mode codex, --fork + release, transfer + threads history/adopt + jobs, live cancel)
 CODEX_SMOKE=1 CODEX_SMOKE_WRITE=1 CODEX_SMOKE_FULL=1 npm run smoke
 ```
 

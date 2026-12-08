@@ -385,12 +385,12 @@ export class WaitServer {
 
   /**
    * Programmatic wait used by both MCP `codex_wait` and HTTP-over-IPC `wait-client.mjs`.
-   * Explicit `workspace` lookups never silently fall back to a different workspace.
+   * Resolves globally unique job IDs directly without workspace filtering.
    */
-  async waitForJob(id, { workspace = null, cancelOnAbort = false, maxWaitSec = null, signal = null, drainSignal = null, onProgress = null } = {}) {
+  async waitForJob(id, { cancelOnAbort = false, timeout = null, signal = null, drainSignal = null, onProgress = null } = {}) {
     assertJobId(id);
-    let job = findJobById(id, { workspace });
-    if (!job) throw new Error("No job " + id + " found" + (workspace ? " in " + workspace : "") + ".");
+    let job = findJobById(id);
+    if (!job) throw new Error("No job " + id + " found.");
     const root = job.workspace;
 
     const entry = this.tracked.get(id);
@@ -450,8 +450,8 @@ export class WaitServer {
       if (poll.unref) poll.unref();
       cleanup.push(() => clearInterval(poll));
 
-      if (maxWaitSec != null && maxWaitSec > 0) {
-        const clampedSec = Math.min(maxWaitSec, MAX_TIMEOUT_SEC);
+      if (timeout != null && timeout > 0) {
+        const clampedSec = Math.min(timeout, MAX_TIMEOUT_SEC);
         const timer = setTimeout(() => { void checkNow(clampedSec); }, clampedSec * 1000);
         if (timer.unref) timer.unref();
         cleanup.push(() => clearTimeout(timer));
@@ -522,18 +522,17 @@ export class WaitServer {
         return;
       }
 
-      const workspace = url.searchParams.get("workspace") || null;
-      const cancelOnAbort = url.searchParams.get("cancelOnAbort") !== "0";
-      const maxWaitRaw = url.searchParams.get("maxWaitSec");
-      let maxWaitSec = null;
-      if (maxWaitRaw !== null && maxWaitRaw !== "") {
-        const parsed = Number(maxWaitRaw);
+      const cancelOnAbort = url.searchParams.get("cancelOnAbort") === "1";
+      const timeoutRaw = url.searchParams.get("timeout");
+      let timeout = null;
+      if (timeoutRaw !== null && timeoutRaw !== "") {
+        const parsed = Number(timeoutRaw);
         if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_TIMEOUT_SEC) {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: `Invalid maxWaitSec (must be 1..${MAX_TIMEOUT_SEC})` }) + "\n");
+          res.end(JSON.stringify({ error: `Invalid timeout (must be 1..${MAX_TIMEOUT_SEC})` }) + "\n");
           return;
         }
-        maxWaitSec = parsed;
+        timeout = parsed;
       }
 
       if (this.activeWaitStreams.size >= MAX_WAIT_CONNS) {
@@ -582,17 +581,15 @@ export class WaitServer {
       });
 
       try {
-        const resolvedRoot = workspace ? canonicalPath(workspace) : null;
-        const existingJob = findJobById(id, { workspace: resolvedRoot });
+        const existingJob = findJobById(id);
         if (existingJob && !this.tracked.has(id)) {
           for (const line of readTailLines(jobPaths(id).log)) {
             writeEvent({ type: "progress", line });
           }
         }
         const result = await this.waitForJob(id, {
-          workspace: resolvedRoot,
           cancelOnAbort,
-          maxWaitSec,
+          timeout,
           signal: ac.signal,
           drainSignal: drainAc.signal,
           onProgress: (line) => writeEvent({ type: "progress", line }),

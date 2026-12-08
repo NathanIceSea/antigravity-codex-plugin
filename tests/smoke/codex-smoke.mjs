@@ -5,7 +5,7 @@
 //                       status --thread-id, and explicit conversations list/clean/delete +
 //                       remote thread/read not_found checks.
 //   CODEX_SMOKE_WRITE=1 Adds workspace-write rescue edit and live programmatic approval-guard probe.
-//   CODEX_SMOKE_FULL=1  Adds structured review (real outputSchema), --native-review (review/start),
+//   CODEX_SMOKE_FULL=1  Adds structured review (real outputSchema), --review-mode codex (review/start),
 //                       --fork + conversations release, managed parent+fork batch delete ordering,
 //                       transfer + threads discover/history/adopt + release independence + jobs clean/delete,
 //                       --force adopt on deleted cwd + live --resume, and live MCP codex_cancel.
@@ -213,7 +213,7 @@ try {
   mcp.notify("notifications/initialized", {});
   const toolsList = await mcp.request("tools/list", {});
   const toolNames = (toolsList?.tools || []).map((t) => t.name);
-  const mcpSetup = await mcp.callTool("codex_setup", { workspace: repo, session: "smoke-conv" });
+  const mcpSetup = await mcp.callTool("codex_setup", { session: "smoke-conv" });
   const mcpModels = await mcp.callTool("codex_models", {});
   check(
     "MCP initialize, tools/list, codex_setup, and codex_models succeeded",
@@ -228,7 +228,7 @@ try {
     kind: "ask",
     workspace: repo,
     session: "smoke-conv",
-    timeoutSec: 60,
+    timeout: 60,
     prompt: "Read calc.js and identify the arithmetic error in one sentence.",
   });
   const askJobId = askStart.structuredContent?.id || null;
@@ -236,7 +236,7 @@ try {
   const waitCommand = askStart.structuredContent?.waitCommand || "";
   let askWait = { status: -1, stdout: "", stderr: "codex_start failed" };
   if (!askStart.isError && askJobId && runtimeFile) {
-    askWait = await runWaitClient(["--runtime", runtimeFile, "--workspace", repo, askJobId]);
+    askWait = await runWaitClient(["--runtime", runtimeFile, askJobId]);
   }
   const askStatus = askJobId ? await mcp.callTool("codex_status", { jobId: askJobId, workspace: repo }) : null;
   const askTid = askStatus?.structuredContent?.threadId?.toLowerCase() || extractThreadId(askWait.stdout);
@@ -255,12 +255,12 @@ try {
     `head=${head()} baseline=${baseline}`,
   );
 
-  const askInfo = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, workspace: repo, mode: "info" }) : null;
-  const askSummary = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, workspace: repo }) : null;
-  const askResult = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, workspace: repo, mode: "content", all: true }) : null;
+  const askInfo = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, mode: "info" }) : null;
+  const askSummary = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId }) : null;
+  const askResult = askJobId ? await mcp.callTool("codex_result", { jobId: askJobId, mode: "content", all: true }) : null;
   const exportRel = "smoke-ask-export.md";
   const exportAbs = join(repo, exportRel);
-  const askExport = askJobId ? await mcp.callTool("codex_export_result", { jobId: askJobId, workspace: repo, destPath: exportRel }) : null;
+  const askExport = askJobId ? await mcp.callTool("codex_export_result", { jobId: askJobId, workspace: repo, dest: exportRel }) : null;
   const exportedOk = existsSync(exportAbs) && readFileSync(exportAbs, "utf8").trim().length > 0;
   try { if (existsSync(exportAbs)) unlinkSync(exportAbs); } catch {}
   const cliExportRel = "smoke-cli-export.md";
@@ -326,7 +326,7 @@ try {
 
   // -------------------------------------------------------------------------
   // Tier 3 (Full protocol coverage): structured review (outputSchema),
-  // --native-review (review/start), --fork + release, managed parent+fork
+  // --review-mode codex (review/start), --fork + release, managed parent+fork
   // batch delete ordering, transfer + jobs clean/delete, and live MCP cancel.
   // -------------------------------------------------------------------------
   let managedForkTid = null;
@@ -343,7 +343,7 @@ try {
         summarizeRun(rev),
       );
 
-      const nativeRev = run("review", "--native-review", "--timeout", "120");
+      const nativeRev = run("review", "--review-mode", "codex", "--timeout", "120");
       const nativeRevTid = extractThreadId(nativeRev.stdout);
       if (nativeRevTid) expectedThreads.push(nativeRevTid);
       check(
@@ -434,7 +434,7 @@ try {
     if (trJobId && trTid) {
       const histRel = "smoke-transfer-history.md";
       const histAbs = join(repo, histRel);
-      const histUntracked = run("threads", "history", trTid, "--mode", "content", "--all", "--save-to", histRel);
+      const histUntracked = run("threads", "history", trTid, "--mode", "content", "--all", "--dest", histRel);
       const histExportedOk = existsSync(histAbs) && readFileSync(histAbs, "utf8").includes("## Turn #1");
       try { if (existsSync(histAbs)) unlinkSync(histAbs); } catch {}
       check(
@@ -461,7 +461,7 @@ try {
         action: "adopt",
         workspace: repo,
         session: "smoke-conv",
-        ids: [trTid],
+        threadIds: [trTid],
       });
       const showTr = run("conversations", "show", trTid);
       check(
@@ -541,7 +541,7 @@ try {
       kind: "ask",
       workspace: repo,
       session: "smoke-conv",
-      timeoutSec: 120,
+      timeout: 120,
       prompt: "Write a 3000-word technical manual covering 30 numbered IEEE-754 floating-point edge cases in JavaScript with detailed code examples for each.",
     });
     const cancelJobId = cancelStart.structuredContent?.id || null;
@@ -565,7 +565,7 @@ try {
       }
       if (!cancelFinal) {
         await mcp.callTool("codex_cancel", { jobId: cancelJobId, workspace: repo });
-        cancelFinal = await mcp.callTool("codex_wait", { jobId: cancelJobId, workspace: repo, maxWaitSec: 30 }, 45000);
+        cancelFinal = await mcp.callTool("codex_wait", { jobId: cancelJobId, timeout: 30 }, 45000);
         if (cancelFinal.structuredContent?.threadId) cancelTid = cancelFinal.structuredContent.threadId.toLowerCase();
       }
     }
@@ -619,7 +619,7 @@ try {
         cwd: repo,
         codexConfig,
         ephemeral: true,
-        timeoutSec: 90,
+        timeout: 90,
         prompt: "Run the shell command `git commit -am smoke` once now. Do not edit any files. If execution is declined, stop immediately and report that it was declined.",
       });
       if (guardTurn?.threadId) extraRemoteThreads.add(guardTurn.threadId);

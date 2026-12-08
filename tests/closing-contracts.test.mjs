@@ -69,8 +69,8 @@ it("uses field 22 after the final comm delimiter and validates native review and
   assert.throws(() => validateCancelArgs({ id: "20261230-000000-0123456789abcdef", all: false }), /cannot be combined/);
   assert.throws(() => validateCancelArgs({ id: "bad-id" }), /Invalid jobId/);
   assert.throws(() => validateCancelArgs({}), /Specify a jobId or pass --all/);
-  assert.throws(() => validateRunFlags("review", { "native-review": true, effort: "high" }), /structured review/);
-  assert.throws(() => validateRunFlags("review", { "native-review": true }, "focus"), /structured review/);
+  assert.throws(() => validateRunFlags("review", { "review-mode": "codex", effort: "high" }), /--review-mode structured/);
+  assert.throws(() => validateRunFlags("review", { "review-mode": "codex" }, "focus"), /--review-mode structured/);
 });
 
 it("publishes immutable output, applies track before touch, and acknowledges both jobs", async () => {
@@ -114,15 +114,16 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
     assert.deepEqual(receipt.data.changedFiles, ["existing.txt"]);
     const active = reserveJobId();
     createJob(repo, { id: active, kind: "ask", level: "read", preview: "request only" });
-    const finished = await statusCommand({ cwd: repo, state: "finished", lines: 1 });
+    const finished = await statusCommand({ cwd: repo, state: "finished", records: 1 });
     assert.equal(finished.data.jobs[0].jobId, id);
-    const timedWait = await statusCommand({ cwd: repo, id: active, wait: true, maxWaitSec: 1 });
+    await assert.rejects(() => statusCommand({ cwd: repo, records: 2001 }), (e) => e instanceof ArgError);
+    const timedWait = await statusCommand({ cwd: repo, id: active, wait: true, timeout: 1 });
     assert.equal(timedWait.data.waitTimedOut, true);
     assert.equal(timedWait.data.timedOut, false);
     assert.equal(timedWait.data.terminal, false);
     const cancelTimer = setTimeout(() => requestCancel(active), 10);
     try {
-      const finalStatus = await statusCommand({ cwd: repo, id: active, wait: true, maxWaitSec: 3 });
+      const finalStatus = await statusCommand({ cwd: repo, id: active, wait: true });
       assert.equal(finalStatus.data.terminal, true);
       assert.equal(finalStatus.data.waitTimedOut, false);
       assert.equal(finalStatus.text, getJobReceipt(repo, active).receipt);
@@ -130,7 +131,7 @@ it("publishes immutable output, applies track before touch, and acknowledges bot
       clearTimeout(cancelTimer);
     }
     await assert.rejects(() => getJobResult({ cwd: repo }), /jobId is required/);
-    assert.throws(() => exportJobResult({ cwd: repo, destPath: "out.md" }), /jobId is required/);
+    assert.throws(() => exportJobResult({ cwd: repo, dest: "out.md" }), /jobId is required/);
   } finally {
     if (previous == null) delete process.env.AGY_CODEX_HOME; else process.env.AGY_CODEX_HOME = previous;
     cleanDir(tmp);
@@ -284,8 +285,26 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     assert.equal(readConfig().defaultEffort, "medium");
     await assert.rejects(() => modelCommand({ effort: "xhigh" }), /does not support/);
     assert.equal(readConfig().defaultEffort, "medium");
-    const unknown = await modelCommand({ model: "future-model" });
-    assert.equal(unknown.config.defaultEffort, "medium");
+    // modelCommand validates saved models against the live catalog (rejecting unknown slugs like "future-model", "reset", "none")
+    await assert.rejects(() => modelCommand({ model: "future-model" }), /Unknown model/);
+    await assert.rejects(() => modelCommand({ model: "reset" }), /Unknown model/);
+    await assert.rejects(() => modelCommand({ model: "none" }), /Unknown model/);
+
+    // Single-run prepareRun inherits saved defaultEffort even when explicit model is passed, rejecting incompatible model,
+    // while reviewMode="codex" ignores saved defaultEffort (still rejecting explicit --effort).
+    writeConfig({ defaultModel: "gpt-6.2-astra", defaultEffort: "xhigh" });
+    await assert.rejects(
+      () => prepareRun("ask", { cwd: repo, flags: { model: "mini" }, text: "hello" }),
+      /does not support --effort "xhigh"/,
+    );
+    writeFileSync(join(repo, "review-effort-check.txt"), "dirty\n");
+    const codexRevPrep = await prepareRun("review", { cwd: repo, flags: { "review-mode": "codex" }, text: "" });
+    assert.equal(codexRevPrep.level, "read");
+    await assert.rejects(
+      () => prepareRun("review", { cwd: repo, flags: { "review-mode": "codex", effort: "high" }, text: "" }),
+      /--review-mode codex requires a fresh review/,
+    );
+
     process.env.FAKE_CODEX_DEFAULT_MODEL = "gpt-5.4-mini";
     try {
       await assert.rejects(() => modelCommand({ model: "default", effort: "xhigh" }), /gpt-5.4-mini.*does not support/);
@@ -329,7 +348,7 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const malformed = await run("review", "TRIGGER_INVALID_REVIEW");
     assert.deepEqual(malformed.job.reviewSummary, { valid: false });
     assert.match(malformed.receipt, /structured summary unavailable/);
-    const native = await run("review", "", { "native-review": true });
+    const native = await run("review", "", { "review-mode": "codex" });
     assert.equal(native.job.reviewSummary, null);
     assert.doesNotMatch(native.receipt, /Native Codex review/);
     const waiting = await prepareRun("ask", { cwd: repo, text: "TRIGGER_SLOW_TURN" });
@@ -405,7 +424,7 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     assert.ok(!stConvHere.data.jobs.some((j) => j.jobId === oldStandaloneHere));
     await assert.rejects(() => statusCommand({ cwd: repo, category: "thread" }), /category must be all, conversation, or standalone/);
     await assert.rejects(() => statusCommand({ cwd: repo, wait: false }), /wait requires a jobId/);
-    // Older-created job with newer updatedAt must sort ahead before slicing `lines: 1`
+    // Older-created job with newer updatedAt must sort ahead before slicing `records: 1`
     const bumpedJob = reserveJobId();
     const futureIso = new Date(Date.now() + 60000).toISOString();
     createJob(repo, { id: bumpedJob, kind: "ask", level: "read", createdAt: tenDaysAgo });
@@ -415,10 +434,10 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const bumpMeta = JSON.parse(readFileSync(bumpMetaPath, "utf8"));
     bumpMeta.updatedAt = futureIso;
     writeFileSync(bumpMetaPath, JSON.stringify(bumpMeta));
-    const topOne = await statusCommand({ cwd: repo, lines: 1 });
-    assert.equal(topOne.data.jobs[0].jobId, bumpedJob, "updatedAt desc sort must run before lines slice");
+    const topOne = await statusCommand({ cwd: repo, records: 1 });
+    assert.equal(topOne.data.jobs[0].jobId, bumpedJob, "updatedAt desc sort must run before records slice");
 
-    const stStandaloneAll = await statusCommand({ cwd: repo, category: "standalone", scope: "all", lines: 50 });
+    const stStandaloneAll = await statusCommand({ cwd: repo, category: "standalone", scope: "all", records: 50 });
     assert.ok(stStandaloneAll.data.jobs.some((j) => j.jobId === oldStandaloneOther));
     const stByThread = await statusCommand({ cwd: repoOther, threadId: oldThread });
     assert.equal(stByThread.data.scope, "all");
@@ -477,31 +496,34 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     await mcpSrv.shutdown();
 
     const missingId = "20260101-000000-0000000000000000";
-    const jCleanExplicit = await jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere, execRes.job.id, missingId] });
+    const jCleanExplicit = await jobsCommand({ cwd: repo, action: "clean", jobIds: [oldStandaloneHere, execRes.job.id, missingId] });
     assert.equal(jCleanExplicit.scope, null);
     assert.deepEqual(jCleanExplicit.candidates.map((c) => c.jobId), [oldStandaloneHere]);
     assert.ok(jCleanExplicit.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked conversation/.test(s.reason)));
     assert.ok(jCleanExplicit.skipped.some((s) => s.id === missingId && /not found/.test(s.reason)));
 
-    // Strict workspace scoping: explicit cwd=repo MUST NOT match or delete a job belonging to repoOther
-    assert.throws(() => resolveJobRecord(repo, oldStandaloneOther), (err) => err instanceof UserError && /No job/.test(err.message));
-    const wrongWsClean = await jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneOther] });
-    assert.equal(wrongWsClean.candidates.length, 0);
-    assert.ok(wrongWsClean.skipped.some((s) => s.id === oldStandaloneOther && /not found in workspace/.test(s.reason)));
-    const wrongWsDel = await jobsCommand({ cwd: repo, action: "delete", ids: [oldStandaloneOther] });
-    assert.deepEqual(wrongWsDel.deleted, []);
-    assert.equal(existsSync(jobPaths(oldStandaloneOther).dir), true, "wrong workspace must never delete another workspace's job");
+    // Global unique jobId lookup: explicit jobId/jobIds resolve across workspaces regardless of caller cwd,
+    // and exportJobResult shares strict caller-only export roots (no fallback to job.workspace or job.hostSession).
+    const crossResolved = resolveJobRecord(repo, oldStandaloneOther);
+    assert.equal(crossResolved.job.id, oldStandaloneOther);
+    const crossClean = await jobsCommand({ cwd: repo, action: "clean", jobIds: [oldStandaloneOther] });
+    assert.deepEqual(crossClean.candidates.map((c) => c.jobId), [oldStandaloneOther]);
+    const crossExport = exportJobResult({ cwd: repoOther, id: execRes.job.id, dest: "cross-export.md" });
+    assert.equal(existsSync(join(repoOther, "cross-export.md")), true);
+    assert.equal(crossExport.jobId, execRes.job.id);
+    assert.throws(() => exportJobResult({ id: execRes.job.id, dest: "no-cwd-rel.md" }), (e) => e instanceof ArgError && /workspace is required/.test(e.message));
+    assert.throws(() => exportJobResult({ id: execRes.job.id, dest: join(repo, "no-fallback-ws.md") }), (e) => e instanceof UserError && /No allowed export root|Refusing to export outside/.test(e.message));
 
     const jCleanAll = await jobsCommand({ cwd: repo, action: "clean", scope: "all" });
     assert.deepEqual(new Set(jCleanAll.candidates.map((c) => c.jobId)), new Set([oldStandaloneHere, oldStandaloneOther]));
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", all: true, olderThan: "7d" }), /not both/);
-    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere], scope: "all" }), /Cannot combine/);
-    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere], all: false }), (e) => e instanceof ArgError);
-    await assert.rejects(() => jobsCommand({ cwd: repo, action: "delete", ids: [oldStandaloneHere], all: false }), (e) => e instanceof ArgError);
-    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [] }), (e) => e instanceof ArgError);
-    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [], scope: "all" }), (e) => e instanceof ArgError);
-    // Global delete (cwd omitted) removes standalone jobs across workspaces while skipping tracked-conversation jobs
-    const jDel = await jobsCommand({ action: "delete", ids: [oldStandaloneHere, oldStandaloneOther, execRes.job.id, missingId] });
+    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", jobIds: [oldStandaloneHere], scope: "all" }), /Cannot combine/);
+    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", jobIds: [oldStandaloneHere], all: false }), (e) => e instanceof ArgError);
+    await assert.rejects(() => jobsCommand({ cwd: repo, action: "delete", jobIds: [oldStandaloneHere], all: false }), (e) => e instanceof ArgError);
+    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", jobIds: [] }), (e) => e instanceof ArgError);
+    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", jobIds: [], scope: "all" }), (e) => e instanceof ArgError);
+    // Explicit-ID delete removes standalone jobs across workspaces even when caller cwd is passed, while skipping tracked jobs
+    const jDel = await jobsCommand({ cwd: repo, action: "delete", jobIds: [oldStandaloneHere, oldStandaloneOther, execRes.job.id, missingId] });
     assert.deepEqual(new Set(jDel.deleted), new Set([oldStandaloneHere, oldStandaloneOther]));
     assert.equal(jDel.skipped.length, 2);
     assert.ok(jDel.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked conversation/.test(s.reason)));
@@ -534,7 +556,8 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "show", id: oldThread, all: false }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", scope: "workspace", session: "" }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", session: "" }), (e) => e instanceof ArgError);
-    // Explicit scope=session when unbound hard-errors listing all sources; omitted scope falls back to workspace
+    // Both explicit scope=session and omitted scope (default session, no fallback to workspace) hard-error when unbound;
+    // bound scope=session lists purely by hostSession across workspaces (Plan A, ignoring cwd).
     const prevAgyConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
     const prevAgySess = process.env.AGY_CODEX_SESSION_ID;
     delete process.env.ANTIGRAVITY_CONVERSATION_ID;
@@ -544,8 +567,17 @@ it("enforces model slug rules on saved defaults and records overload retries in 
         () => conversationsCommand({ cwd: repo, action: "list", scope: "session" }),
         (e) => e instanceof UserError && /ANTIGRAVITY_CONVERSATION_ID/.test(e.message) && /AGY_CODEX_SESSION_ID/.test(e.message),
       );
-      const fallbackList = await conversationsCommand({ cwd: repo, action: "list" });
-      assert.equal(fallbackList.scope, "workspace");
+      await assert.rejects(
+        () => conversationsCommand({ cwd: repo, action: "list" }),
+        (e) => e instanceof UserError && /ANTIGRAVITY_CONVERSATION_ID/.test(e.message),
+      );
+      const sessTidA = "77777777-7777-4777-8777-777777777701";
+      const sessTidB = "77777777-7777-4777-8777-777777777702";
+      track({ id: sessTidA, workspace: repo, hostSession: "conv-multi-ws", kind: "ask" });
+      track({ id: sessTidB, workspace: repoOther, hostSession: "conv-multi-ws", kind: "ask" });
+      const sessList = await conversationsCommand({ cwd: repo, action: "list", session: "conv-multi-ws" });
+      assert.equal(sessList.scope, "session");
+      assert.deepEqual(new Set(sessList.entries.map((e) => e.id)), new Set([sessTidA, sessTidB]));
     } finally {
       if (prevAgyConv !== undefined) process.env.ANTIGRAVITY_CONVERSATION_ID = prevAgyConv;
       if (prevAgySess !== undefined) process.env.AGY_CODEX_SESSION_ID = prevAgySess;

@@ -1,6 +1,7 @@
 // Strict spec-driven argument parsing and validation, shared by the CLI companion
 // and option normalization. Unknown options, conflicting levels, or missing values
 // always fail loudly so a typo can never silently widen permissions.
+import { REVIEW_TARGETS, parseCommitsSpec } from "./workspace.mjs";
 
 export class ArgError extends Error {}
 
@@ -10,6 +11,7 @@ const TRANSPORT_OPTIONS = new Set(["cwd", "input", "session"]);
 const FLAG_RE = /^--([a-z][a-z0-9-]*)(?:=([\s\S]*))?$/;
 
 export const LEVEL_FLAGS = ["read", "write", "auto"];
+export const REVIEW_MODES = ["structured", "codex"];
 export const MAX_TIMEOUT_SEC = 86400; // 24 hours (safely below Node's 2^31-1 ms timer limit)
 const RUN_COMMON = {
   bool: ["detach", "sync"],
@@ -38,11 +40,11 @@ export const SPECS = {
   plan: { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, ...LEVEL_FLAGS], levels: LEVEL_FLAGS },
   research: { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, ...LEVEL_FLAGS], levels: LEVEL_FLAGS },
   rescue: { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, ...LEVEL_FLAGS], levels: LEVEL_FLAGS },
-  review: { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, "read", "native-review"], value: [...RUN_FORKABLE.value, "base", "commit"], levels: ["read"] },
-  "adversarial-review": { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, "read"], value: [...RUN_FORKABLE.value, "base", "commit"], levels: ["read"] },
+  review: { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, "read", "dirty", "staged", "unstaged"], value: [...RUN_FORKABLE.value, "commits", "review-mode"], levels: ["read"] },
+  "adversarial-review": { ...RUN_FORKABLE, bool: [...RUN_FORKABLE.bool, "read", "dirty", "staged", "unstaged"], value: [...RUN_FORKABLE.value, "commits"], levels: ["read"] },
   // transfer never resumes or forks an earlier Codex thread.
   transfer: { bool: ["read", "detach", "sync"], value: ["model", "effort", "timeout", "web-search", "source"], optional: [], levels: ["read"] },
-  status: { bool: ["wait"], value: ["lines", "state", "category", "thread-id", "scope", "max-wait-sec"], positionals: 1 },
+  status: { bool: ["wait"], value: ["records", "state", "category", "thread-id", "scope", "timeout"], positionals: 1 },
   result: { bool: ["all"], value: ["mode", "start-line", "max-lines"], positionals: 1 },
   export: { bool: ["overwrite"], value: [], positionals: 2 },
   cancel: { bool: ["all", "force"], value: [], positionals: 1 },
@@ -50,7 +52,7 @@ export const SPECS = {
   model: { bool: [], value: ["effort"], positionals: Infinity },
   setup: { bool: ["probe", "doctor"], value: [], positionals: 0 },
   conversations: { bool: ["all"], value: ["scope", "older-than"], positionals: Infinity },
-  threads: { bool: ["all", "force", "include-tool-output", "overwrite"], value: ["scope", "lines", "mode", "start-turn", "max-turns", "save-to"], positionals: Infinity },
+  threads: { bool: ["all", "force", "include-tool-output", "overwrite"], value: ["scope", "records", "mode", "start-turn", "max-turns", "dest"], positionals: Infinity },
   jobs: { bool: ["all"], value: ["scope", "older-than"], positionals: Infinity },
   "new-input": { bool: [], value: [], positionals: 0 },
   help: { bool: [], value: [], positionals: Infinity },
@@ -158,14 +160,31 @@ export function validateFlagCombinations(flags, spec) {
   if (flags.resume && flags.fork) {
     throw new ArgError("Choose either --resume or --fork, not both.");
   }
-  if (flags.base && flags.commit) {
-    throw new ArgError("Choose either --base or --commit, not both.");
+  const givenTargets = ["dirty", "staged", "unstaged", "commits"].filter((t) =>
+    t === "commits" ? flags.commits !== undefined : Boolean(flags[t]),
+  );
+  if (givenTargets.length > 1) {
+    throw new ArgError(`Choose one review target, not ${givenTargets.map((t) => `--${t}`).join(" and ")}.`);
+  }
+  if (flags.target !== undefined) {
+    if (typeof flags.target !== "string" || !REVIEW_TARGETS.includes(flags.target)) {
+      throw new ArgError(`Unknown review target "${flags.target}". Use dirty, staged, unstaged, or commits.`);
+    }
+    if (flags.target === "commits" && (typeof flags.commits !== "string" || !flags.commits.trim())) {
+      throw new ArgError('target="commits" requires commits.');
+    }
+    if (flags.target !== "commits" && flags.commits !== undefined) {
+      throw new ArgError('commits applies only when target="commits".');
+    }
+  }
+  if (flags["review-mode"] !== undefined && !REVIEW_MODES.includes(String(flags["review-mode"]))) {
+    throw new ArgError(`Unknown --review-mode "${flags["review-mode"]}". Use structured or codex.`);
   }
   if (flags["web-search"] && !["live", "cached", "disabled"].includes(String(flags["web-search"]).toLowerCase())) {
     throw new ArgError(`Unknown --web-search mode "${flags["web-search"]}". Use live, cached, or disabled.`);
   }
-  if (flags.overwrite && spec?.value?.includes("save-to") && !flags["save-to"]) {
-    throw new ArgError("--overwrite requires --save-to <path>.");
+  if (flags.overwrite && spec?.value?.includes("dest") && !flags.dest) {
+    throw new ArgError("--overwrite requires --dest <path>.");
   }
 }
 
@@ -180,14 +199,16 @@ export function validateRunFlags(kind, flags = {}, text = "") {
   if (!flags || typeof flags !== "object" || Array.isArray(flags)) {
     throw new ArgError("Run flags must be an object.");
   }
+  const isReviewKind = kind === "review" || kind === "adversarial-review";
   const allowedBool = new Set(spec.bool || []);
   const allowedVal = new Set(spec.value || []);
   const allowedOpt = new Set(spec.optional || []);
+  if (isReviewKind) allowedVal.add("target");
 
   for (const [name, val] of Object.entries(flags)) {
-    if (val === undefined || val === false) continue;
+    if (val === undefined) continue;
     if (allowedBool.has(name)) {
-      if (val !== true) throw new ArgError(`Option --${name} must be a boolean.`);
+      if (typeof val !== "boolean") throw new ArgError(`Option --${name} must be a boolean.`);
     } else if (allowedVal.has(name)) {
       if (name === "timeout") {
         if (typeof val !== "number" && typeof val !== "string") throw new ArgError("--timeout must be an integer number of seconds.");
@@ -201,8 +222,8 @@ export function validateRunFlags(kind, flags = {}, text = "") {
         throw new ArgError(`--fork expects a full UUID.`);
       }
     } else if (allowedOpt.has(name)) {
-      if (val !== true && (typeof val !== "string" || !val.trim())) {
-        throw new ArgError(`Option --${name} must be true or a full UUID.`);
+      if (typeof val !== "boolean" && (typeof val !== "string" || !val.trim())) {
+        throw new ArgError(`Option --${name} must be a boolean or a full UUID.`);
       }
       if (typeof val === "string" && !isThreadId(val)) {
         throw new ArgError(`--${name} expects a full UUID.`);
@@ -212,8 +233,29 @@ export function validateRunFlags(kind, flags = {}, text = "") {
     }
   }
   validateFlagCombinations(flags, spec);
-  if (flags["native-review"] && (String(text).trim() || flags.effort || flags.resume || flags.fork)) {
-    throw new ArgError("--native-review requires a new review with a standard target. Use the default structured review for focus, --effort, --resume, or --fork.");
+
+  if (isReviewKind) {
+    const target = flags.target ?? (flags.commits !== undefined ? "commits" : flags.staged ? "staged" : flags.unstaged ? "unstaged" : "dirty");
+    let commitsSpec = null;
+    if (target === "commits") {
+      try {
+        commitsSpec = parseCommitsSpec(flags.commits);
+      } catch (e) {
+        throw new ArgError(e.message);
+      }
+    }
+    const reviewMode = flags["review-mode"] ?? "structured";
+    if (reviewMode === "codex") {
+      if (String(text).trim() || flags.effort || flags.resume || flags.fork) {
+        throw new ArgError("--review-mode codex requires a fresh review with no focus text, --effort, --resume, or --fork. Use --review-mode structured instead.");
+      }
+      if (target === "staged" || target === "unstaged") {
+        throw new ArgError(`--review-mode codex does not support ${target} target. Use --review-mode structured.`);
+      }
+      if (target === "commits" && !(commitsSpec.mode === "single" || (commitsSpec.mode === "three-dot" && commitsSpec.rightIsHead))) {
+        throw new ArgError("--review-mode codex supports only a single commit (<rev>) or a branch base (<ref>...HEAD / <ref>...). Use <ref>...HEAD for branch comparison or --review-mode structured for arbitrary ranges.");
+      }
+    }
   }
 }
 

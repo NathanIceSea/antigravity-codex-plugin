@@ -47,6 +47,8 @@ describe("models catalog & dynamic resolution", () => {
     assert.throws(() => resolveModel("GPT-5.4-Codex", CATALOG), /Use gpt-5\.4-codex\..*\/codex models/);
     assert.throws(() => resolveModel("Unknown Display Name", CATALOG), /Run \/codex models to see available slugs/);
     assert.doesNotThrow(() => resolveModel("gpt-9-future", CATALOG));
+    assert.throws(() => resolveModel("gpt-9-future", CATALOG, null, { requireKnown: true }), /Unknown model/);
+    assert.throws(() => resolveModel("reset", CATALOG, null, { requireKnown: true }), /Unknown model/);
     assert.equal(modelSlug("GPT-5.4 Codex", CATALOG), "gpt-5.4-codex");
   });
 

@@ -134,8 +134,8 @@ export function adjustDefaultEffort(effort, entry) {
   return supported.includes(entry.defaultEffort) ? entry.defaultEffort : null;
 }
 
-/** Resolve a canonical slug or family alias. Unknown canonical slugs go to Codex. */
-export function resolveModel(input, models = [], effort = null, { defaultModel = null, deferDefault = false } = {}) {
+/** Resolve a canonical slug or family alias. Unknown canonical slugs go to Codex unless `requireKnown` is set. */
+export function resolveModel(input, models = [], effort = null, { defaultModel = null, deferDefault = false, requireKnown = false } = {}) {
   const visible = models.filter((m) => !m.hidden);
   const catalog = visible.length ? visible : models;
   const raw = String(input ?? "").trim();
@@ -170,6 +170,12 @@ export function resolveModel(input, models = [], effort = null, { defaultModel =
   if (matches.length || !SLUG_RE.test(raw)) {
     const hint = matches.length ? `Use ${matches.join(", ")}. ` : "";
     throw new Error(`${JSON.stringify(raw)} is not a model slug or family alias. ${hint}Run /codex models to see available slugs.`);
+  }
+  if (requireKnown) {
+    if (!models.length) {
+      throw Object.assign(new Error("Model directory unavailable. Cannot validate default model yet."), { code: "MODEL_LIST_UNAVAILABLE" });
+    }
+    throw new Error(`Unknown model ${JSON.stringify(raw)}. Run /codex models to see available slugs.`);
   }
   return resolved(raw, null, "passthrough");
 }

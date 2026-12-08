@@ -35,39 +35,38 @@ const TOOLS = [
       additionalProperties: false,
       properties: {
         kind: { type: "string", enum: RUN_KINDS, description: "Command kind to execute." },
-        prompt: { type: "string", description: "Request text, plan brief, review focus, or handoff brief." },
-        workspace: { type: "string", description: "Absolute workspace path (defaults to current working directory)." },
+        prompt: { type: "string", description: "Request text, plan brief, review focus, or handoff brief (--prompt forwards verbatim text)." },
+        workspace: { type: "string", description: "Absolute workspace path." },
         session: { type: "string", description: "Current Antigravity host session ID (from `<user_information>` `Conversation ID`) for session-scoped --resume and transfer transcript lookup." },
-        level: { type: "string", enum: ["read", "write", "auto"], description: "Explicit access level override (only when user requested it; never self-escalate). Review, adversarial-review, and transfer allow read only." },
+        level: { type: "string", enum: ["read", "write", "auto"], description: "Explicit access level override (--read/--write/--auto); use only when authorized, never self-escalate. Review, adversarial-review, and transfer allow read only." },
         model: { type: "string", description: "Optional Codex model slug or family alias (display names are rejected; run codex_models for slugs)." },
         effort: { type: "string", description: "Optional reasoning effort (low, medium, high, xhigh, max, ultra)." },
-        resume: { anyOf: [{ type: "boolean" }, { type: "string" }], description: "true to resume the latest tracked conversation of this session, or a full UUID of a plugin-tracked conversation." },
-        fork: { type: "string", description: "Full UUID of a plugin-tracked conversation to fork into a new Codex thread." },
+        resume: { anyOf: [{ type: "boolean" }, { type: "string" }], description: "true to resume the latest tracked conversation of this session, or a full UUID of a plugin-tracked conversation (not transfer)." },
+        fork: { type: "string", description: "Full UUID of a plugin-tracked conversation to fork into a new Codex thread (not transfer)." },
         detach: { type: "boolean", description: "Run as a detached worker process outside Background Task management." },
         sync: { type: "boolean", description: "Prefer synchronous MCP codex_wait instead of Background Task waitCommand." },
-        timeoutSec: { type: "integer", minimum: 20, maximum: MAX_TIMEOUT_SEC, description: `Optional job timeout in seconds (20..${MAX_TIMEOUT_SEC}). Omitted means no timeout.` },
-        base: { type: "string", description: "Review only: base branch/ref to diff against HEAD." },
-        commit: { type: "string", description: "Review only: single commit SHA to review." },
-        nativeReview: { type: "boolean", description: "Review only: use Codex's native review/start RPC instead of structured schema review." },
+        timeout: { type: "integer", minimum: 20, maximum: MAX_TIMEOUT_SEC, description: `Optional job timeout in seconds (20..${MAX_TIMEOUT_SEC}). Omitted means no timeout; expiry interrupts the job.` },
+        target: { type: "string", enum: ["dirty", "staged", "unstaged", "commits"], description: "Review or adversarial-review only: Git diff target (default dirty; CLI --dirty/--staged/--unstaged/--commits)." },
+        commits: { type: "string", description: "Review or adversarial-review with target='commits' only (required when target='commits'): <rev>, <A>..<B>, or <ref>...<B>." },
+        reviewMode: { type: "string", enum: ["structured", "codex"], description: "Fresh review only (not adversarial-review): structured (default, schema review) or codex (native review/start RPC for dirty, <rev>, or <ref>...HEAD)." },
         source: { type: "string", description: "Transfer only: explicit Antigravity .jsonl transcript path." },
         webSearch: { type: "string", enum: ["live", "cached", "disabled"], description: "Override Codex native web_search mode (defaults: cached for read/write, live for auto)." },
       },
-      required: ["kind"],
+      required: ["kind", "workspace"],
     },
   },
   {
     name: "codex_wait",
     description:
       "Synchronously wait for a single Codex job to reach a terminal state (done, failed, or cancelled) and return ONLY a compact completion receipt (not the full answer body). " +
-      "Use as --sync fallback when Background Task wait is unavailable, or with cancelOnAbort=false to wait on a detached job.",
+      "Stopping or timing out wait does not cancel the job unless cancelOnAbort=true.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Job ID returned by codex_start." },
-        workspace: { type: "string", description: "Optional workspace path." },
-        cancelOnAbort: { type: "boolean", description: "If true, cancelling this MCP call interrupts the running Codex job. Default false." },
-        maxWaitSec: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: `Optional wait cap in seconds (1..${MAX_TIMEOUT_SEC}) before returning still-running status.` },
+        jobId: { type: "string", description: "Globally unique job ID returned by codex_start." },
+        cancelOnAbort: { type: "boolean", description: "If true, cancelling this MCP call interrupts the running Codex job. Default false (stopping wait leaves the job running)." },
+        timeout: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: `Optional wait timeout in seconds (1..${MAX_TIMEOUT_SEC}) before returning still-running status without cancelling the job. Omitted waits until terminal.` },
       },
       required: ["jobId"],
     },
@@ -80,12 +79,11 @@ const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Explicit job ID." },
-        workspace: { type: "string", description: "Optional workspace path." },
+        jobId: { type: "string", description: "Explicit globally unique job ID." },
         mode: { type: "string", enum: ["info", "summary", "content"], description: "Retrieval mode: info (receipt metadata only), summary (default: receipt + 20-line preview), or content (line-ranged or full output)." },
         startLine: { type: "integer", minimum: 1, description: "1-based start line when mode='content' (default 1; mutually exclusive with all)." },
         maxLines: { type: "integer", minimum: 1, maximum: 2000, description: "Max lines to return when mode='content' (default 200; mutually exclusive with all)." },
-        all: { type: "boolean", description: "Return all output lines when mode='content' (default false; mutually exclusive with startLine and maxLines)." },
+        all: { type: "boolean", description: "Return all output lines when mode='content' (mutually exclusive with startLine and maxLines)." },
       },
       required: ["jobId"],
     },
@@ -93,18 +91,18 @@ const TOOLS = [
   {
     name: "codex_export_result",
     description:
-      "Save a finished Codex job's verbatim Markdown output directly to a file inside the workspace or conversation artifact directory without loading the full payload into LLM context.",
+      "Save a finished Codex job's verbatim Markdown output directly to a file inside the caller's workspace or current session artifact directory without loading the full payload into LLM context (/codex export <jobId> <dest>).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Explicit job ID." },
-        workspace: { type: "string", description: "Optional workspace path." },
+        jobId: { type: "string", description: "Explicit globally unique job ID." },
+        workspace: { type: "string", description: "Workspace path used as the allowed export root (required for relative dest; omit only for an absolute path inside the current session artifact directory)." },
         session: { type: "string", description: "Current Antigravity host session ID (from `<user_information>` `Conversation ID`; permits exporting into its artifact directory)." },
-        destPath: { type: "string", description: "Destination path (absolute, or relative to workspace root)." },
+        dest: { type: "string", description: "Destination path (absolute, or relative to workspace root)." },
         overwrite: { type: "boolean", description: "Replace an existing regular file if true (default false)." },
       },
-      required: ["jobId", "destPath"],
+      required: ["jobId", "dest"],
     },
   },
   {
@@ -114,15 +112,15 @@ const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Specific job ID to inspect." },
-        workspace: { type: "string", description: "Workspace path." },
-        wait: { type: "boolean", description: "Wait up to 9 minutes for jobId to finish (does not cancel job on abort; requires jobId)." },
-        lines: { type: "integer", minimum: 1, description: "Number of matching jobs when jobId is omitted (default 10)." },
+        jobId: { type: "string", description: "Specific globally unique job ID to inspect." },
+        workspace: { type: "string", description: "Workspace path (required for default workspace-scoped listing; ignored with jobId, threadId, or scope='all')." },
+        wait: { type: "boolean", description: "Wait for jobId to finish without cancelling the job on abort (requires jobId)." },
+        records: { type: "integer", minimum: 1, maximum: 2000, description: "Max matching job records to return when jobId is omitted (default 10, max 2000)." },
         state: { type: "string", enum: ["all", "active", "finished"], description: "Filter the list when jobId is omitted (default all)." },
         category: { type: "string", enum: ["all", "conversation", "standalone"], description: "Filter by job lifecycle category when jobId is omitted (default all)." },
         threadId: { type: "string", description: "Filter jobs across all workspaces by a full 36-char Codex thread UUID when jobId is omitted (mutually exclusive with scope; compatible with category=standalone)." },
         scope: { type: "string", enum: ["workspace", "all"], description: "List scope when both jobId and threadId are omitted (default workspace; mutually exclusive with threadId)." },
-        maxWaitSec: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: "Optional wait limit for a specific job with wait=true (default 540 seconds)." },
+        timeout: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: `Optional wait timeout in seconds with wait=true (1..${MAX_TIMEOUT_SEC}; omitted waits until terminal without cancelling the job).` },
       },
     },
   },
@@ -133,8 +131,8 @@ const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Explicit job ID to cancel (required unless all=true; mutually exclusive with all)." },
-        workspace: { type: "string", description: "Workspace path." },
+        jobId: { type: "string", description: "Explicit globally unique job ID to cancel (required unless all=true; mutually exclusive with all)." },
+        workspace: { type: "string", description: "Workspace path (required when all=true; ignored with jobId)." },
         all: { type: "boolean", description: "Cancel every active job in the workspace (mutually exclusive with jobId and force)." },
         force: { type: "boolean", description: "Close one explicit stalled job locally after checking its worker (only valid with jobId)." },
       },
@@ -148,8 +146,8 @@ const TOOLS = [
       additionalProperties: false,
       properties: {
         action: { type: "string", enum: ["list", "show", "release", "clean", "delete"], description: "Operation (default: list)." },
-        scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session), workspace|all for clean without ids (default workspace)." },
-        workspace: { type: "string", description: "Workspace path." },
+        scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session, never falls back to workspace), workspace|all for clean without ids (default workspace)." },
+        workspace: { type: "string", description: "Workspace path (required for workspace-scoped list or clean; ignored for explicit ids, scope='all', or scope='session')." },
         session: { type: "string", description: "Antigravity host session ID (from `<user_information>` `Conversation ID`, or another session ID to filter by on action=list with scope=session; ignored when unused)." },
         id: { type: "string", description: "Single full conversation UUID for action=show." },
         ids: { type: "array", items: { type: "string" }, description: "Full conversation UUIDs for action=release, clean (explicit preview), or delete." },
@@ -166,20 +164,20 @@ const TOOLS = [
       additionalProperties: false,
       properties: {
         action: { type: "string", enum: ["discover", "adopt", "history"], description: "Operation: discover, adopt, or history." },
-        workspace: { type: "string", description: "Workspace path." },
-        session: { type: "string", description: "Current Antigravity host session ID (host binding for adopt, artifact export root for history destPath; ignored when unused)." },
+        workspace: { type: "string", description: "Workspace path (required for adopt, workspace-scoped discover, and relative history dest; ignored otherwise)." },
+        session: { type: "string", description: "Current Antigravity host session ID (host binding for adopt, artifact export root for history dest; ignored when unused)." },
         scope: { type: "string", enum: ["workspace", "all"], description: "For action=discover: workspace (default) or all." },
-        lines: { type: "integer", minimum: 1, maximum: 100, description: "For action=discover: max threads to return (default 20, max 100)." },
-        ids: { type: "array", items: { type: "string" }, description: "For action=adopt: 1..100 full 36-char Codex thread UUIDs." },
-        force: { type: "boolean", description: "For action=adopt: bind threads from another or missing directory to the current workspace (default false)." },
+        records: { type: "integer", minimum: 1, maximum: 100, description: "For action=discover: max thread records to return (default 20, max 100)." },
+        threadIds: { type: "array", items: { type: "string" }, description: "For action=adopt: 1..100 user-chosen full 36-char Codex thread UUIDs." },
+        force: { type: "boolean", description: "For action=adopt: bind threads from another or missing directory to the current workspace." },
         threadId: { type: "string", description: "For action=history: single full 36-char Codex thread UUID (tracked or untracked)." },
         mode: { type: "string", enum: ["info", "summary", "content"], description: "For action=history: info (all-turn structural table), summary (default: head/tail excerpts + tools), or content (full dialogue)." },
         startTurn: { type: "integer", minimum: 1, description: "For action=history (mode=summary|content): 1-based start turn; omitted selects the latest maxTurns tail window (mutually exclusive with all)." },
         maxTurns: { type: "integer", minimum: 1, maximum: 100, description: "For action=history (mode=summary|content): max turns to return (default 1; mutually exclusive with all)." },
-        all: { type: "boolean", description: "For action=history (mode=summary|content): include all turns (default false; mutually exclusive with startTurn and maxTurns)." },
-        includeToolOutput: { type: "boolean", description: "For action=history (mode=content only): expand command stdout and file diffs (default false)." },
-        destPath: { type: "string", description: "For action=history: export rendered Markdown directly to a workspace or artifact file without loading body into context." },
-        overwrite: { type: "boolean", description: "For action=history with destPath: replace an existing regular file (default false)." },
+        all: { type: "boolean", description: "For action=history (mode=summary|content): include all turns (mutually exclusive with startTurn and maxTurns)." },
+        includeToolOutput: { type: "boolean", description: "For action=history (mode=content only): expand command stdout and file diffs." },
+        dest: { type: "string", description: "For action=history: export rendered Markdown directly to a workspace or artifact file (--dest) without loading body into context." },
+        overwrite: { type: "boolean", description: "For action=history with dest: replace an existing regular file." },
       },
       required: ["action"],
     },
@@ -192,11 +190,11 @@ const TOOLS = [
       additionalProperties: false,
       properties: {
         action: { type: "string", enum: ["clean", "delete"], description: "Operation: clean (read-only preview) or delete (remove confirmed standalone job directories)." },
-        scope: { type: "string", enum: ["workspace", "all"], description: "Preview scope for action=clean without ids (default: workspace)." },
-        workspace: { type: "string", description: "Workspace path." },
-        olderThan: { type: "string", description: "Minimum age since last update for action=clean without ids, e.g. '7d', '24h', '2w' (default '7d'; mutually exclusive with all)." },
-        all: { type: "boolean", description: "Select all eligible terminal standalone jobs in scope regardless of age for action=clean without ids (mutually exclusive with olderThan)." },
-        ids: { type: "array", items: { type: "string" }, description: "Explicit job IDs to preview (action=clean) or delete (action=delete)." },
+        scope: { type: "string", enum: ["workspace", "all"], description: "Preview scope for action=clean without jobIds (default: workspace)." },
+        workspace: { type: "string", description: "Workspace path (required for workspace-scoped clean without jobIds; ignored for explicit jobIds or scope='all')." },
+        olderThan: { type: "string", description: "Minimum age since last update for action=clean without jobIds, e.g. '7d', '24h', '2w' (default '7d'; mutually exclusive with all)." },
+        all: { type: "boolean", description: "Select all eligible terminal standalone jobs in scope regardless of age for action=clean without jobIds (mutually exclusive with olderThan)." },
+        jobIds: { type: "array", items: { type: "string" }, description: "Explicit job IDs to preview (action=clean) or delete (action=delete)." },
       },
       required: ["action"],
     },
@@ -214,7 +212,7 @@ const TOOLS = [
   },
   {
     name: "codex_model",
-    description: "Show or set the plugin's default Codex model and reasoning effort. Pass model='default' to fall back to Codex's own current model.",
+    description: "Show or set the plugin's default Codex model and reasoning effort. Pass model='default' to reset both to Codex's defaults (or pair with effort to keep an effort override).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -231,7 +229,6 @@ const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        workspace: { type: "string", description: "Workspace path." },
         session: { type: "string", description: "Current Antigravity host session ID (from `<user_information>` `Conversation ID`)." },
         probe: { type: "boolean", description: "Run a zero-quota read-only command/exec probe to verify host OS sandbox execution." },
         doctor: { type: "boolean", description: "Also run `codex doctor --json`." },
@@ -315,14 +312,17 @@ function startArgsToFlags(args) {
   if (args.level === "auto") flags.auto = true;
   if (args.model !== undefined) flags.model = args.model;
   if (args.effort !== undefined) flags.effort = args.effort;
-  if (args.resume !== undefined && args.resume !== false) flags.resume = args.resume;
+  if (args.resume !== undefined) flags.resume = args.resume;
   if (args.fork !== undefined) flags.fork = args.fork;
-  if (args.detach === true) flags.detach = true;
-  if (args.sync === true) flags.sync = true;
-  if (args.timeoutSec !== undefined) flags.timeout = args.timeoutSec;
-  if (args.base !== undefined) flags.base = args.base;
-  if (args.commit !== undefined) flags.commit = args.commit;
-  if (args.nativeReview === true) flags["native-review"] = true;
+  if (args.detach !== undefined) flags.detach = args.detach;
+  if (args.sync !== undefined) flags.sync = args.sync;
+  if (args.timeout !== undefined) flags.timeout = args.timeout;
+  if (args.commits !== undefined && args.target === undefined) {
+    throw new ArgError('commits requires target="commits".');
+  }
+  if (args.target !== undefined) flags.target = args.target;
+  if (args.commits !== undefined) flags.commits = args.commits;
+  if (args.reviewMode !== undefined) flags["review-mode"] = args.reviewMode;
   if (args.source !== undefined) flags.source = args.source;
   if (args.webSearch !== undefined) flags["web-search"] = args.webSearch;
   return flags;
@@ -482,8 +482,8 @@ export class CodexMcpServer {
       const flags = startArgsToFlags(args);
       const prep = await prepareRun(
         args.kind,
-        { cwd: args.workspace || process.cwd(), session: args.session ?? null, flags, text: args.prompt || "" },
-        { controlPlane: this.controlPlane, runtimeFile: this.waitServer?.runtimeFile || null, signal, requireHostSession: true },
+        { cwd: args.workspace ?? null, session: args.session ?? null, flags, text: args.prompt || "" },
+        { controlPlane: this.controlPlane, runtimeFile: this.waitServer?.runtimeFile || null, signal, requireHostSession: true, requireWorkspace: true },
       );
 
       if (this.closing || signal?.aborted) {
@@ -498,7 +498,7 @@ export class CodexMcpServer {
           prep.startLine,
           `Started detached job ${prep.id}.`,
           `Check progress: codex_status(jobId="${prep.id}")`,
-          `Fetch result:   codex_result(jobId="${prep.id}") or codex_export_result(jobId="${prep.id}", destPath=...)`,
+          `Fetch result:   codex_result(jobId="${prep.id}") or codex_export_result(jobId="${prep.id}", dest=...)`,
           `Cancel job:     codex_cancel(jobId="${prep.id}")`,
         ].join("\n");
         return textResult(msg, { ...prep, mode: "detached" });
@@ -513,13 +513,13 @@ export class CodexMcpServer {
 
       const mode = prep.sync ? "sync" : "attached";
       const nextHint = mode === "sync"
-        ? `Wait synchronously: codex_wait(jobId="${prep.id}", cancelOnAbort=true)`
+        ? `Wait synchronously: codex_wait(jobId="${prep.id}")`
         : `Wait via Background Task (BypassSandbox=true, WaitMsBeforeAsync=5000): ${prep.waitCommand}`;
       const msg = [
         prep.startLine,
         `Job ID: ${prep.id} (mode: ${mode})`,
         nextHint,
-        `After completion, retrieve output with codex_result(jobId="${prep.id}") or save with codex_export_result(jobId="${prep.id}", destPath=...).`,
+        `After completion, retrieve output with codex_result(jobId="${prep.id}") or save with codex_export_result(jobId="${prep.id}", dest=...).`,
       ].join("\n");
       return textResult(msg, { ...prep, mode });
     }
@@ -527,9 +527,8 @@ export class CodexMcpServer {
     if (name === "codex_wait") {
       if (!this.waitServer) throw new UserError("Wait service is unavailable.");
       const res = await this.waitServer.waitForJob(args.jobId, {
-        workspace: args.workspace || null,
         cancelOnAbort: Boolean(args.cancelOnAbort),
-        maxWaitSec: args.maxWaitSec || null,
+        timeout: args.timeout ?? null,
         signal,
       });
       return textResult(res.receipt, res.data);
@@ -537,7 +536,6 @@ export class CodexMcpServer {
 
     if (name === "codex_result") {
       const res = await getJobResult({
-        cwd: args.workspace || null,
         id: args.jobId || null,
         mode: args.mode,
         startLine: args.startLine,
@@ -567,9 +565,9 @@ export class CodexMcpServer {
 
     if (name === "codex_export_result") {
       const res = exportJobResult({
-        cwd: args.workspace || null,
+        cwd: args.workspace ?? null,
         id: args.jobId || null,
-        destPath: args.destPath,
+        dest: args.dest,
         overwrite: Boolean(args.overwrite),
         session: args.session ?? null,
       });
@@ -581,26 +579,28 @@ export class CodexMcpServer {
 
     if (name === "codex_status") {
       const res = await statusCommand({
-        cwd: args.workspace || null,
+        cwd: args.workspace ?? null,
         signal,
         id: args.jobId ?? null,
         wait: args.wait,
-        lines: args.lines,
+        records: args.records,
         state: args.state,
         category: args.category,
         threadId: args.threadId,
         scope: args.scope,
-        maxWaitSec: args.maxWaitSec,
+        timeout: args.timeout,
+        requireWorkspace: true,
       });
       return textResult(res.text, res.data);
     }
 
     if (name === "codex_cancel") {
       const res = await cancelCommand({
-        cwd: args.workspace || null,
+        cwd: args.workspace ?? null,
         force: args.force,
         id: args.jobId ?? null,
         all: args.all,
+        requireWorkspace: true,
       });
       return textResult(res.text, { cancelled: res.cancelled });
     }
@@ -608,7 +608,7 @@ export class CodexMcpServer {
     if (name === "codex_conversations") {
       const action = args.action || "list";
       const batch = conversationsCommand({
-        cwd: args.workspace || process.cwd(),
+        cwd: args.workspace ?? null,
         action,
         scope: args.scope,
         session: args.session ?? null,
@@ -616,7 +616,7 @@ export class CodexMcpServer {
         ids: args.ids,
         olderThan: args.olderThan,
         all: args.all,
-      }, { controlPlane: this.controlPlane, signal });
+      }, { controlPlane: this.controlPlane, signal, requireWorkspace: true });
       if (["delete", "release"].includes(action)) this.deletionBatches.add(batch);
       try {
         const { text, ...data } = await batch;
@@ -628,11 +628,11 @@ export class CodexMcpServer {
 
     if (name === "codex_threads") {
       const batch = threadsCommand({
-        cwd: args.workspace || process.cwd(),
+        cwd: args.workspace ?? null,
         action: args.action,
         scope: args.scope,
-        lines: args.lines,
-        ids: args.ids,
+        records: args.records,
+        threadIds: args.threadIds,
         force: args.force,
         threadId: args.threadId,
         mode: args.mode,
@@ -640,10 +640,10 @@ export class CodexMcpServer {
         maxTurns: args.maxTurns,
         all: args.all,
         includeToolOutput: args.includeToolOutput,
-        destPath: args.destPath,
+        dest: args.dest,
         overwrite: args.overwrite,
         session: args.session ?? null,
-      }, { controlPlane: this.controlPlane, signal });
+      }, { controlPlane: this.controlPlane, signal, requireWorkspace: true });
       if (args.action === "adopt") this.deletionBatches.add(batch);
       try {
         const { text, ...data } = await batch;
@@ -655,13 +655,13 @@ export class CodexMcpServer {
 
     if (name === "codex_jobs") {
       const batch = jobsCommand({
-        cwd: args.workspace || null,
+        cwd: args.workspace ?? null,
         action: args.action,
         scope: args.scope,
-        ids: args.ids,
+        jobIds: args.jobIds,
         olderThan: args.olderThan,
         all: args.all,
-      }, { signal });
+      }, { signal, requireWorkspace: true });
       if (args.action === "delete") this.deletionBatches.add(batch);
       try {
         const { text, ...data } = await batch;
@@ -683,7 +683,6 @@ export class CodexMcpServer {
 
     if (name === "codex_setup") {
       const res = await setupCommand({
-        cwd: args.workspace || process.cwd(),
         session: args.session ?? null,
         probe: Boolean(args.probe),
         doctor: Boolean(args.doctor),

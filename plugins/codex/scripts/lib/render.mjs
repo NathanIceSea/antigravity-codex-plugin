@@ -189,7 +189,7 @@ export function renderWaitReceipt(job, data) {
   if (data.treeKillUnconfirmed) out.push("[codex] warning: child process tree exit could not be confirmed");
   if (data.outputPresent) {
     out.push('[codex] next: call codex_result(jobId="' + data.jobId + '") to read into context, or ' +
-      'codex_export_result(jobId="' + data.jobId + '", destPath=...) to save to a file');
+      'codex_export_result(jobId="' + data.jobId + '", dest=...) to save to a file');
   }
   return out.join("\n");
 }

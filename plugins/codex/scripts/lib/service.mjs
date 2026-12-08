@@ -9,7 +9,7 @@ import {
   closeSync, constants as fsConstants, createReadStream, existsSync, lstatSync, mkdirSync,
   openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
-import { constants as osConstants } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildCodexConfig, buildPolicy, resolveLevel, resolveWebSearch } from "./access.mjs";
@@ -63,7 +63,7 @@ export const DEFAULT_LEVEL = {
   transfer: "read",
 };
 const STALE_NUDGE_MS = 7 * 86400000;
-const STATUS_WAIT_SEC = 540;
+const STATUS_MAX_RECORDS = 2000;
 
 export class UserError extends Error {
   constructor(message) {
@@ -96,6 +96,14 @@ function normalizeSessionArg(session) {
   return clean;
 }
 
+function normalizeWorkspaceArg(cwd) {
+  if (cwd === undefined || cwd === null) return null;
+  if (typeof cwd !== "string" || !cwd.trim()) {
+    throw new ArgError("workspace cannot be empty.");
+  }
+  return cwd.trim();
+}
+
 function timeoutFor(timeoutVal) {
   if (timeoutVal == null || timeoutVal === "") return null;
   const s = typeof timeoutVal === "number" ? Math.floor(timeoutVal) : parseSeconds(String(timeoutVal));
@@ -111,8 +119,8 @@ function timeoutFor(timeoutVal) {
  * cross-shell compatibility and Antigravity prefix auto-approval; any other path uses
  * strict single-quoted literals (PowerShell `& '...'` on Windows, POSIX `'...'` elsewhere).
  */
-export function formatWaitCommand(shim, runtimeFile, id, { workspace = null, win = IS_WIN } = {}) {
-  for (const [label, val] of [["wait shim", shim], ["runtime file", runtimeFile], ["workspace", workspace], ["job id", id]]) {
+export function formatWaitCommand(shim, runtimeFile, id, { win = IS_WIN } = {}) {
+  for (const [label, val] of [["wait shim", shim], ["runtime file", runtimeFile], ["job id", id]]) {
     if (val != null && /[\r\n\0]/.test(String(val))) {
       throw new UserError(`Unsafe control character in ${label}.`);
     }
@@ -123,13 +131,11 @@ export function formatWaitCommand(shim, runtimeFile, id, { workspace = null, win
     const exeQuoted = quoteWin(String(shim));
     const exePart = exeQuoted.startsWith("'") ? `& ${exeQuoted}` : exeQuoted;
     const rtPart = runtimeFile ? ` --runtime ${quoteWin(String(runtimeFile))}` : "";
-    const wsPart = workspace ? ` --workspace ${quoteWin(String(workspace))}` : "";
-    return `${exePart}${rtPart}${wsPart} ${id}`;
+    return `${exePart}${rtPart} ${id}`;
   }
   const exePart = quotePosix(String(shim));
   const rtPart = runtimeFile ? ` --runtime ${quotePosix(String(runtimeFile))}` : "";
-  const wsPart = workspace ? ` --workspace ${quotePosix(String(workspace))}` : "";
-  return `${exePart}${rtPart}${wsPart} ${id}`;
+  return `${exePart}${rtPart} ${id}`;
 }
 
 /**
@@ -172,15 +178,19 @@ function resolveTargetThread(root, { resume = null, fork = null, hostSession = n
   return { threadId: normalizeThreadId(job.threadId), forkFromThreadId: null, previous: job };
 }
 
-function reviewMaterial(root, { base = null, commit = null }, cfgSensitive) {
+function reviewMaterial(root, { target = "dirty", commits = null }, cfgSensitive) {
   let summary;
-  try { summary = changeSummary(root, { base, commit }); } catch (e) { throw new UserError(e.message); }
+  try { summary = changeSummary(root, { target, commits }); } catch (e) { throw new UserError(e.message); }
   if (!summary.files.length) {
-    const emptyMsg = commit
-      ? `Nothing to review: commit ${commit} has no file changes.`
-      : base
-        ? `Nothing to review: no committed changes since ${base}.`
-        : "Nothing to review: no uncommitted changes. Use --base <ref> or --commit <sha> to review committed changes.";
+    const emptyMsg = summary.target === "commits"
+      ? (summary.commit
+          ? `Nothing to review: commit ${commits} has no file changes.`
+          : `Nothing to review: no committed changes in ${commits}.`)
+      : summary.target === "staged"
+        ? "Nothing to review: no staged changes. Stage files or use --dirty, --unstaged, or --commits <revspec>."
+        : summary.target === "unstaged"
+          ? "Nothing to review: no unstaged changes to tracked files. Use --dirty, --staged, or --commits <revspec>."
+          : "Nothing to review: no uncommitted changes. Use --commits <revspec> to review committed changes.";
     throw new UserError(emptyMsg);
   }
   const isSecret = makePathMatcher(cfgSensitive);
@@ -193,7 +203,11 @@ function reviewMaterial(root, { base = null, commit = null }, cfgSensitive) {
     ? `Inspect the commit yourself with read-only git commands, e.g. \`git show --stat ${summary.commit}\` and \`git show ${summary.commit} -- <file>\`, and read surrounding code as needed.`
     : summary.range
       ? `Inspect the change yourself with read-only git commands, e.g. \`git diff --stat ${summary.range}\` and \`git diff ${summary.range} -- <file>\`, and read surrounding code as needed.`
-      : "Inspect the change yourself with read-only git commands: `git diff --cached` (staged) and `git diff` (unstaged); read untracked (??) files directly. Read surrounding code as needed.";
+      : summary.target === "staged"
+        ? "Inspect the staged change yourself with read-only git commands: `git diff --cached --stat` and `git diff --cached -- <file>`. Read surrounding code as needed."
+        : summary.target === "unstaged"
+          ? "Inspect the unstaged change yourself with read-only git commands: `git diff --stat` and `git diff -- <file>`. Read surrounding code as needed."
+          : "Inspect the change yourself with read-only git commands: `git diff --cached` (staged) and `git diff` (unstaged); read untracked (??) files directly. Read surrounding code as needed.";
   return { material: [{ title: "Change under review", body: `${head}\n\n${how}` }], label: summary.label, omittedSecrets, summary };
 }
 
@@ -201,7 +215,7 @@ function reviewMaterial(root, { base = null, commit = null }, cfgSensitive) {
  * Prepare everything a run needs and persist a `queued` job record.
  * Returns `{ root, id, detach, sync, startLine, level, modelEffort, workspace, waitCommand, waitArgv }`.
  */
-export async function prepareRun(kind, opts = {}, { controlPlane = null, runtimeFile = null, signal = null, requireHostSession = false } = {}) {
+export async function prepareRun(kind, opts = {}, { controlPlane = null, runtimeFile = null, signal = null, requireHostSession = false, requireWorkspace = false } = {}) {
   if (!RUN_KINDS.includes(kind)) throw new ArgError(`Unknown run kind: ${kind}`);
   const flags = opts.flags || {};
   const text = String(opts.text ?? "");
@@ -209,12 +223,15 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
   validateRunFlags(kind, flags, text);
   throwIfAborted(signal);
 
+  const normalizedCwd = normalizeWorkspaceArg(opts.cwd);
+  if (requireWorkspace && !normalizedCwd) {
+    throw new ArgError("workspace is required.");
+  }
+  const cwd = normalizedCwd || process.cwd();
+  const explicitSession = normalizeSessionArg(opts.session);
   const exe = requireCodex();
   const cp = controlPlane || new ControlPlane({ idleMs: 0 });
   const ownCp = !controlPlane;
-
-  const cwd = opts.cwd || process.cwd();
-  const explicitSession = normalizeSessionArg(opts.session);
   const hostSession = resolveHostSession(explicitSession).id;
   const notes = [];
 
@@ -275,9 +292,10 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
 
     // Resolve model & effort (live catalog fetched only when aliases or effort validation need it;
     // cached catalog is always available to suggest slugs on invalid display names and normalize defaults).
+    const reviewMode = flags["review-mode"] || "structured";
     const inheritedModel = Boolean((threadId || forkFromThreadId) && !flags.model && !pluginCfg.defaultModel);
     const modelSource = flags.model ? "option" : pluginCfg.defaultModel ? "plugin" : inheritedModel ? "thread" : "codex";
-    const effortInput = flags["native-review"] ? null : flags.effort || (!flags.model ? pluginCfg.defaultEffort : null) || null;
+    const effortInput = reviewMode === "codex" ? null : (flags.effort || pluginCfg.defaultEffort || null);
     const effortSource = flags.effort ? "option" : effortInput ? "plugin" : inheritedModel ? "thread" : "codex";
     const modelInput = flags.model || pluginCfg.defaultModel || null;
     let models = readModelCache()?.models || [];
@@ -328,28 +346,31 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
 
     try {
       if (kind === "review" || kind === "adversarial-review") {
-        const r = reviewMaterial(root, { base: flags.base || null, commit: flags.commit || null }, pluginCfg.sensitive || {});
+        const reviewTarget = flags.target || (flags.commits !== undefined ? "commits" : flags.staged ? "staged" : flags.unstaged ? "unstaged" : "dirty");
+        const r = reviewMaterial(root, { target: reviewTarget, commits: flags.commits ?? null }, pluginCfg.sensitive || {});
         material = r.material;
         request = hasText ? `Review the change above. Focus on: ${text}` : "Review the change above.";
         preview = `${r.label}${text ? `: ${text}` : ""}`;
         if (r.omittedSecrets) {
           notes.push(`${r.omittedSecrets} sensitive path(s) in the review scope were omitted from the overview`);
         }
-        if (flags["native-review"] && kind === "review" && !threadId && !forkFromThreadId) {
-          nativeReview = flags.commit
-            ? { type: "commit", sha: r.summary.commit, title: null }
-            : flags.base
-              ? { type: "baseBranch", branch: flags.base }
-              : { type: "uncommittedChanges" };
+        if (reviewMode === "codex" && kind === "review" && !threadId && !forkFromThreadId) {
+          if (r.summary.target === "commits") {
+            nativeReview = r.summary.commitsSpec?.mode === "single"
+              ? { type: "commit", sha: r.summary.commit, title: null }
+              : { type: "baseBranch", branch: r.summary.commitsSpec.left };
+          } else {
+            nativeReview = { type: "uncommittedChanges" };
+          }
         } else {
           outputSchema = readJson(REVIEW_SCHEMA_PATH, null);
         }
       } else if (kind === "plan") {
-        if (!hasText && !threadId && !forkFromThreadId) throw new UserError("plan needs a problem brief.");
-        material = hasText ? [{ title: "Problem brief", body: text }] : [];
-        request = threadId || forkFromThreadId
-          ? (hasText ? text : "Revise your plan based on our discussion.")
-          : "Write your independent plan for the task in the brief.";
+        if (!threadId && !forkFromThreadId) {
+          if (!hasText) throw new UserError("plan needs a problem brief.");
+          material = [{ title: "Problem brief", body: text }];
+          request = "Write your independent plan for the task in the brief.";
+        }
       } else if (kind === "transfer") {
         if (!hasText) throw new UserError("transfer needs a handoff brief.");
         let pick;
@@ -461,8 +482,8 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
       const startLine = "[codex] starting " + kind + " · " + modelEffort + " · " + level +
         (threadId ? " · thread " + threadId : "");
       const shim = waitShimPath();
-      const waitArgv = [shim, ...(runtimeFile ? ["--runtime", runtimeFile] : []), "--workspace", root, id];
-      const waitCommand = formatWaitCommand(shim, runtimeFile, id, { workspace: root });
+      const waitArgv = [shim, ...(runtimeFile ? ["--runtime", runtimeFile] : []), id];
+      const waitCommand = formatWaitCommand(shim, runtimeFile, id);
 
       return { root, id, detach, sync, startLine, level, modelEffort, workspace: root, runtimeFile, waitCommand, waitArgv };
     } catch (e) {
@@ -801,21 +822,20 @@ export function spawnDetachedWorker(root, id) {
 
 /** Resolve a job record by explicit globally unique ID (or latest job in workspace). */
 export function resolveJobRecord(cwd, id = null, { activeOnly = false } = {}) {
-  const root = cwd ? resolveWorkspaceRoot(cwd) : null;
   if (id) {
     assertJobId(id);
-    let job = findJobById(id, { workspace: root });
+    let job = findJobById(id);
     if (!job) {
-      throw new UserError(root ? `No job ${id} found in workspace ${root}.` : `No job ${id} found.`);
+      throw new UserError(`No job ${id} found.`);
     }
     const jobRoot = job.workspace;
     job = reconcile(job);
     if (!job) {
-      throw new UserError(root ? `No job ${id} found in workspace ${root}.` : `No job ${id} found.`);
+      throw new UserError(`No job ${id} found.`);
     }
     return { root: jobRoot, job };
   }
-  const ws = root || resolveWorkspaceRoot(process.cwd());
+  const ws = cwd ? resolveWorkspaceRoot(cwd) : resolveWorkspaceRoot(process.cwd());
   const jobs = listJobs(ws).map((j) => reconcile(j)).filter(Boolean);
   const hit = activeOnly ? jobs.find(isActive) : jobs[0];
   if (!hit) {
@@ -969,7 +989,7 @@ export async function getJobResult({ cwd = null, id = null, mode, startLine, max
   }
   requireResultJobId(id);
 
-  const { root, job } = resolveJobRecord(cwd, id);
+  const { root, job } = resolveJobRecord(null, id);
   if (isActive(job)) {
     return { ready: false, mode: effectiveMode, job, text: "Job " + job.id + " is still " + job.status + "." };
   }
@@ -1115,33 +1135,35 @@ function ensureAllowedRootReal(rootSpec) {
 }
 
 /**
- * Shared safe file export primitive for `exportJobResult` and `threads history --save-to`.
- * Restricts destinations to the caller's workspace root or current conversation artifact directory,
- * checks every path segment below the root via `lstatSync` against symlinks/reparse points, and
- * uses `O_EXCL` (no-overwrite) or exclusive temp file + `renameSync` (overwrite).
+ * Shared safe file export primitive for `exportJobResult` and `threads history --dest`.
+ * Restricts destinations strictly to the caller's workspace root or current conversation artifact
+ * directory, checks every path segment below the root via `lstatSync` against symlinks/reparse
+ * points, and uses `O_EXCL` (no-overwrite) or exclusive temp file + `renameSync` (overwrite).
  * Note: path validation assumes a non-adversarial local filesystem (concurrent parent-directory
  * swaps between `lstatSync` and `openSync`/`renameSync` cannot be prevented without OS openat fds).
  */
 function writeExportFile({
-  root,
+  root = null,
   cwd = null,
   session = null,
-  fallbackHostSession = null,
-  destPath,
+  dest,
   overwrite = false,
   text,
 }) {
-  if (typeof destPath !== "string" || !destPath.trim()) throw new UserError("destPath is required.");
-  if (/\0/.test(destPath)) throw new UserError("destPath contains an invalid NUL byte.");
+  if (typeof dest !== "string" || !dest.trim()) throw new UserError("dest is required.");
+  if (/\0/.test(dest)) throw new UserError("dest contains an invalid NUL byte.");
 
-  const allowedRoots = [{ raw: resolve(root), real: canonicalPath(root) }];
-  if (cwd && !samePhysicalPath(resolve(cwd), resolve(root))) {
-    const rawCwd = resolve(cwd);
-    if (samePhysicalPath(canonicalPath(rawCwd), canonicalPath(root))) {
-      allowedRoots.push({ raw: rawCwd, real: canonicalPath(root) });
+  const allowedRoots = [];
+  if (root) {
+    allowedRoots.push({ raw: resolve(root), real: canonicalPath(root) });
+    if (cwd && !samePhysicalPath(resolve(cwd), resolve(root))) {
+      const rawCwd = resolve(cwd);
+      if (samePhysicalPath(canonicalPath(rawCwd), canonicalPath(root))) {
+        allowedRoots.push({ raw: rawCwd, real: canonicalPath(root) });
+      }
     }
   }
-  const hostId = resolveHostSession(session).id || fallbackHostSession;
+  const hostId = resolveHostSession(session).id;
   const hostRec = hostId ? readHostSession(hostId) : null;
   if (hostRec?.artifactDirectoryPath) {
     allowedRoots.push({
@@ -1150,7 +1172,13 @@ function writeExportFile({
     });
   }
 
-  const rawTarget = isAbsolute(destPath) ? resolve(destPath) : resolve(allowedRoots[0].real, destPath);
+  if (!isAbsolute(dest) && !root) {
+    throw new ArgError("workspace is required to resolve a relative dest.");
+  }
+  if (!allowedRoots.length) {
+    throw new UserError("No allowed export root is available: pass workspace or bind an Antigravity session.");
+  }
+  const rawTarget = isAbsolute(dest) ? resolve(dest) : resolve(allowedRoots[0].real, dest);
   let matched = null;
   let rel = null;
   for (const ar of allowedRoots) {
@@ -1263,24 +1291,25 @@ function writeExportFile({
  * a workspace file or the conversation's artifact directory without loading the body
  * into the main agent's LLM context.
  */
-export function exportJobResult({ cwd = null, id = null, destPath, overwrite = false, session = null } = {}) {
+export function exportJobResult({ cwd = null, id = null, dest, overwrite = false, session = null } = {}) {
+  const normalizedCwd = normalizeWorkspaceArg(cwd);
   const normalizedSession = normalizeSessionArg(session);
-  if (typeof destPath !== "string" || !destPath.trim()) throw new UserError("destPath is required.");
-  if (/\0/.test(destPath)) throw new UserError("destPath contains an invalid NUL byte.");
+  if (typeof dest !== "string" || !dest.trim()) throw new UserError("dest is required.");
+  if (/\0/.test(dest)) throw new UserError("dest contains an invalid NUL byte.");
   requireResultJobId(id);
-  const { root, job } = resolveJobRecord(cwd, id);
+  const { job } = resolveJobRecord(null, id);
   if (isActive(job)) throw new UserError(`Job ${job.id} is still ${job.status}; wait for it to finish before exporting.`);
 
   const outputPath = jobOutputPath(job);
   if (!existsSync(outputPath)) throw new UserError(`Job ${job.id} has no saved output file.`);
   const fileText = readFileSync(outputPath, "utf8");
   const raw = cancelNoticePrefix(job, fileText.length > 0) + fileText;
+  const exportRoot = normalizedCwd ? resolveWorkspaceRoot(normalizedCwd) : null;
   const written = writeExportFile({
-    root,
-    cwd,
+    root: exportRoot,
+    cwd: normalizedCwd,
     session: normalizedSession,
-    fallbackHostSession: job.hostSession,
-    destPath,
+    dest,
     overwrite: Boolean(overwrite),
     text: raw,
   });
@@ -1299,18 +1328,19 @@ export function throwIfAborted(signal) {
 }
 
 export async function statusCommand({
-  cwd = null, id = null, wait, lines, state, category, threadId, scope, maxWaitSec, signal = null,
+  cwd = null, id = null, wait, records, state, category, threadId, scope, timeout, signal = null, requireWorkspace = false,
 } = {}) {
   throwIfAborted(signal);
+  const normalizedCwd = normalizeWorkspaceArg(cwd);
   const hasWait = wait !== undefined;
   if (hasWait && typeof wait !== "boolean") throw new ArgError("wait must be a boolean.");
   if (id != null && (typeof id !== "string" || !JOB_ID_RE.test(id))) throw new ArgError("Invalid jobId.");
-  if (id != null && (lines !== undefined || state !== undefined || category !== undefined || threadId !== undefined || scope !== undefined)) {
-    throw new ArgError("state, category, threadId, scope, and lines apply only when jobId is omitted.");
+  if (id != null && (records !== undefined || state !== undefined || category !== undefined || threadId !== undefined || scope !== undefined)) {
+    throw new ArgError("state, category, threadId, scope, and records apply only when jobId is omitted.");
   }
   if (id == null && hasWait) throw new ArgError("wait requires a jobId.");
-  if (maxWaitSec !== undefined && (wait !== true || id == null || !Number.isSafeInteger(maxWaitSec) || maxWaitSec < 1 || maxWaitSec > MAX_TIMEOUT_SEC)) {
-    throw new ArgError("maxWaitSec requires wait and a jobId, and must be between 1 and " + MAX_TIMEOUT_SEC + ".");
+  if (timeout !== undefined && (wait !== true || id == null || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > MAX_TIMEOUT_SEC)) {
+    throw new ArgError("timeout requires wait and a jobId, and must be between 1 and " + MAX_TIMEOUT_SEC + ".");
   }
   if (state !== undefined && !["all", "active", "finished"].includes(state)) throw new ArgError("state must be all, active, or finished.");
   if (category !== undefined && !["all", "conversation", "standalone"].includes(category)) {
@@ -1321,15 +1351,18 @@ export async function statusCommand({
     if (!isThreadId(threadId)) throw new ArgError("threadId must be a full thread UUID.");
     if (scope !== undefined) throw new ArgError("threadId cannot be combined with scope.");
   }
-  if (lines !== undefined && (!Number.isSafeInteger(lines) || lines < 1)) throw new ArgError("lines must be a positive integer.");
+  if (records !== undefined && (!Number.isSafeInteger(records) || records < 1 || records > STATUS_MAX_RECORDS)) {
+    throw new ArgError(`records must be an integer between 1 and ${STATUS_MAX_RECORDS}.`);
+  }
   if (id != null) {
-    const record = resolveJobRecord(cwd, id);
+    const record = resolveJobRecord(null, id);
     let job = await reconcileJobAsync(record.job);
     const shouldWait = wait === true;
+    const deadline = shouldWait && timeout != null ? performance.now() + timeout * 1000 : null;
     if (shouldWait) {
-      const deadline = performance.now() + (maxWaitSec ?? STATUS_WAIT_SEC) * 1000;
-      while (isActive(job) && performance.now() < deadline) {
-        await sleep(Math.max(1, Math.min(1000, deadline - performance.now())), undefined, signal ? { signal } : undefined);
+      while (isActive(job) && (deadline == null || performance.now() < deadline)) {
+        const waitMs = deadline == null ? 1000 : Math.max(1, Math.min(1000, deadline - performance.now()));
+        await sleep(waitMs, undefined, signal ? { signal } : undefined);
         job = await reconcileJobAsync(readJob(id));
       }
     }
@@ -1351,13 +1384,14 @@ export async function statusCommand({
       note = " (cancelling)";
     }
     const latest = lastLogLine(id);
-    const data = { ...buildJobReceiptData(record.root, job, { waitTimedOut: shouldWait }),
+    const timedOutWait = Boolean(shouldWait && deadline != null);
+    const data = { ...buildJobReceiptData(record.root, job, { waitTimedOut: timedOutWait }),
       preview: job.preview || "", latest };
     const out = [[job.id, job.kind, job.level, job.status + note, data.elapsed].join("  ")];
     if (data.preview) out.push("request: " + data.preview);
     out.push(data.model);
     if (job.threadId) out.push("thread: " + job.threadId);
-    out.push("latest: " + latest + (shouldWait ? " (still active after waiting)" : ""));
+    out.push("latest: " + latest + (timedOutWait ? " (still active after waiting)" : ""));
     return { job, text: out.join("\n"), data };
   }
 
@@ -1365,9 +1399,12 @@ export async function statusCommand({
   const effectiveScope = normalizedThread ? "all" : (scope ?? "workspace");
   const effectiveState = state ?? "all";
   const effectiveCategory = category ?? "all";
+  if (effectiveScope === "workspace" && requireWorkspace && !normalizedCwd) {
+    throw new ArgError("workspace is required for workspace-scoped status listing (pass workspace, scope='all', threadId, or jobId).");
+  }
   const ws = effectiveScope === "all"
-    ? (cwd ? resolveWorkspaceRoot(cwd) : null)
-    : resolveWorkspaceRoot(cwd || process.cwd());
+    ? (normalizedCwd ? resolveWorkspaceRoot(normalizedCwd) : null)
+    : resolveWorkspaceRoot(normalizedCwd || process.cwd());
   const rawJobs = effectiveScope === "all" ? listAllJobs() : listJobs(ws);
   const { data: snapshot } = ledger.readSnapshotWithPending();
   const matched = [];
@@ -1384,7 +1421,7 @@ export async function statusCommand({
   }
   throwIfAborted(signal);
   matched.sort((a, b) => compareJobsNewestFirst(a.job, b.job));
-  const sliced = matched.slice(0, lines ?? 10);
+  const sliced = matched.slice(0, records ?? 10);
   const jobs = sliced.map((entry) => entry.job);
   const rows = [];
   const data = {
@@ -1416,17 +1453,21 @@ export async function statusCommand({
   return { jobs, data, text: rows.length ? rows.join("\n") : emptyText };
 }
 
-export async function cancelCommand({ cwd = null, id = null, all, force } = {}) {
+export async function cancelCommand({ cwd = null, id = null, all, force, requireWorkspace = false } = {}) {
+  const normalizedCwd = normalizeWorkspaceArg(cwd);
   validateCancelArgs({ id, all, force });
   if (all === true) {
-    const root = resolveWorkspaceRoot(cwd || process.cwd());
+    if (requireWorkspace && !normalizedCwd) {
+      throw new ArgError("workspace is required when all=true.");
+    }
+    const root = resolveWorkspaceRoot(normalizedCwd || process.cwd());
     const active = (await Promise.all(listJobs(root).map((job) => reconcileJobAsync(job)))).filter(isActive);
     const cancelled = [];
     for (const job of active) if (requestCancel(job.id)) cancelled.push(job.id);
     return { cancelled, text: "Cancel requested for " + cancelled.length + " job(s)." };
   }
   const forceClose = force === true;
-  const record = resolveJobRecord(cwd, id);
+  const record = resolveJobRecord(null, id);
   const job = await reconcileJobAsync(record.job);
   if (forceClose && job?.status !== "stalled") throw new UserError("Force requires a stalled job whose heartbeat has not recovered.");
   if (!isActive(job)) return { cancelled: [], text: "Job " + record.job.id + " is already " + (job?.status || "gone") + "." };
@@ -1445,7 +1486,7 @@ export async function modelsCommand({ refresh = false } = {}, { controlPlane = n
   try {
     const [list, cfgRes] = await Promise.all([
       cp.listModels(exe, { force: refresh, signal }),
-      cp.readConfig(exe, process.cwd(), { signal }),
+      cp.readConfig(exe, canonicalPath(tmpdir()), { signal }),
     ]);
     throwIfAborted(signal);
     const pluginCfg = readConfig();
@@ -1476,12 +1517,12 @@ export async function modelCommand({ model = null, effort = null } = {}, { contr
   const cfg = readConfig();
   const exe = findCodex();
   const cp = controlPlane || new ControlPlane({ idleMs: 0 });
-  const reset = model != null && ["default", "reset", "none"].includes(String(model).trim().toLowerCase());
+  const reset = model != null && String(model).trim().toLowerCase() === "default";
   const targetModel = reset ? null : (model ?? cfg.defaultModel ?? null);
   try {
     const [list, config] = await Promise.all([
       exe ? cp.listModels(exe, { signal }) : null,
-      exe && !targetModel ? cp.readConfig(exe, process.cwd(), { signal }) : null,
+      exe && !targetModel ? cp.readConfig(exe, canonicalPath(tmpdir()), { signal }) : null,
     ]);
     throwIfAborted(signal);
     const models = list?.models?.length ? list.models : (readModelCache()?.models || []);
@@ -1492,7 +1533,10 @@ export async function modelCommand({ model = null, effort = null } = {}, { contr
     let adjustment = null;
     try {
       if (model != null && !String(model).trim()) throw new Error("Model must be a non-empty slug or family alias.");
-      const resolved = resolveModel(targetModel, models, effort, { defaultModel: codex.model });
+      const resolved = resolveModel(targetModel, models, effort, {
+        defaultModel: codex.model,
+        requireKnown: !reset && model != null,
+      });
       if (reset) {
         delete cfg.defaultModel;
         delete cfg.defaultEffort;
@@ -2041,8 +2085,8 @@ function deletionPreview(entries, codexList, { select = () => true, signal }) {
   return { candidates, skipped, sourceCoverageComplete, text: text.join("\n") };
 }
 
-const DISCOVER_DEFAULT_LINES = 20;
-const DISCOVER_MAX_LINES = 100;
+const DISCOVER_DEFAULT_RECORDS = 20;
+const DISCOVER_MAX_RECORDS = 100;
 const DISCOVER_RESOLVE_BUDGET_MS = 10000;
 const DISCOVER_MAX_RESOLUTIONS = 200;
 const ADOPT_MAX_BATCH = 100;
@@ -2104,7 +2148,7 @@ function compareDiscoveredThreads(a, b) {
   return String(a.id).localeCompare(String(b.id));
 }
 
-async function discoverThreads(exe, cp, { root, scope, lines, snapshot, signal }) {
+async function discoverThreads(exe, cp, { root, scope, records, snapshot, signal }) {
   if (!exe) throw new UserError("Codex CLI not found. Install Codex CLI and verify with `/codex setup`.");
   const codexList = await cp.listThreads(exe, { archived: false, signal });
   throwIfAborted(signal);
@@ -2196,7 +2240,7 @@ async function discoverThreads(exe, cp, { root, scope, lines, snapshot, signal }
   }
 
   matched.sort(compareDiscoveredThreads);
-  const limit = lines ?? DISCOVER_DEFAULT_LINES;
+  const limit = records ?? DISCOVER_DEFAULT_RECORDS;
   const shown = matched.slice(0, limit);
   const complete = Boolean(codexList.complete && workspaceFilterComplete);
   const sourceCoverageComplete = Boolean(codexList.sourceCoverageComplete);
@@ -2443,7 +2487,7 @@ async function readThreadHistoryAction(
     maxTurns = HISTORY_DEFAULT_MAX_TURNS,
     all = false,
     includeToolOutput = false,
-    destPath = null,
+    dest = null,
     overwrite = false,
     snapshot,
     signal = null,
@@ -2484,15 +2528,14 @@ async function readThreadHistoryAction(
     includeToolOutput,
   });
 
-  if (destPath) {
+  if (dest) {
     // Allowed export roots come strictly from caller workspace + current session artifact dir
     // (never remote thread.cwd or another session's binding).
     const written = writeExportFile({
       root,
       cwd,
       session,
-      fallbackHostSession: null,
-      destPath,
+      dest,
       overwrite,
       text: rendered.text + "\n",
     });
@@ -2527,11 +2570,11 @@ async function readThreadHistoryAction(
 
 export async function threadsCommand(
   {
-    cwd = process.cwd(),
+    cwd = null,
     action,
     scope,
-    lines,
-    ids,
+    records,
+    threadIds,
     force,
     threadId,
     mode,
@@ -2539,21 +2582,22 @@ export async function threadsCommand(
     maxTurns,
     all,
     includeToolOutput,
-    destPath,
+    dest,
     overwrite,
     session = null,
   } = {},
-  { controlPlane = null, signal = null } = {},
+  { controlPlane = null, signal = null, requireWorkspace = false } = {},
 ) {
   throwIfAborted(signal);
   if (!["discover", "adopt", "history"].includes(action)) {
     throw new ArgError(`Specify a threads action: discover, adopt, or history.`);
   }
+  const normalizedCwd = normalizeWorkspaceArg(cwd);
   const normalizedSession = normalizeSessionArg(session);
 
   const hasScope = scope !== undefined;
-  const hasLines = lines !== undefined;
-  const hasIds = ids !== undefined;
+  const hasRecords = records !== undefined;
+  const hasThreadIds = threadIds !== undefined;
   const hasForce = force !== undefined;
   const hasThreadId = threadId !== undefined;
   const hasMode = mode !== undefined;
@@ -2561,7 +2605,7 @@ export async function threadsCommand(
   const hasMaxTurns = maxTurns !== undefined;
   const hasAll = all !== undefined;
   const hasIncludeToolOutput = includeToolOutput !== undefined;
-  const hasDestPath = destPath !== undefined;
+  const hasDest = dest !== undefined;
   const hasOverwrite = overwrite !== undefined;
 
   let targets = null;
@@ -2569,33 +2613,33 @@ export async function threadsCommand(
   let effectiveMaxTurns = HISTORY_DEFAULT_MAX_TURNS;
 
   if (action === "discover") {
-    if (hasIds || hasForce || hasThreadId || hasMode || hasStartTurn || hasMaxTurns || hasAll || hasIncludeToolOutput || hasDestPath || hasOverwrite) {
-      throw new ArgError("Only scope and lines apply to threads discover.");
+    if (hasThreadIds || hasForce || hasThreadId || hasMode || hasStartTurn || hasMaxTurns || hasAll || hasIncludeToolOutput || hasDest || hasOverwrite) {
+      throw new ArgError("Only scope and records apply to threads discover.");
     }
     if (hasScope && (typeof scope !== "string" || !["workspace", "all"].includes(scope))) {
       throw new ArgError("threads discover scope must be workspace or all.");
     }
-    if (hasLines && (!Number.isSafeInteger(lines) || lines < 1 || lines > DISCOVER_MAX_LINES)) {
-      throw new ArgError(`lines must be an integer between 1 and ${DISCOVER_MAX_LINES}.`);
+    if (hasRecords && (!Number.isSafeInteger(records) || records < 1 || records > DISCOVER_MAX_RECORDS)) {
+      throw new ArgError(`records must be an integer between 1 and ${DISCOVER_MAX_RECORDS}.`);
     }
   } else if (action === "adopt") {
-    if (hasScope || hasLines || hasThreadId || hasMode || hasStartTurn || hasMaxTurns || hasAll || hasIncludeToolOutput || hasDestPath || hasOverwrite) {
-      throw new ArgError("Only ids and force apply to threads adopt.");
+    if (hasScope || hasRecords || hasThreadId || hasMode || hasStartTurn || hasMaxTurns || hasAll || hasIncludeToolOutput || hasDest || hasOverwrite) {
+      throw new ArgError("Only threadIds and force apply to threads adopt.");
     }
     if (hasForce && typeof force !== "boolean") {
       throw new ArgError("force must be a boolean.");
     }
-    if (!Array.isArray(ids) || !ids.length || !ids.every(isThreadId)) {
+    if (!Array.isArray(threadIds) || !threadIds.length || !threadIds.every(isThreadId)) {
       throw new ArgError("Provide one or more full thread UUIDs.");
     }
-    targets = [...new Set(ids.map((id) => id.toLowerCase()))];
+    targets = [...new Set(threadIds.map((id) => id.toLowerCase()))];
     if (targets.length > ADOPT_MAX_BATCH) {
       throw new ArgError(`Adopt at most ${ADOPT_MAX_BATCH} threads per call.`);
     }
   } else {
     // action === "history"
-    if (hasScope || hasLines || hasIds || hasForce) {
-      throw new ArgError("scope, lines, ids, and force do not apply to threads history.");
+    if (hasScope || hasRecords || hasThreadIds || hasForce) {
+      throw new ArgError("scope, records, threadIds, and force do not apply to threads history.");
     }
     if (!isThreadId(threadId)) {
       throw new ArgError("Provide exactly one full thread UUID for threads history.");
@@ -2628,17 +2672,28 @@ export async function threadsCommand(
         throw new ArgError("includeToolOutput must be a boolean.");
       }
     }
-    if (hasDestPath && (typeof destPath !== "string" || !destPath.trim() || /\0/.test(destPath))) {
-      throw new ArgError("destPath must be a non-empty file path.");
+    if (hasDest && (typeof dest !== "string" || !dest.trim() || /\0/.test(dest))) {
+      throw new ArgError("dest must be a non-empty file path.");
     }
     if (hasOverwrite) {
-      if (!hasDestPath) throw new ArgError("overwrite requires destPath (--save-to).");
+      if (!hasDest) throw new ArgError("overwrite requires dest (--dest).");
       if (typeof overwrite !== "boolean") throw new ArgError("overwrite must be a boolean.");
     }
   }
 
+  const needsWorkspace = action === "adopt" ||
+    (action === "discover" && (scope ?? "workspace") === "workspace") ||
+    (action === "history" && hasDest && !isAbsolute(dest));
+  if (needsWorkspace && requireWorkspace && !normalizedCwd) {
+    throw new ArgError(`workspace is required for threads ${action}` +
+      (action === "discover" ? " with scope='workspace' (pass workspace or scope='all')." :
+        action === "history" ? " when dest is relative." : "."));
+  }
+
   const exe = findCodex();
-  const root = resolveWorkspaceRoot(cwd);
+  const root = normalizedCwd
+    ? resolveWorkspaceRoot(normalizedCwd)
+    : (needsWorkspace ? resolveWorkspaceRoot(process.cwd()) : null);
   const cp = controlPlane || new ControlPlane({ idleMs: 0 });
   const ownCp = !controlPlane;
 
@@ -2658,7 +2713,7 @@ export async function threadsCommand(
       return await discoverThreads(exe, cp, {
         root,
         scope: scope ?? "workspace",
-        lines,
+        records,
         snapshot: readSnapshot,
         signal,
       });
@@ -2667,14 +2722,14 @@ export async function threadsCommand(
     return await readThreadHistoryAction(exe, cp, {
       threadId: threadId.toLowerCase(),
       root,
-      cwd,
+      cwd: normalizedCwd,
       session: normalizedSession,
       mode: effectiveMode,
       startTurn: hasStartTurn ? startTurn : null,
       maxTurns: effectiveMaxTurns,
       all: all === true,
       includeToolOutput: includeToolOutput === true,
-      destPath: hasDestPath ? destPath : null,
+      dest: hasDest ? dest : null,
       overwrite: overwrite === true,
       snapshot: readSnapshot,
       signal,
@@ -2685,13 +2740,14 @@ export async function threadsCommand(
 }
 
 export async function conversationsCommand(
-  { cwd = process.cwd(), action = "list", scope, session = null, id, ids, olderThan, all } = {},
-  { controlPlane = null, signal = null } = {},
+  { cwd = null, action = "list", scope, session = null, id, ids, olderThan, all } = {},
+  { controlPlane = null, signal = null, requireWorkspace = false } = {},
 ) {
   throwIfAborted(signal);
   if (!["list", "show", "release", "clean", "delete"].includes(action)) {
     throw new ArgError(`Unknown conversations action "${action}". Use list, show, release, clean, or delete.`);
   }
+  const normalizedCwd = normalizeWorkspaceArg(cwd);
   const normalizedSession = normalizeSessionArg(session);
   const idProvided = id !== undefined && id !== null;
   const idsProvided = ids !== undefined && ids !== null;
@@ -2753,11 +2809,19 @@ export async function conversationsCommand(
   }
 
   const exe = findCodex();
-  const root = resolveWorkspaceRoot(cwd);
   const activeHostSession = resolveHostSession(normalizedSession).id;
-  if (action === "list" && scope === "session" && !activeHostSession) {
+  const listScope = action === "list" ? (scope ?? "session") : null;
+  if (listScope === "session" && !activeHostSession) {
     throw new UserError("No Antigravity session is bound for scope=session. " + SESSION_SOURCES_HINT + " Or use scope=workspace or scope=all.");
   }
+  const needsWorkspace = (action === "list" && listScope === "workspace") ||
+    (action === "clean" && !targets && (scope === undefined || scope === "workspace"));
+  if (needsWorkspace && requireWorkspace && !normalizedCwd) {
+    throw new ArgError(`workspace is required for workspace-scoped conversations ${action} (pass workspace or scope='all').`);
+  }
+  const root = normalizedCwd
+    ? resolveWorkspaceRoot(normalizedCwd)
+    : (needsWorkspace ? resolveWorkspaceRoot(process.cwd()) : null);
   const cp = controlPlane || new ControlPlane({ idleMs: 0 });
   const ownCp = !controlPlane;
 
@@ -2822,37 +2886,35 @@ export async function conversationsCommand(
       return { ...preview, scope: cleanScope };
     }
 
-    const effectiveScope = scope ?? "session";
-    const displayScope = effectiveScope === "session" && !activeHostSession ? "workspace" : effectiveScope;
-    const filter = displayScope === "all"
+    const filter = listScope === "all"
       ? { snapshot: readSnapshot }
-      : displayScope === "workspace"
+      : listScope === "workspace"
         ? { workspace: root, snapshot: readSnapshot }
-        : { workspace: root, hostSession: activeHostSession, snapshot: readSnapshot };
+        : { hostSession: activeHostSession, snapshot: readSnapshot };
     const entries = ledger.list(filter);
     const verifiedMissingIds = await verifyMissingThreads(exe, cp, entries, codexList, queriedAt, signal);
     const annotated = ledger.annotate(entries, codexList, { queriedAt, verifiedMissingIds });
 
     if (!annotated.length) {
-      const hint = displayScope === "session" ? " Try `--scope workspace` or `--scope all` to widen the view." : "";
-      return { scope: displayScope, entries: [], text: `No tracked Codex conversations in this ${displayScope}.${hint}` };
+      const hint = listScope === "session" ? " Try `--scope workspace` or `--scope all` to widen the view." : "";
+      return { scope: listScope, entries: [], text: `No tracked Codex conversations in this ${listScope}.${hint}` };
     }
     const occupied = collectOccupiedThreadsReadOnly(false);
-    const outLines = ["Tracked Codex conversations (" + displayScope + ", " + annotated.length + "):",
+    const outLines = ["Tracked Codex conversations (" + listScope + ", " + annotated.length + "):",
       ...annotated.map((entry) => threadRow(entry, occupied))];
     if (!codexList || !codexList.ok || !codexList.complete) {
       outLines.push("", `Note: live Codex thread list was unavailable (${codexList?.detail || (!exe ? "Codex CLI not found" : "incomplete")}); showing plugin ledger timestamps.`);
     }
-    return { scope: displayScope, entries: annotated, text: outLines.join("\n") };
+    return { scope: listScope, entries: annotated, text: outLines.join("\n") };
   } finally {
     if (ownCp) await cp.close();
   }
 }
 
-function lookupJobStrict(id, workspaceRoot) {
+function lookupJobStrict(id) {
   const paths = jobPaths(id);
   if (!existsSync(paths.dir)) {
-    return { job: null, reason: workspaceRoot ? `not found in workspace ${workspaceRoot}` : "not found", error: null };
+    return { job: null, reason: "not found", error: null };
   }
   let strict;
   try {
@@ -2863,11 +2925,7 @@ function lookupJobStrict(id, workspaceRoot) {
   if (!strict.exists || !strict.data || strict.data.id !== id) {
     return { job: null, reason: null, error: "jobs: missing or invalid metadata for job " + id };
   }
-  const job = strict.data;
-  if (workspaceRoot && (!job.workspace || canonicalPath(job.workspace) !== canonicalPath(workspaceRoot))) {
-    return { job: null, reason: `not found in workspace ${workspaceRoot}`, error: null };
-  }
-  return { job, reason: null, error: null };
+  return { job: strict.data, reason: null, error: null };
 }
 
 function standaloneJobEligibility(job, trackedMap) {
@@ -2901,18 +2959,19 @@ function standaloneJobRow(job, { showWorkspace = false, hasTranscript = false } 
 }
 
 export async function jobsCommand(
-  { cwd = null, action, scope, ids, olderThan, all } = {},
-  { signal = null } = {},
+  { cwd = null, action, scope, jobIds, olderThan, all } = {},
+  { signal = null, requireWorkspace = false } = {},
 ) {
   throwIfAborted(signal);
+  const normalizedCwd = normalizeWorkspaceArg(cwd);
   if (!["clean", "delete"].includes(action)) {
     throw new ArgError("Specify a jobs action: clean or delete.");
   }
-  const idsProvided = ids !== undefined && ids !== null;
-  if (idsProvided && !Array.isArray(ids)) {
-    throw new ArgError("ids must be an array of job IDs.");
+  const idsProvided = jobIds !== undefined && jobIds !== null;
+  if (idsProvided && !Array.isArray(jobIds)) {
+    throw new ArgError("jobIds must be an array of job IDs.");
   }
-  const idList = idsProvided ? ids : [];
+  const idList = idsProvided ? jobIds : [];
   const hasIds = idList.length > 0;
   const hasAgeOpt = olderThan !== undefined && olderThan !== null;
   const hasAllOpt = all !== undefined && all !== null;
@@ -2925,7 +2984,7 @@ export async function jobsCommand(
 
   if (action === "delete") {
     if (scope !== undefined || hasAllOpt || hasAgeOpt) {
-      throw new ArgError("scope, olderThan, and all apply only to jobs clean without job IDs.");
+      throw new ArgError("scope, olderThan, and all apply only to jobs clean without jobIds.");
     }
     if (!hasIds || !idList.every((id) => typeof id === "string" && JOB_ID_RE.test(id))) {
       throw new ArgError("Provide one or more valid job IDs.");
@@ -2951,9 +3010,11 @@ export async function jobsCommand(
     }
   }
 
-  const preferredRoot = cwd ? resolveWorkspaceRoot(cwd) : null;
   const cleanScope = action === "clean" && !targets ? (scope ?? "workspace") : null;
-  const root = cleanScope === "workspace" ? (preferredRoot || resolveWorkspaceRoot(process.cwd())) : preferredRoot;
+  if (cleanScope === "workspace" && requireWorkspace && !normalizedCwd) {
+    throw new ArgError("workspace is required for workspace-scoped jobs clean (pass workspace, scope='all', or explicit jobIds).");
+  }
+  const root = cleanScope === "workspace" ? resolveWorkspaceRoot(normalizedCwd || process.cwd()) : null;
 
   if (action === "clean") {
     await reconcileAllActiveJobs(signal, true);
@@ -2985,7 +3046,7 @@ export async function jobsCommand(
     if (targets) {
       for (const id of targets) {
         throwIfAborted(signal);
-        const { job, reason, error } = lookupJobStrict(id, preferredRoot);
+        const { job, reason, error } = lookupJobStrict(id);
         if (error) throw new UserError(error);
         if (!job) {
           skipped.push({ id, reason });
@@ -3039,7 +3100,7 @@ export async function jobsCommand(
   for (const id of targets) {
     throwIfAborted(signal);
     const check = ledger.withSyncedLedgerLock((data) => {
-      const { job, reason, error } = lookupJobStrict(id, preferredRoot);
+      const { job, reason, error } = lookupJobStrict(id);
       if (error) return { error };
       if (!job) return { skip: reason };
       const elig = standaloneJobEligibility(job, data.conversations);
@@ -3080,11 +3141,12 @@ export async function jobsCommand(
 }
 
 export async function setupCommand(
-  { cwd = process.cwd(), probe = false, doctor = false, session = null } = {},
+  { probe = false, doctor = false, session = null } = {},
   { controlPlane = null, signal = null } = {},
 ) {
   throwIfAborted(signal);
   const normalizedSession = normalizeSessionArg(session);
+  const probeDir = canonicalPath(tmpdir());
   const lines = ["agy-codex - health check"];
   lines.push(`- Node.js: ${process.version}`);
   const exe = findCodex();
@@ -3105,7 +3167,7 @@ export async function setupCommand(
   try {
     const [acct, cfg, models, winSb] = await Promise.all([
       cp.readAccount(exe, { signal }),
-      cp.readConfig(exe, cwd, { signal }),
+      cp.readConfig(exe, probeDir, { signal }),
       cp.listModels(exe, { force: true, signal }),
       cp.windowsSandboxReadiness(exe, { signal }),
     ]);
@@ -3144,7 +3206,7 @@ export async function setupCommand(
         const token = randomBytes(12).toString("hex");
         const command = IS_WIN ? [shell, "/d", "/c", "echo " + token]
           : [shell, "-c", 'printf "%s\\n" "$1"', "_", token];
-        const result = await cp.probeSandbox(exe, resolveWorkspaceRoot(cwd), command, { signal });
+        const result = await cp.probeSandbox(exe, probeDir, command, { signal });
         throwIfAborted(signal);
         probeResult = { ok: result.exitCode === 0 && result.stdout?.trim() === token,
           exitCode: result.exitCode ?? null, error: result.error || null };

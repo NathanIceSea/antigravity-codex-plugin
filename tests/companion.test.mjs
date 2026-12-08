@@ -80,8 +80,8 @@ describe("CLI companion end-to-end", () => {
       const threadId = /\bthread ([0-9a-f-]{36})\b/i.exec(exact.stdout)?.[1];
       assert.ok(threadId);
       assert.notEqual(runCompanion(["result"], env, repo).status, 0);
-      assert.notEqual(runCompanion(["result", jobId, "--save-to", "docs/missing.md"], env, repo).status, 0);
-      assert.match(runCompanion(["result", jobId, "--save-to", "docs/missing.md"], env, repo).stderr, /Unknown option --save-to/);
+      assert.notEqual(runCompanion(["result", jobId, "--dest", "docs/missing.md"], env, repo).status, 0);
+      assert.match(runCompanion(["result", jobId, "--dest", "docs/missing.md"], env, repo).stderr, /Unknown option --dest/);
       assert.match(runCompanion(["result", jobId, "--overwrite"], env, repo).stderr, /Unknown option --overwrite/);
       const status = runCompanion(["status", jobId], env, repo);
       assert.equal(status.status, 0, status.stderr);
@@ -96,7 +96,7 @@ describe("CLI companion end-to-end", () => {
       assert.match(save2.stderr, /Destination already exists/);
       const save3 = runCompanion(["export", jobId, "docs/cli-out.md", "--overwrite"], env, repo);
       assert.equal(save3.status, 0, save3.stderr);
-      assert.match(runCompanion(["export", jobId], env, repo).stderr, /Usage: export <jobId> <path>/);
+      assert.match(runCompanion(["export", jobId], env, repo).stderr, /Usage: export <jobId> <dest>/);
       assert.match(runCompanion(["export", jobId, "a.md", "b.md"], env, repo).stderr, /Unexpected argument/);
 
       // Dead transport flags --job / --runtime fail loudly on both run and admin commands
@@ -104,8 +104,8 @@ describe("CLI companion end-to-end", () => {
       assert.match(runCompanion(["status", "--runtime", "rt.json"], env, repo).stderr, /Unknown option --runtime/);
 
       // CLI status numeric parsing rejects scientific/float forms via parseSeconds
-      assert.match(runCompanion(["status", "--lines", "1e1"], env, repo).stderr, /--lines must be a whole number/);
-      assert.match(runCompanion(["status", jobId, "--wait", "--max-wait-sec", "1.5"], env, repo).stderr, /--max-wait-sec must be a whole number/);
+      assert.match(runCompanion(["status", "--records", "1e1"], env, repo).stderr, /--records must be a whole number/);
+      assert.match(runCompanion(["status", jobId, "--wait", "--timeout", "1.5"], env, repo).stderr, /--timeout must be a whole number/);
 
       const badConvAction = runCompanion(["conversations", "relase", threadId], env, repo);
       assert.notEqual(badConvAction.status, 0);
@@ -118,11 +118,14 @@ describe("CLI companion end-to-end", () => {
       assert.match(cliShow.stdout, new RegExp(`Conversation: ${threadId}`));
       assert.match(cliShow.stdout, /Host session: /);
       assert.match(runCompanion(["conversations", "show", threadId, threadId], env, repo).stderr, /exactly one full conversation UUID/);
-      // Explicit --scope session when unbound must hard-error listing all sources
+      // Both explicit --scope session and omitted --scope (default session, no fallback) must hard-error when unbound
       const unboundSessionList = runCompanion(["conversations", "list", "--scope", "session"], env, repo);
       assert.notEqual(unboundSessionList.status, 0);
       assert.match(unboundSessionList.stderr, /ANTIGRAVITY_CONVERSATION_ID/);
       assert.match(unboundSessionList.stderr, /AGY_CODEX_SESSION_ID/);
+      const bareUnboundList = runCompanion(["conversations", "list"], env, repo);
+      assert.notEqual(bareUnboundList.status, 0);
+      assert.match(bareUnboundList.stderr, /ANTIGRAVITY_CONVERSATION_ID/);
       // Ambient --session is ignored on workspace scope and clean
       const cliClean = runCompanion(["conversations", "clean", "--all", "--session", "conv-ignored"], env, repo);
       assert.equal(cliClean.status, 0, cliClean.stderr);

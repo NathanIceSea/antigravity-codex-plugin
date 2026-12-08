@@ -2,93 +2,148 @@
 name: codex
 description: >-
   Run local OpenAI Codex via MCP for second opinions, blind planning, research,
-  code review, scoped implementation, session handoff, and Codex thread/job management.
-  Use when the user invokes /codex or expresses intent to involve Codex/GPT, acting as
-  their delegate within that scope; leave unused on tasks that never mention Codex.
+  code review, scoped implementation, session handoff, and Codex conversation/thread/job
+  management. Use when the user invokes /codex or expresses intent to involve Codex/GPT,
+  acting as their delegate within that scope; leave unused on tasks that never mention Codex.
 ---
 
 # agy-codex (`/codex`)
 
-`agy-codex` drives the local **Codex CLI** (`codex app-server` v2) through its bundled `codex_*`
-MCP tools. Treat Codex as an independent perspective: attribute its output clearly and apply your
-own judgment.
+`agy-codex` drives the local **Codex CLI** (`codex app-server` v2) strictly through its bundled
+`codex_*` MCP tools (never shell out to `codex-companion.mjs` or raw `codex` CLI from Antigravity).
 
-## Delegation & Access Levels
+## Philosophy & Domain Model
 
-- **Act proactively once Codex intent is clear**: When the conversation reflects user intent to
-  involve Codex (invoking `/codex`, asking for a second opinion/review, delegating work, or
-  managing a Codex thread), act proactively as the user's delegate across turns within that scope.
-  Skip Codex on tasks that never mention it (such as an unrequested review).
-- **Match access levels to user authorization**: Choose the minimum level matching what the user
-  authorized (`read` for Q&A, planning, research, and review; `write` for `rescue` or requested
-  edits; `auto` only when explicitly authorized for autonomous or Git actions). Report policy
-  denials to the user rather than escalating to bypass them.
-- **Require Codex OS sandbox**: All three levels require a working OS sandbox. If unavailable,
-  guide the user to `/codex setup --probe`.
+- **Scoped delegation & independence**: When the user invokes `/codex` or expresses intent to
+  involve Codex/GPT, act proactively as their delegate across turns within that scope; stay silent
+  when Codex is never mentioned. Attribute Codex's output clearly and apply independent judgment.
+- **Domain model** (governs tool choice and parameter boundaries):
+  - **`session`**: Current Antigravity host session (`Conversation ID` from `<user_information>`).
+    Pass `session` wherever accepted; unused contexts ignore it, while session-scoped operations
+    and MCP bare `resume: true` require it.
+  - **`conversation`**: Plugin-tracked Codex conversation managed via `codex_conversations` (owns
+    its plugin jobs until `release` or `delete`).
+  - **`thread` (`threadId`)**: Underlying Codex native thread managed directly via `codex_threads`
+    (`transfer` threads stay untracked unless adopted).
+  - **`job` / `turn`**: Each run produces one immutable terminal job corresponding to one Codex
+    turn. Waiting returns only a compact completion receipt so reading or exporting the body stays
+    decoupled.
+- **Hermetic & sandboxed by default**: Jobs never mutate `~/.codex/config.toml` or persist custom
+  permission profiles, and all levels require a working Codex OS sandbox (if unavailable, direct the
+  user to `/codex setup --probe`).
 
-## Execution Protocol
+## Run Modes & Access Boundaries
 
-1. **Start (`codex_start`)**: Always pass `session` (from `<user_information>`'s `Conversation ID`)
-   and `workspace`. Forward text after a final `--prompt` verbatim; otherwise write a
-   self-contained request or brief. Show `startLine` before waiting.
-2. **Wait**:
-   - **Attached (default)**: Run the literal `waitCommand` via `run_command` with
-     `BypassSandbox: true` and `WaitMsBeforeAsync: 5000` (no variable expansions or shell chaining)
-     so it runs as a Background Task and wakes with a compact receipt.
-   - **Sync (`--sync`, or when `BypassSandbox` is unavailable/declined)**: Call
-     `codex_wait(jobId, cancelOnAbort=true)`.
-   - **Detached (`--detach`)**: Pass `detach: true`, report `jobId` with management commands, and
-     stop.
-3. **Consume output**: Inspect the receipt, then read with `codex_result` (`summary` default,
-   `info`, or `content` with `startLine`/`maxLines` or `all: true`) or save directly with
-   `codex_export_result` (`/codex export`) for large or save-first outputs without loading them into
-   context.
-4. **Admin commands**: Call `codex_status`, `codex_cancel`, `codex_threads`, `codex_conversations`,
-   `codex_jobs`, `codex_models`, `codex_model`, and `codex_setup` directly according to their MCP
-   tool schemas, passing `session` and `workspace` where accepted.
+### Run Modes (`kind`)
 
-## Mode-Specific Rules
+- **`ask`**: Code or design Q&A (default `read`).
+- **`plan`**: Independent blind plan compared side by side (default `read`).
+- **`research`**: Web and repository investigation with sources (default `read`).
+- **`review` / `adversarial-review`**: Code review or adversarial challenge of a Git change
+  (`read`, locked; for other audits, pick an appropriate `kind` and `level`).
+- **`rescue`**: Scoped workspace implementation and verification (default `write`).
+- **`transfer`**: Session handoff to interactive Codex (`read`, locked).
 
-- **`research`**: Pass `webSearch: "live"` unless the user requested `cached` or `disabled`.
-- **`plan`**: Send a blind problem brief without your own plan or hints (template in
-  [references/prompting.md](./references/prompting.md)); show Codex's plan first, then compare
-  side by side.
-- **`review` / `adversarial-review`**: Read-only; use `nativeReview: true` only on a fresh `review`
-  with a standard target (no focus text, explicit `effort`, `resume`, or `fork`).
-- **`rescue`**: Warn first if the workspace has uncommitted changes; afterward inspect actual edits
-  with read-only `git --no-optional-locks status` and `git --no-optional-locks diff`, and commit
-  only when asked.
-- **`transfer`**: Confirm first if the session touched confidential material (copies
-  `transcript.jsonl` into plugin data for Codex); send a handoff brief (template in
-  [references/prompting.md](./references/prompting.md)) and present the returned
-  `codex resume <uuid>` verbatim.
-- **Models & receipts**: Use canonical slugs or family aliases from `codex_models` (never display
-  names). Preserve model/reroute notes on receipts and report any effort adjustment when changing
-  the saved default model.
+### Access Levels (`level`) & Permission Boundaries
 
-## Threads, Stalled Jobs & Cleanup
+`level` is strictly decoupled from `kind`: `kind` selects only the default level and read-only lock
+above, while `level` alone governs the runtime boundary.
 
-- **Continuity**: Bare `resume: true` continues this Antigravity conversation's latest tracked
-  thread (never handoffs); explicit `resume`, `fork`, and tracked thread operations take full
-  36-char UUIDs from `codex_conversations(action="list")`.
-- **Direct Codex threads (`codex_threads`)**: Use `codex_threads(action="discover")` to find
-  untracked non-archived Codex threads, `action="history"` to read any Codex thread's turn
-  structure (`info`), excerpts (`summary`), or verbatim turns (`content`, or save to `destPath`),
-  and `action="adopt"` only with user-chosen UUIDs (`force: true` only when the user asks to bind
-  another or missing directory). Inform the user that adopted threads enter cleanup previews,
-  original `transfer` jobs remain standalone, and the first managed turn uses `--resume <uuid>`.
-- **Stalled jobs**: Ask the user to verify the worker process before calling
+| Level | Sandbox & Shell | Git / Remote / External MCP | Default `webSearch` |
+|---|---|---|---|
+| `read` | Read-only OS sandbox, shell offline | No file or git writes; external MCP disabled | `cached` |
+| `write` | Workspace-write OS sandbox, shell offline | Blocks local git writes, `.git`, push/publish, external MCP | `cached` |
+| `auto` | Workspace-write + Codex `auto_review`, shell offline | Local git via `auto_review`; blocks push/publish when routed; inherits external MCP | `live` |
+
+- **Never self-escalate**: Choose the minimum level the user authorized; report policy denials
+  rather than raising `level` to bypass them.
+- **Sensitive files are a soft constraint**: Common secret patterns (`.env*`, private keys/certs,
+  `secrets/`/`credentials/`, customizable in `<dataDir>/config.json` under
+  `sensitive.{add,remove,exclude}`) are enforced via prompt policy and review file-list filtering,
+  not OS `deny-read` or DLP.
+
+## MCP Tools & Execution Rules
+
+Always pass `workspace` and `session` where accepted, and omit inapplicable optional arguments
+rather than passing explicit `false` defaults.
+
+### Run & Wait (`codex_start`, `waitCommand`, `codex_wait`)
+
+- **Launch & wait**: Print `startLine` before waiting. Stopping a wait or Background Task leaves
+  the Codex job running by default (`cancelOnAbort: false`); use `codex_cancel(jobId)` to stop it
+  (or pass `cancelOnAbort: true` explicitly).
+  - **Attached (default)**: Run the literal `waitCommand` via `run_command` with
+    `BypassSandbox: true` and `WaitMsBeforeAsync: 5000` (no shell chaining or variable expansions)
+    so it runs as a Background Task and wakes with a compact receipt.
+  - **Sync (`sync: true`, or if `BypassSandbox` is unavailable/declined)**: Call
+    `codex_wait(jobId)`.
+  - **Detached (`detach: true`)**: Report `jobId` with management commands and stop.
+- **Mode specifics**:
+  - **`research`**: Pass `webSearch: "live"` unless the user requested `cached` or `disabled`.
+  - **`plan`**: Read [references/plan-brief.md](./references/plan-brief.md) and send a blind
+    problem brief without your own plan or hints; show Codex's plan first, then compare side by
+    side.
+  - **`review` / `adversarial-review`**: Use `reviewMode: "codex"` only on a fresh `review` (not
+    `adversarial-review`) targeting `dirty`, a single commit `<rev>`, or `<ref>...HEAD` /
+    `<ref>...` (no focus text, `effort`, `resume`, or `fork`). For `adversarial-review`, sharpen
+    vague focus into concrete failure scenarios.
+  - **`rescue`**: Warn first if the workspace has uncommitted changes; specify end state, scope
+    constraints, verification checks, and verbatim errors. Afterward inspect edits with read-only
+    `git --no-optional-locks status` and `diff`; commit only when asked.
+  - **`transfer`**: Confirm first if the session touched confidential material (copies
+    `transcript.jsonl`); read [references/transfer-brief.md](./references/transfer-brief.md) for
+    the handoff brief and present the returned `codex resume <uuid>` verbatim.
+- **Continuity**: Bare `resume: true` continues this `session`'s latest tracked conversation (never
+  handoffs or newly adopted threads before their first managed turn); explicit `resume` and `fork`
+  take full tracked UUIDs.
+
+### Consume, Observe & Cancel (`codex_result`, `codex_export_result`, `codex_status`, `codex_cancel`)
+
+- After completion, inspect the receipt and decide whether to read via `codex_result` or save via
+  `codex_export_result`. Preserve model/reroute and denial notes from receipts.
+- For `stalled` jobs, ask the user to verify the worker process before calling
   `codex_cancel(jobId, force=true)`.
-- **Release & deletion**: Suggest exporting valued outputs before `release` (purges local plugin
-  jobs while keeping the Codex thread). Any thread or standalone job **deletion** requires preview
-  (`clean`) plus explicit interactive confirmation via `ask_question` - read
-  [references/cleanup.md](./references/cleanup.md) before deleting.
 
-## References
+### Conversations, Native Threads & Standalone Jobs (`codex_conversations`, `codex_threads`, `codex_jobs`)
 
-- [references/access-levels.md](./references/access-levels.md) - sandbox, approval interception,
-  `web_search`, external MCP isolation, and sensitive-file rules.
-- [references/prompting.md](./references/prompting.md) - blind `plan` brief, `transfer` handoff
-  brief, and `rescue`/review prompt templates.
-- [references/cleanup.md](./references/cleanup.md) - interactive confirmation rules for deleting
-  tracked threads and standalone jobs.
+- **Adopt (`codex_threads(action="adopt")`)**: Adopt only user-chosen full UUIDs (`force: true`
+  only when the user asks to bind another or missing directory). Inform the user that adopted
+  conversations enter future cleanup previews, original `transfer` jobs remain standalone, and the
+  first managed turn uses an explicit `resume` UUID.
+- **Release (`codex_conversations(action="release")`)**: Removes local plugin tracking, jobs, and
+  unexported outputs while keeping the underlying Codex thread; suggest exporting valued outputs
+  first.
+- **Deletion guardrail (`codex_conversations` & `codex_jobs` `action="delete"`)**: Interactive
+  sessions only. Always run `action="clean"` first (stop if no candidates or
+  `sourceCoverageComplete === false`), then confirm via `ask_question` with unselected options and
+  a Cancel option (for large sets, list all candidates in chat first, then confirm). Show full
+  UUIDs or job IDs, titles/kinds, status markers, and blast radius (`conversations delete` deletes
+  the Codex thread, spawned subagent descendants, and local plugin jobs; `jobs delete` removes
+  standalone job dirs and transcript copies while keeping `transfer` Codex threads). For
+  `codex_conversations`, inspect `descendants` and never cascade-delete a descendant the user chose
+  to keep (exclude the ancestor and re-confirm). Submit only confirmed IDs and report all outcome
+  fields.
+
+### Models & Environment (`codex_models`, `codex_model`, `codex_setup`)
+
+- Use canonical slugs or dynamic aliases from `codex_models` (never display names), and report any
+  automatic effort adjustment when switching the saved default model.
+
+## Slash Command Parsing & Dispatch
+
+- **Command routing**: Map `/codex <subcommand> [options] [args | --prompt <text>]` onto the MCP
+  tools above: run modes (`ask`, `plan`, `research`, `review`, `adversarial-review`, `rescue`,
+  `transfer`) -> `codex_start`; `export <jobId> <dest> [--overwrite]` -> `codex_export_result`;
+  remaining subcommands (`status`, `result`, `cancel`, `conversations`, `threads`, `jobs`, `models`,
+  `model`, `setup`) -> their matching `codex_<subcommand>` tool.
+- **Flag mapping**: Options map kebab-case to camelCase by default (including `--timeout` ->
+  `timeout`, `--dest` -> `dest`, `--records` -> `records`, `--review-mode` -> `reviewMode`). The
+  only non-isomorphic forms are the two enum flag groups: `--read` / `--write` / `--auto` -> `level`,
+  and `--dirty` / `--staged` / `--unstaged` / `--commits <revspec>` -> `target` (with `commits`).
+- **Prompt boundary**: Forward text after a final `--prompt` verbatim to `codex_start.prompt`;
+  otherwise compose a self-contained request or brief from the conversation.
+- **Strictness & overrides**: Do not silently resolve conflicting or invalid user flags (such as
+  `--read --write` or `--detach --sync`) - surface the conflict or confirm. An explicit user
+  `--session <id>` overrides `<user_information>`'s `Conversation ID`. For bare `/codex` or
+  `/codex help`, summarize commands by the capability groups above from this skill and the active
+  MCP tool schemas.

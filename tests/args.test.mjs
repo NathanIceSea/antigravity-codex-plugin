@@ -42,7 +42,20 @@ describe("args parser & validator", () => {
     assert.throws(() => splitInput("--auto --prompt handoff", SPECS.transfer), ArgError);
     assert.throws(() => splitInput("--detach --sync --prompt hi", SPECS.ask), ArgError);
     assert.throws(() => splitInput("--resume --fork 01a23b03-fa11-7290-ba32-3053092a5b4e --prompt hi", SPECS.ask), ArgError);
-    assert.throws(() => splitInput("--base main --commit abc123", SPECS.review), ArgError);
+    assert.throws(() => splitInput("--dirty --staged", SPECS.review), /Choose one review target/);
+    assert.throws(() => splitInput("--staged --commits HEAD", SPECS.review), /Choose one review target/);
+    assert.throws(() => splitInput("--base main", SPECS.review), /Unknown option --base/);
+    assert.throws(() => splitInput("--commit abc123", SPECS.review), /Unknown option --commit/);
+    assert.throws(() => splitInput("--native-review", SPECS.review), /Unknown option --native-review/);
+    assert.throws(() => splitInput("--review-mode codex", SPECS["adversarial-review"]), /Unknown option --review-mode/);
+    assert.throws(() => validateRunFlags("review", { "review-mode": "codex", staged: true }), /does not support staged/);
+    assert.throws(() => validateRunFlags("review", { "review-mode": "codex", unstaged: true }), /does not support unstaged/);
+    assert.throws(() => validateRunFlags("review", { "review-mode": "codex", commits: "main..HEAD" }), /supports only a single commit/);
+    assert.throws(() => validateRunFlags("review", { "review-mode": "codex", commits: "main...feature" }), /supports only a single commit/);
+    assert.throws(() => validateRunFlags("review", { "review-mode": "codex", effort: "high" }), /requires a fresh review/);
+    assert.doesNotThrow(() => validateRunFlags("review", { "review-mode": "codex", commits: "main..." }));
+    assert.doesNotThrow(() => validateRunFlags("review", { "review-mode": "codex", commits: "HEAD" }));
+    assert.doesNotThrow(() => validateRunFlags("adversarial-review", { target: "commits", commits: "main..HEAD" }));
     assert.throws(() => splitInput("--allow-sensitive --prompt hi", SPECS.ask), ArgError);
     assert.throws(() => splitInput("--protect-sensitive --prompt hi", SPECS.rescue), ArgError);
     assert.throws(() => splitInput("--allow-unprotected-git --prompt hi", SPECS.rescue), ArgError);
@@ -76,14 +89,15 @@ describe("args parser & validator", () => {
     const stRt = parseArgv(["status", "--runtime", "/tmp/rt.json"]);
     assert.throws(() => parseWithSpec(stRt.tokens, SPECS.status), /Unknown option --runtime/);
 
-    // Standalone CLI `export` vs `result` vs `threads history` overwrite rules
+    // Standalone CLI `export` vs `result` vs `threads history` overwrite & dest rules
     const expParsed = parseWithSpec(["20261205-000000-0123456789abcdef", "out.md", "--overwrite"], SPECS.export);
     assert.deepEqual(expParsed.positionals, ["20261205-000000-0123456789abcdef", "out.md"]);
     assert.equal(expParsed.flags.overwrite, true);
     assert.throws(() => parseWithSpec(["a", "b", "c"], SPECS.export), /Unexpected argument/);
+    assert.throws(() => parseWithSpec(["20261205-000000-0123456789abcdef", "--dest", "out.md"], SPECS.result), /Unknown option --dest/);
     assert.throws(() => parseWithSpec(["20261205-000000-0123456789abcdef", "--save-to", "out.md"], SPECS.result), /Unknown option --save-to/);
     assert.throws(() => parseWithSpec(["20261205-000000-0123456789abcdef", "--overwrite"], SPECS.result), /Unknown option --overwrite/);
-    assert.throws(() => parseWithSpec(["history", "01a23b03-fa11-7290-ba32-3053092a5b4e", "--overwrite"], SPECS.threads), /--overwrite requires --save-to/);
+    assert.throws(() => parseWithSpec(["history", "01a23b03-fa11-7290-ba32-3053092a5b4e", "--overwrite"], SPECS.threads), /--overwrite requires --dest/);
 
     // Strict cancel Option A + presence-based mutual exclusion
     const validJob = "20261205-000000-0123456789abcdef";
