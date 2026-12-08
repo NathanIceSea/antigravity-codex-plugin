@@ -73,14 +73,14 @@ export function resolveWindowsCmdTarget(cmdPath) {
   try {
     const content = readFileSync(cmdPath, "utf8");
     const dir = dirname(cmdPath);
-    const jsMatch = /%(?:~dp0|dp0%|basedir%)\\?([^"'\r\n]+?\.(?:m?js|cjs))/i.exec(content);
+    const jsMatch = /%(?:~dp0|dp0%|basedir%)[\\/]*([^"'\r\n]+?\.(?:m?js|cjs))/i.exec(content);
     if (jsMatch) {
-      const candidate = resolve(dir, jsMatch[1]);
+      const candidate = resolve(dir, jsMatch[1].replace(/\\/g, "/"));
       if (isRegularFile(candidate)) return { kind: "node", target: candidate };
     }
-    const relExeMatch = /%(?:~dp0|dp0%|basedir%)\\?([^"'\r\n]+?\.exe)/i.exec(content);
+    const relExeMatch = /%(?:~dp0|dp0%|basedir%)[\\/]*([^"'\r\n]+?\.exe)/i.exec(content);
     if (relExeMatch) {
-      const candidate = resolve(dir, relExeMatch[1]);
+      const candidate = resolve(dir, relExeMatch[1].replace(/\\/g, "/"));
       if (isRegularFile(candidate)) return { kind: "exe", target: candidate };
     }
     const absExeMatch = /"([A-Za-z]:\\[^"\r\n]+?\.exe)"/i.exec(content);

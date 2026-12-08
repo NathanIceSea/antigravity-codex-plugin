@@ -1,6 +1,6 @@
 // Shared test utilities: isolated temp directories, git repositories, and fake Codex env.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,8 @@ export const WAIT_CLIENT = join(PLUGIN_ROOT, "scripts", "wait-client.mjs");
 export const SESSION_HOOK = join(PLUGIN_ROOT, "scripts", "session-hook.mjs");
 
 export function makeTempDir(prefix = "agy-codex-test-") {
-  return mkdtempSync(join(tmpdir(), prefix));
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  return process.platform === "win32" ? realpathSync.native(dir) : realpathSync(dir);
 }
 
 export function cleanDir(dir) {

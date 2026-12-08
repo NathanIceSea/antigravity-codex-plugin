@@ -29,6 +29,13 @@ describe("codex app-server v2 RPC client & runtime", () => {
       writeFileSync(exeShim, `@echo off\r\n"%~dp0codex-native.exe" %*\r\n`, "utf8");
       assert.deepEqual(resolveWindowsCmdTarget(exeShim), { kind: "exe", target: exeTarget });
 
+      const nestedExeTarget = join(tmp, "vendor", "bin", "codex.exe");
+      mkdirSync(join(tmp, "vendor", "bin"), { recursive: true });
+      writeFileSync(nestedExeTarget, "MZ", "utf8");
+      const nestedExeShim = join(tmp, "codex-nested-exe.cmd");
+      writeFileSync(nestedExeShim, `@echo off\r\n"%~dp0\\vendor\\bin\\codex.exe" %*\r\n`, "utf8");
+      assert.deepEqual(resolveWindowsCmdTarget(nestedExeShim), { kind: "exe", target: nestedExeTarget });
+
       const unknownShim = join(tmp, "custom.cmd");
       writeFileSync(unknownShim, "@echo off\r\necho custom\r\n", "utf8");
       assert.equal(resolveWindowsCmdTarget(unknownShim), null);
