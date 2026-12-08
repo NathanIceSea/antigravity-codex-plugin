@@ -113,6 +113,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | `/codex threads` | 直接操作 Codex 线程：发现未纳管非归档线程（`discover`）、纳管（`adopt`）或只读查看任意线程历史（`history`） | - |
 | `/codex models` `/codex model` | 查看账号实时可用模型与思考强度；查看或设置默认模型 | - |
 | `/codex setup` | 健康检查（`--probe` 零模型沙盒探针，`--doctor` 调 `codex doctor`） | - |
+| `/codex help [subcommand\|all]` | 查看命令总览、指定子命令的完整参数与示例，或完整命令行参考文档 | - |
 
 ### 常用参数
 

@@ -178,4 +178,64 @@ describe("CLI companion end-to-end", () => {
       cleanDir(tmp);
     }
   });
+
+  it("serves overview, per-subcommand, and full help directly from references/cli-help.md", () => {
+    const tmp = makeTempDir();
+    const env = makeFakeEnv(tmp);
+    try {
+      const overview = runCompanion(["help"], env, tmp);
+      assert.equal(overview.status, 0, overview.stderr);
+      assert.match(overview.stdout, /agy-codex companion CLI/);
+      assert.match(overview.stdout, /help \[subcommand \| all\]/);
+
+      const all = runCompanion(["help", "all"], env, tmp);
+      assert.equal(all.status, 0, all.stderr);
+      assert.match(all.stdout, /# `\/codex` Command-Line Help Reference/);
+      assert.match(all.stdout, /## Quick Examples/);
+
+      const reviewHelp = runCompanion(["help", "review"], env, tmp);
+      assert.equal(reviewHelp.status, 0, reviewHelp.stderr);
+      assert.match(reviewHelp.stdout, /### Shared Run Options/);
+      assert.match(reviewHelp.stdout, /### Review & Adversarial-Review Options/);
+      assert.match(reviewHelp.stdout, /--review-mode/);
+      assert.doesNotMatch(reviewHelp.stdout, /### Transfer Option/);
+
+      const reviewFlagHelp = runCompanion(["review", "--help"], env, tmp);
+      assert.equal(reviewFlagHelp.status, 0, reviewFlagHelp.stderr);
+      assert.equal(reviewFlagHelp.stdout, reviewHelp.stdout);
+
+      const transferHelp = runCompanion(["help", "transfer"], env, tmp);
+      assert.equal(transferHelp.status, 0, transferHelp.stderr);
+      assert.match(transferHelp.stdout, /### Transfer Option/);
+      assert.match(transferHelp.stdout, /--source/);
+      assert.doesNotMatch(transferHelp.stdout, /### Review & Adversarial-Review Options/);
+
+      // Ensure `model` and `models` resolve distinctly without prefix collision
+      const modelHelp = runCompanion(["help", "model"], env, tmp);
+      assert.equal(modelHelp.status, 0, modelHelp.stderr);
+      assert.match(modelHelp.stdout, /`\/codex model \[slug\|alias\|default\]/);
+      assert.doesNotMatch(modelHelp.stdout, /`\/codex models \[--refresh\]`/);
+
+      const modelsHelp = runCompanion(["help", "models"], env, tmp);
+      assert.equal(modelsHelp.status, 0, modelsHelp.stderr);
+      assert.match(modelsHelp.stdout, /`\/codex models \[--refresh\]`/);
+      assert.doesNotMatch(modelsHelp.stdout, /`\/codex model \[slug\|alias\|default\]/);
+
+      for (const topic of ["ask", "plan", "research", "adversarial-review", "rescue", "status", "result", "export", "cancel", "conversations", "threads", "jobs", "setup", "help", "new-input", "syntax"]) {
+        const res = runCompanion(["help", topic], env, tmp);
+        assert.equal(res.status, 0, `help ${topic} failed: ${res.stderr}`);
+        assert.ok(res.stdout.trim().length > 40, `help ${topic} returned empty text`);
+      }
+
+      const unknown = runCompanion(["help", "not-a-command"], env, tmp);
+      assert.notEqual(unknown.status, 0);
+      assert.match(unknown.stderr, /Unknown help topic/);
+
+      const extra = runCompanion(["help", "review", "extra"], env, tmp);
+      assert.notEqual(extra.status, 0);
+      assert.match(extra.stderr, /Usage: help \[subcommand \| all\]/);
+    } finally {
+      cleanDir(tmp);
+    }
+  });
 });

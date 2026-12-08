@@ -44,7 +44,73 @@ function readAdminInput(sub, transport, tokens) {
   return parseWithSpec(all, SPECS[sub]);
 }
 
-function printHelp() {
+const CLI_HELP_URL = new URL("../skills/codex/references/cli-help.md", import.meta.url);
+
+function extractMarkdownSection(doc, headingPrefix, level = 2) {
+  const lines = doc.split(/\r?\n/);
+  const prefix = "#".repeat(level) + " ";
+  const start = lines.findIndex((l) => l.startsWith(prefix) && l.slice(prefix.length).startsWith(headingPrefix));
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    const m = /^(#{1,6}) /.exec(lines[i]);
+    if (m && m[1].length <= level) { end = i; break; }
+  }
+  return lines.slice(start, end).join("\n").trim();
+}
+
+function extractRunModesIntro(doc) {
+  const full = extractMarkdownSection(doc, "Run Modes", 2);
+  if (!full) return null;
+  const idx = full.indexOf("\n### ");
+  return (idx >= 0 ? full.slice(0, idx) : full).trim();
+}
+
+function formatTopicHelp(topic) {
+  const key = String(topic).trim().toLowerCase();
+  const doc = readFileSync(CLI_HELP_URL, "utf8").trim();
+  if (key === "all") return doc;
+
+  const sections = [];
+  if (["ask", "plan", "research", "rescue"].includes(key)) {
+    sections.push(extractRunModesIntro(doc), extractMarkdownSection(doc, "Shared Run Options", 3));
+  } else if (key === "review" || key === "adversarial-review") {
+    sections.push(
+      extractRunModesIntro(doc),
+      extractMarkdownSection(doc, "Shared Run Options", 3),
+      extractMarkdownSection(doc, "Review & Adversarial-Review Options", 3),
+    );
+  } else if (key === "transfer") {
+    sections.push(
+      extractRunModesIntro(doc),
+      extractMarkdownSection(doc, "Shared Run Options", 3),
+      extractMarkdownSection(doc, "Transfer Option", 3),
+    );
+  } else if (["status", "result", "export", "cancel", "conversations", "threads", "jobs", "setup"].includes(key)) {
+    sections.push(extractMarkdownSection(doc, `\`/codex ${key}`, 3));
+  } else if (key === "models" || key === "model") {
+    sections.push(extractMarkdownSection(doc, `\`/codex ${key} [`, 3));
+  } else if (key === "help") {
+    sections.push(extractMarkdownSection(doc, "Help", 2));
+  } else if (key === "new-input" || key === "companion") {
+    sections.push(extractMarkdownSection(doc, "Standalone CLI Companion Notes", 2));
+  } else if (key === "syntax" || key === "options") {
+    sections.push(extractMarkdownSection(doc, "General Syntax & Parsing Rules", 2));
+  } else {
+    throw new ArgError(
+      `Unknown help topic "${topic}". Try a subcommand (ask, plan, research, review, adversarial-review, rescue, transfer, status, result, export, cancel, conversations, threads, jobs, models, model, setup, help, new-input), "syntax", or "all".`,
+    );
+  }
+  const rendered = sections.filter(Boolean).join("\n\n");
+  if (!rendered) throw new UserError(`Help section for "${topic}" is missing in references/cli-help.md.`);
+  return rendered;
+}
+
+function printHelp(topic = null) {
+  if (topic) {
+    out(formatTopicHelp(topic));
+    return;
+  }
   out([
     "agy-codex companion CLI",
     "",
@@ -69,7 +135,7 @@ function printHelp() {
     "Standalone:     jobs clean [--scope <workspace|all>] [--older-than <dur>|--all] | jobs clean <jobId...>",
     "                jobs delete <jobId...>",
     "Models & setup: models [--refresh] | model [slug|alias|default] [--effort <e>] | setup [--probe] [--doctor]",
-    "Utilities:      new-input | help",
+    "Utilities:      new-input | help [subcommand | all]",
     "",
     "Common run options: --read | --write | --auto | --model <m> | --effort <e> |",
     "                    --resume [uuid] | --fork <uuid> | --detach | --sync | --timeout <s> |",
@@ -80,16 +146,25 @@ function printHelp() {
     "Global transport:   --cwd <dir> | --session <id> | --input <file>",
     "Place request text after the final --prompt option. Use one quoted argument",
     "or an --input file for exact whitespace. Multiple arguments are joined with a space.",
+    'Run "help <subcommand>" (or "<subcommand> --help") for detailed flags, or "help all" for the complete reference.',
   ].join("\n"));
 }
 
 async function main() {
-  const { sub, transport, tokens, run } = parseArgv(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv.length === 2 && (rawArgv[1] === "--help" || rawArgv[1] === "-h") && Object.hasOwn(SPECS, rawArgv[0])) {
+    printHelp(rawArgv[0]);
+    return 0;
+  }
+  const { sub, transport, tokens, run } = parseArgv(rawArgv);
   const cwd = transport.cwd ? resolve(transport.cwd) : process.cwd();
   const session = transport.session ?? null;
 
   if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
-    printHelp();
+    if (sub === "help" && tokens.length > 1) {
+      throw new ArgError("Usage: help [subcommand | all]");
+    }
+    printHelp(sub === "help" ? tokens[0] : null);
     return 0;
   }
 

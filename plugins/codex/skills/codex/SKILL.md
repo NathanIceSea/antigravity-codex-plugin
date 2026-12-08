@@ -135,7 +135,16 @@ rather than passing explicit `false` defaults.
   tools above: run modes (`ask`, `plan`, `research`, `review`, `adversarial-review`, `rescue`,
   `transfer`) -> `codex_start`; `export <jobId> <dest> [--overwrite]` -> `codex_export_result`;
   remaining subcommands (`status`, `result`, `cancel`, `conversations`, `threads`, `jobs`, `models`,
-  `model`, `setup`) -> their matching `codex_<subcommand>` tool.
+  `model`, `setup`) -> their matching `codex_<subcommand>` tool; `help [subcommand|all]` -> handled
+  directly from [references/cli-help.md](./references/cli-help.md) (no MCP or shell call).
+- **Help (`/codex help [subcommand|all]`)**: For bare `/codex`, `/codex help`,
+  `/codex help <subcommand>`, `/codex help all`, or `/codex <subcommand> --help`, read
+  [references/cli-help.md](./references/cli-help.md) directly with no MCP or shell call. Return a
+  concise grouped overview for bare `/codex` or `/codex help` (noting `/codex help <subcommand>` for
+  full flags), the exact syntax, flags, defaults, constraints, and examples for
+  `/codex help <subcommand>`, or the full reference for `/codex help all`. Also consult
+  [references/cli-help.md](./references/cli-help.md) when parsing unfamiliar or complex flag
+  combinations.
 - **Flag mapping**: Options map kebab-case to camelCase by default (including `--timeout` ->
   `timeout`, `--dest` -> `dest`, `--records` -> `records`, `--review-mode` -> `reviewMode`). The
   only non-isomorphic forms are the two enum flag groups: `--read` / `--write` / `--auto` -> `level`,
@@ -144,6 +153,4 @@ rather than passing explicit `false` defaults.
   otherwise compose a self-contained request or brief from the conversation.
 - **Strictness & overrides**: Do not silently resolve conflicting or invalid user flags (such as
   `--read --write` or `--detach --sync`) - surface the conflict or confirm. An explicit user
-  `--session <id>` overrides `<user_information>`'s `Conversation ID`. For bare `/codex` or
-  `/codex help`, summarize commands by the capability groups above from this skill and the active
-  MCP tool schemas.
+  `--session <id>` overrides `<user_information>`'s `Conversation ID`.

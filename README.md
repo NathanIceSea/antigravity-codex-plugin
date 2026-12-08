@@ -156,6 +156,7 @@ A review without focus can omit `--prompt`.
 | `/codex threads` | Directly inspect Codex threads: discover untracked threads (`discover`), adopt (`adopt`), or read any thread's history (`history`) | - |
 | `/codex models` `/codex model` | List live account models & reasoning efforts; view or set plugin default | - |
 | `/codex setup` | Health check (`--probe` read-only sandbox check, `--doctor` for `codex doctor`) | - |
+| `/codex help [subcommand\|all]` | Show command overview, full flags and examples for one subcommand, or the complete CLI reference | - |
 
 ### Common options
 
