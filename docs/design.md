@@ -86,33 +86,33 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
 
 | Path | Role |
 |---|---|
-| `plugins/codex/plugin.json` | Antigravity plugin manifest (`name: "agy-codex"`, starter prompts, logo). |
-| `plugins/codex/mcp_config.json` | Declares the `agy-codex` host stdio MCP server (`timeoutSeconds: -1`, `AGY_CODEX_DATA_DIR`, `AGY_CODEX_PLUGIN_ROOT`). |
-| `plugins/codex/hooks.json` | Registers the silent `SessionStart` hook (`agy-codex-session-context`). |
-| `plugins/codex/skills/codex/SKILL.md` | Concise `/codex` skill (domain model, access boundaries, command parsing, grouped MCP rules, deletion guardrail) with split references `references/{cli-help,plan-brief,transfer-brief}.md`. |
-| `plugins/codex/bin/agy-codex-wait(.cmd)` | Narrow-prefix shell shim invoking `scripts/wait-client.mjs` for Background Tasks. |
-| `plugins/codex/scripts/mcp-server.mjs` | Stdio MCP `2025-06-18` server, strict JSON Schema argument validation, request cancellation (`AbortController`), WaitServer & ControlPlane host. |
-| `plugins/codex/scripts/job-worker.mjs` | Per-job worker entrypoint; handles `--attached` stdin-EOF parent binding, progress streaming, and failure fallback. |
-| `plugins/codex/scripts/wait-client.mjs` | Authenticated IPC NDJSON stream client; validates runtime metadata strictly from `--runtime` (or errors on multiple active servers). |
-| `plugins/codex/scripts/codex-companion.mjs` | Thin standalone CLI adapter sharing 100% of `lib/service.mjs` for terminal use, debugging, and smoke tests. |
-| `plugins/codex/scripts/session-hook.mjs` | Silent `SessionStart` recorder writing `0600` session records and returning `{}`. |
-| `plugins/codex/scripts/lib/service.mjs` | Domain service layer: `prepareRun`, `executeJob`, `getJobResult`, `exportJobResult`, `statusCommand`, `cancelCommand`, `threadsCommand`, `conversationsCommand`, `jobsCommand`, `modelsCommand`, `modelCommand`, `setupCommand`. |
-| `plugins/codex/scripts/lib/history.mjs` | Deterministic zero-LLM turn windowing, plugin `SESSION POLICY:` stripping, codepoint-safe head/tail excerpting, turn analysis, and `info`/`summary`/`content` Markdown rendering for `threads history`. |
-| `plugins/codex/scripts/lib/access.mjs` | Access-level config builder (`buildCodexConfig`), programmatic `ServerRequest` approval engine (`evaluateApproval`), and `SESSION POLICY` generator (`buildPolicy`). |
-| `plugins/codex/scripts/lib/codex-rpc.mjs` | JSON-RPC 2.0 stdio client for `codex app-server`, safe Windows `.cmd` shim resolution (no `cmd.exe /c`), and process-tree teardown. |
-| `plugins/codex/scripts/lib/codex-runtime.mjs` | Binary discovery, sandbox readiness, `ControlPlane`, and `runCodexTurn` (deadline, stop/interrupt separation, `-32001` overload retry, fail-closed checks). |
-| `plugins/codex/scripts/lib/jobs.mjs` | Job storage, conservative token file locks, monotonic heartbeat reconciliation, write-once `finishJob`, and `cancel --force`. |
-| `plugins/codex/scripts/lib/process-identity.mjs` | Cross-platform `bootId` and process start-identity probes (Linux `/proc/<pid>/stat`, macOS `ps` + `sysctl`, Windows PowerShell UTC `FILETIME`). |
-| `plugins/codex/scripts/lib/ledger.mjs` | Global thread ledger (`conversations.json`), `ledger.ack` replay, `pendingJobPurges` retry queue, and activity metadata. |
-| `plugins/codex/scripts/lib/wait-server.mjs` | Loopback-only HTTP-over-IPC server, attached worker spawning, drain-safe shutdown, and `waitForJob`. |
-| `plugins/codex/scripts/lib/args.mjs` | Per-command flag specs, tokenizer, and strict combination validators (`validateRunFlags`, `validateCancelArgs`). |
-| `plugins/codex/scripts/lib/models.mjs` | Live `model/list` normalization, 24h binary-fingerprinted cache, alias resolution, and effort validation. |
-| `plugins/codex/scripts/lib/prompts.mjs` | Prompt assembly (`SESSION POLICY` -> `## Role` -> `## Material` -> `## Request`) and `[agy-codex <kind>]` thread naming. |
-| `plugins/codex/scripts/lib/render.mjs` | Structured review Markdown renderer, model receipt formatter, `[codex]` footer, and compact wait receipt. |
-| `plugins/codex/scripts/lib/paths.mjs` | Canonical physical paths, trusted absolute `PATH` lookups, `probeProcessLiveness`, atomic `0600` file writes, and safe read-only `git` wrapper. |
-| `plugins/codex/scripts/lib/sensitive.mjs` | Case-insensitive sensitive file/directory matcher with `config.json` customization. |
-| `plugins/codex/scripts/lib/transcript.mjs` | Host `session` resolution and strict session-matched transcript lookup/copy for `transfer` (internal hook reads Antigravity's `payload.conversationId`). |
-| `plugins/codex/scripts/lib/workspace.mjs` | Workspace change snapshots (`git status` + content signature), `snapshotHead` (ref + commit), and filtered review material collection. |
+| `plugin.json` | Antigravity plugin manifest (`name: "agy-codex"`, starter prompts, logo). |
+| `mcp_config.json` | Declares the `agy-codex` host stdio MCP server (`timeoutSeconds: -1`, `AGY_CODEX_DATA_DIR`, `AGY_CODEX_PLUGIN_ROOT`). |
+| `hooks.json` | Registers the silent `SessionStart` hook (`agy-codex-session-context`). |
+| `skills/codex/SKILL.md` | Concise `/codex` skill (domain model, access boundaries, command parsing, grouped MCP rules, deletion guardrail) with split references `references/{cli-help,plan-brief,transfer-brief}.md`. |
+| `bin/agy-codex-wait(.cmd)` | Narrow-prefix shell shim invoking `scripts/wait-client.mjs` for Background Tasks. |
+| `scripts/mcp-server.mjs` | Stdio MCP `2025-06-18` server, strict JSON Schema argument validation, request cancellation (`AbortController`), WaitServer & ControlPlane host. |
+| `scripts/job-worker.mjs` | Per-job worker entrypoint; handles `--attached` stdin-EOF parent binding, progress streaming, and failure fallback. |
+| `scripts/wait-client.mjs` | Authenticated IPC NDJSON stream client; validates runtime metadata strictly from `--runtime` (or errors on multiple active servers). |
+| `scripts/codex-companion.mjs` | Thin standalone CLI adapter sharing 100% of `lib/service.mjs` for terminal use, debugging, and smoke tests. |
+| `scripts/session-hook.mjs` | Silent `SessionStart` recorder writing `0600` session records and returning `{}`. |
+| `scripts/lib/service.mjs` | Domain service layer: `prepareRun`, `executeJob`, `getJobResult`, `exportJobResult`, `statusCommand`, `cancelCommand`, `threadsCommand`, `conversationsCommand`, `jobsCommand`, `modelsCommand`, `modelCommand`, `setupCommand`. |
+| `scripts/lib/history.mjs` | Deterministic zero-LLM turn windowing, plugin `SESSION POLICY:` stripping, codepoint-safe head/tail excerpting, turn analysis, and `info`/`summary`/`content` Markdown rendering for `threads history`. |
+| `scripts/lib/access.mjs` | Access-level config builder (`buildCodexConfig`), programmatic `ServerRequest` approval engine (`evaluateApproval`), and `SESSION POLICY` generator (`buildPolicy`). |
+| `scripts/lib/codex-rpc.mjs` | JSON-RPC 2.0 stdio client for `codex app-server`, safe Windows `.cmd` shim resolution (no `cmd.exe /c`), and process-tree teardown. |
+| `scripts/lib/codex-runtime.mjs` | Binary discovery, sandbox readiness, `ControlPlane`, and `runCodexTurn` (deadline, stop/interrupt separation, `-32001` overload retry, fail-closed checks). |
+| `scripts/lib/jobs.mjs` | Job storage, conservative token file locks, monotonic heartbeat reconciliation, write-once `finishJob`, and `cancel --force`. |
+| `scripts/lib/process-identity.mjs` | Cross-platform `bootId` and process start-identity probes (Linux `/proc/<pid>/stat`, macOS `ps` + `sysctl`, Windows PowerShell UTC `FILETIME`). |
+| `scripts/lib/ledger.mjs` | Global thread ledger (`conversations.json`), `ledger.ack` replay, `pendingJobPurges` retry queue, and activity metadata. |
+| `scripts/lib/wait-server.mjs` | Loopback-only HTTP-over-IPC server, attached worker spawning, drain-safe shutdown, and `waitForJob`. |
+| `scripts/lib/args.mjs` | Per-command flag specs, tokenizer, and strict combination validators (`validateRunFlags`, `validateCancelArgs`). |
+| `scripts/lib/models.mjs` | Live `model/list` normalization, 24h binary-fingerprinted cache, alias resolution, and effort validation. |
+| `scripts/lib/prompts.mjs` | Prompt assembly (`SESSION POLICY` -> `## Role` -> `## Material` -> `## Request`) and `[agy-codex <kind>]` thread naming. |
+| `scripts/lib/render.mjs` | Structured review Markdown renderer, model receipt formatter, `[codex]` footer, and compact wait receipt. |
+| `scripts/lib/paths.mjs` | Canonical physical paths, trusted absolute `PATH` lookups, `probeProcessLiveness`, atomic `0600` file writes, and safe read-only `git` wrapper. |
+| `scripts/lib/sensitive.mjs` | Case-insensitive sensitive file/directory matcher with `config.json` customization. |
+| `scripts/lib/transcript.mjs` | Host `session` resolution and strict session-matched transcript lookup/copy for `transfer` (internal hook reads Antigravity's `payload.conversationId`). |
+| `scripts/lib/workspace.mjs` | Workspace change snapshots (`git status` + content signature), `snapshotHead` (ref + commit), and filtered review material collection. |
 | `tests/fixtures/fake-codex.mjs` | Protocol-accurate mock `codex app-server` v2 driving all zero-quota unit and E2E tests. |
 
 ## End-to-End Job Lifecycle

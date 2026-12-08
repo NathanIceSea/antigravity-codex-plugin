@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ArgError } from "../plugins/codex/scripts/lib/args.mjs";
+import { ArgError } from "../scripts/lib/args.mjs";
 import {
   analyzeTurn,
   countTextLines,
@@ -12,17 +12,17 @@ import {
   renderThreadHistory,
   selectWindow,
   stripPluginPolicyHeader,
-} from "../plugins/codex/scripts/lib/history.mjs";
-import { claimJob, createJob, finishJob, jobPaths, reserveJobId } from "../plugins/codex/scripts/lib/jobs.mjs";
-import * as ledger from "../plugins/codex/scripts/lib/ledger.mjs";
-import { canonicalPath } from "../plugins/codex/scripts/lib/paths.mjs";
-import { recordHostSession } from "../plugins/codex/scripts/lib/transcript.mjs";
+} from "../scripts/lib/history.mjs";
+import { claimJob, createJob, finishJob, jobPaths, reserveJobId } from "../scripts/lib/jobs.mjs";
+import * as ledger from "../scripts/lib/ledger.mjs";
+import { canonicalPath } from "../scripts/lib/paths.mjs";
+import { recordHostSession } from "../scripts/lib/transcript.mjs";
 import {
   UserError,
   exportJobResult,
   getJobResult,
   threadsCommand,
-} from "../plugins/codex/scripts/lib/service.mjs";
+} from "../scripts/lib/service.mjs";
 import { COMPANION, MCP_SERVER, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 function withEnv(vars, fn) {

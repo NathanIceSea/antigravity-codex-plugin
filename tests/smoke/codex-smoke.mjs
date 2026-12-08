@@ -12,10 +12,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildCodexConfig } from "../../plugins/codex/scripts/lib/access.mjs";
-import { JOB_ID_RE, isJobId } from "../../plugins/codex/scripts/lib/args.mjs";
-import { ControlPlane, findCodex, runCodexTurn } from "../../plugins/codex/scripts/lib/codex-runtime.mjs";
-import { canonicalPath } from "../../plugins/codex/scripts/lib/paths.mjs";
+import { buildCodexConfig } from "../../scripts/lib/access.mjs";
+import { JOB_ID_RE, isJobId } from "../../scripts/lib/args.mjs";
+import { ControlPlane, findCodex, runCodexTurn } from "../../scripts/lib/codex-runtime.mjs";
+import { canonicalPath } from "../../scripts/lib/paths.mjs";
 import { COMPANION, MCP_SERVER, WAIT_CLIENT, cleanDir, makeGitRepo, makeTempDir } from "../helpers.mjs";
 
 if (process.env.CODEX_SMOKE !== "1") {

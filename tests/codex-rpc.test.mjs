@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { buildCodexConfig } from "../plugins/codex/scripts/lib/access.mjs";
-import { codexCommand, resolveNpmCmdTarget, resolveWindowsCmdTarget } from "../plugins/codex/scripts/lib/codex-rpc.mjs";
-import { ControlPlane, runCodexTurn } from "../plugins/codex/scripts/lib/codex-runtime.mjs";
+import { buildCodexConfig } from "../scripts/lib/access.mjs";
+import { codexCommand, resolveNpmCmdTarget, resolveWindowsCmdTarget } from "../scripts/lib/codex-rpc.mjs";
+import { ControlPlane, runCodexTurn } from "../scripts/lib/codex-runtime.mjs";
 import { FAKE_CODEX, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 describe("codex app-server v2 RPC client & runtime", () => {

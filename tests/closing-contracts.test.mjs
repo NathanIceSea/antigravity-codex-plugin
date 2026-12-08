@@ -4,17 +4,17 @@ import { PassThrough } from "node:stream";
 import { uptime } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
-import { ArgError, validateCancelArgs, validateRunFlags } from "../plugins/codex/scripts/lib/args.mjs";
+import { ArgError, validateCancelArgs, validateRunFlags } from "../scripts/lib/args.mjs";
 import { claimJob, createJob, finishJob, jobPaths, listAllJobs, purgeStandaloneJobDir,
-  readJob, reconcile, reconcileJobAsync, requestCancel, reserveJobId, withLock } from "../plugins/codex/scripts/lib/jobs.mjs";
-import { syncJobOps, get, track } from "../plugins/codex/scripts/lib/ledger.mjs";
-import { linuxStartTime, readProcessStartId } from "../plugins/codex/scripts/lib/process-identity.mjs";
-import { UserError, cancelCommand, conversationsCommand, executeJob, exportJobResult, getJobReceipt, getJobResult, jobsCommand, modelCommand, prepareRun, resolveJobRecord, statusCommand } from "../plugins/codex/scripts/lib/service.mjs";
-import { readConfig, writeConfig } from "../plugins/codex/scripts/lib/paths.mjs";
-import { writeModelCache } from "../plugins/codex/scripts/lib/models.mjs";
-import { CodexMcpServer } from "../plugins/codex/scripts/mcp-server.mjs";
-import { WaitServer, expectedSocketPathsForRuntime } from "../plugins/codex/scripts/lib/wait-server.mjs";
-import { renderFooter } from "../plugins/codex/scripts/lib/render.mjs";
+  readJob, reconcile, reconcileJobAsync, requestCancel, reserveJobId, withLock } from "../scripts/lib/jobs.mjs";
+import { syncJobOps, get, track } from "../scripts/lib/ledger.mjs";
+import { linuxStartTime, readProcessStartId } from "../scripts/lib/process-identity.mjs";
+import { UserError, cancelCommand, conversationsCommand, executeJob, exportJobResult, getJobReceipt, getJobResult, jobsCommand, modelCommand, prepareRun, resolveJobRecord, statusCommand } from "../scripts/lib/service.mjs";
+import { readConfig, writeConfig } from "../scripts/lib/paths.mjs";
+import { writeModelCache } from "../scripts/lib/models.mjs";
+import { CodexMcpServer } from "../scripts/mcp-server.mjs";
+import { WaitServer, expectedSocketPathsForRuntime } from "../scripts/lib/wait-server.mjs";
+import { renderFooter } from "../scripts/lib/render.mjs";
 import { cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 it("protects incomplete locks and reports the stale recovery guard", () => {

@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import {
   ArgError, SPECS, isThreadId, parseArgv, parseDuration, parseSeconds, parseWithSpec,
   splitInput, tokenize, validateCancelArgs, validateRunFlags,
-} from "../plugins/codex/scripts/lib/args.mjs";
+} from "../scripts/lib/args.mjs";
 
 describe("args parser & validator", () => {
   it("requires a full UUID and normalizes CLI thread references", () => {

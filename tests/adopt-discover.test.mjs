@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ArgError } from "../plugins/codex/scripts/lib/args.mjs";
-import { ControlPlane } from "../plugins/codex/scripts/lib/codex-runtime.mjs";
-import { claimJob, createJob, finishJob, jobPaths, latestThreadJob, readJob, reserveJobId } from "../plugins/codex/scripts/lib/jobs.mjs";
-import * as ledger from "../plugins/codex/scripts/lib/ledger.mjs";
-import { canonicalPath } from "../plugins/codex/scripts/lib/paths.mjs";
+import { ArgError } from "../scripts/lib/args.mjs";
+import { ControlPlane } from "../scripts/lib/codex-runtime.mjs";
+import { claimJob, createJob, finishJob, jobPaths, latestThreadJob, readJob, reserveJobId } from "../scripts/lib/jobs.mjs";
+import * as ledger from "../scripts/lib/ledger.mjs";
+import { canonicalPath } from "../scripts/lib/paths.mjs";
 import {
   conversationsCommand, executeJob, getJobResult, jobsCommand, prepareRun, statusCommand, threadsCommand,
-} from "../plugins/codex/scripts/lib/service.mjs";
+} from "../scripts/lib/service.mjs";
 import { COMPANION, MCP_SERVER, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 function withEnv(vars, fn) {

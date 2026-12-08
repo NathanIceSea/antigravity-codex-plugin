@@ -4,14 +4,14 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { isJobId, isThreadId } from "../plugins/codex/scripts/lib/args.mjs";
+import { isJobId, isThreadId } from "../scripts/lib/args.mjs";
 import {
   claimJob, createJob, findJobById, finishJob, jobCategory, jobPaths, latestThreadJob,
   listJobs, purgeJobDir, purgeStandaloneJobDir, readJob, reconcile,
   requestCancel, reserveJobId, sweepPurgingDirs,
-} from "../plugins/codex/scripts/lib/jobs.mjs";
-import * as ledger from "../plugins/codex/scripts/lib/ledger.mjs";
-import { pickTranscript, readHostSession, recordHostSession, validateSource } from "../plugins/codex/scripts/lib/transcript.mjs";
+} from "../scripts/lib/jobs.mjs";
+import * as ledger from "../scripts/lib/ledger.mjs";
+import { pickTranscript, readHostSession, recordHostSession, validateSource } from "../scripts/lib/transcript.mjs";
 import { SESSION_HOOK, cleanDir, makeFakeEnv, makeTempDir } from "./helpers.mjs";
 
 describe("jobs state machine, ledger completeness, and host transcript binding", () => {

@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { jobPaths } from "../plugins/codex/scripts/lib/jobs.mjs";
-import { formatWaitCommand } from "../plugins/codex/scripts/lib/service.mjs";
+import { jobPaths } from "../scripts/lib/jobs.mjs";
+import { formatWaitCommand } from "../scripts/lib/service.mjs";
 import { MCP_SERVER, PLUGIN_ROOT, SESSION_HOOK, WAIT_CLIENT, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 function startMcpClient(env) {

@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { gitChildEnv, isInside } from "../plugins/codex/scripts/lib/paths.mjs";
-import { effectivePatterns, makePathMatcher, patternsText } from "../plugins/codex/scripts/lib/sensitive.mjs";
-import { changeSummary, diffSnapshots, isSecretEntry, parseCommitsSpec, snapshot } from "../plugins/codex/scripts/lib/workspace.mjs";
+import { gitChildEnv, isInside } from "../scripts/lib/paths.mjs";
+import { effectivePatterns, makePathMatcher, patternsText } from "../scripts/lib/sensitive.mjs";
+import { changeSummary, diffSnapshots, isSecretEntry, parseCommitsSpec, snapshot } from "../scripts/lib/workspace.mjs";
 import { cleanDir, makeGitRepo, makeTempDir, runGit } from "./helpers.mjs";
 
 describe("sensitive pattern matcher & workspace inspection", () => {

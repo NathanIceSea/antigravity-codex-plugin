@@ -52,25 +52,36 @@ with a third party.
 
 ### Global install (all workspaces - Antigravity 2.0 App / IDE / `agy` CLI)
 
-Symlink or copy `plugins/codex` into `~/.gemini/config/plugins/agy-codex`:
+With the Antigravity CLI (`agy`), validate and install directly from the repository root (or a
+GitHub repository URL):
+
+```bash
+agy plugin validate --strict .
+agy plugin install .
+```
+
+Or clone or symlink the repository directly into `~/.gemini/config/plugins/agy-codex`:
 
 ```bash
 mkdir -p ~/.gemini/config/plugins
-ln -s "$(pwd)/plugins/codex" ~/.gemini/config/plugins/agy-codex
+ln -s "$(pwd)" ~/.gemini/config/plugins/agy-codex
 ```
 
-On Windows PowerShell:
+On Windows PowerShell (use a directory junction to keep updates in sync, or clone directly into the
+target folder):
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null
-Copy-Item -Recurse -Force ".\plugins\codex" "$HOME\.gemini\config\plugins\agy-codex"
+New-Item -ItemType Junction -Path "$HOME\.gemini\config\plugins\agy-codex" -Target (Resolve-Path ".")
 ```
 
 ### Single workspace only
 
+Symlink or clone the repository into `<your-project>/.agents/plugins/agy-codex`:
+
 ```bash
 mkdir -p /path/to/your/project/.agents/plugins
-cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
+ln -s "$(pwd)" /path/to/your/project/.agents/plugins/agy-codex
 ```
 
 ### Verify setup
@@ -119,7 +130,7 @@ Leave out `--prompt` when you want Antigravity to turn your instructions into a 
 request. Choose one mode per command.
 
 For the standalone CLI, put all options before the final `--prompt`, for example
-`node plugins/codex/scripts/codex-companion.mjs ask --read --prompt "Explain this module."`. Use one quoted argument or an `--input`
+`node scripts/codex-companion.mjs ask --read --prompt "Explain this module."`. Use one quoted argument or an `--input`
 file for exact whitespace. Multiple argv arguments after `--prompt` are joined with one space.
 An input file keeps everything after the first delimiter, including line breaks and indentation.
 A review without focus can omit `--prompt`.

@@ -4,17 +4,17 @@ import http from "node:http";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { buildCodexConfig } from "../plugins/codex/scripts/lib/access.mjs";
-import { ArgError, MAX_TIMEOUT_SEC, SPECS, validateRunFlags } from "../plugins/codex/scripts/lib/args.mjs";
-import { ControlPlane, runCodexTurn } from "../plugins/codex/scripts/lib/codex-runtime.mjs";
+import { buildCodexConfig } from "../scripts/lib/access.mjs";
+import { ArgError, MAX_TIMEOUT_SEC, SPECS, validateRunFlags } from "../scripts/lib/args.mjs";
+import { ControlPlane, runCodexTurn } from "../scripts/lib/codex-runtime.mjs";
 import {
   appendLog, beat, claimJob, createJob, finishJob, jobPaths, listJobs, purgeStandaloneJobDir,
   readJob, reconcile, requestCancel, reserveJobId, updateJob, withLock, writeJobLedgerAck,
-} from "../plugins/codex/scripts/lib/jobs.mjs";
-import * as ledger from "../plugins/codex/scripts/lib/ledger.mjs";
-import { writeTextAtomic } from "../plugins/codex/scripts/lib/paths.mjs";
-import { conversationsCommand, getJobResult, jobsCommand, prepareRun, statusCommand } from "../plugins/codex/scripts/lib/service.mjs";
-import { WaitServer } from "../plugins/codex/scripts/lib/wait-server.mjs";
+} from "../scripts/lib/jobs.mjs";
+import * as ledger from "../scripts/lib/ledger.mjs";
+import { writeTextAtomic } from "../scripts/lib/paths.mjs";
+import { conversationsCommand, getJobResult, jobsCommand, prepareRun, statusCommand } from "../scripts/lib/service.mjs";
+import { WaitServer } from "../scripts/lib/wait-server.mjs";
 import { FAKE_CODEX, MCP_SERVER, WAIT_CLIENT, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 function startMcpClient(env) {

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   adjustDefaultEffort, aliasesFor, cacheIsFresh, modelEffortLabel, modelSlug, normalizeModelEntry, resolveModel, savedModelDefaults,
-} from "../plugins/codex/scripts/lib/models.mjs";
-import { renderFooter, renderModelLabel } from "../plugins/codex/scripts/lib/render.mjs";
+} from "../scripts/lib/models.mjs";
+import { renderFooter, renderModelLabel } from "../scripts/lib/render.mjs";
 
 const CATALOG = [
   normalizeModelEntry({

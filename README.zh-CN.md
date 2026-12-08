@@ -29,25 +29,34 @@ Codex 读到的一切都会发送给 OpenAI，包括提示词、代码、diff，
 
 ### 全局安装（所有工作区生效 - Antigravity 2.0 App / IDE / `agy` CLI）
 
-将 `plugins/codex` 软链接或复制到 `~/.gemini/config/plugins/agy-codex`：
+使用 Antigravity CLI（`agy`）可直接从仓库根目录（或 GitHub 仓库地址）校验并安装：
+
+```bash
+agy plugin validate --strict .
+agy plugin install .
+```
+
+也可以直接将仓库克隆或软链接到 `~/.gemini/config/plugins/agy-codex`：
 
 ```bash
 mkdir -p ~/.gemini/config/plugins
-ln -s "$(pwd)/plugins/codex" ~/.gemini/config/plugins/agy-codex
+ln -s "$(pwd)" ~/.gemini/config/plugins/agy-codex
 ```
 
-Windows PowerShell：
+Windows PowerShell（使用目录联接同步更新，或直接 `git clone` 到目标目录）：
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null
-Copy-Item -Recurse -Force ".\plugins\codex" "$HOME\.gemini\config\plugins\agy-codex"
+New-Item -ItemType Junction -Path "$HOME\.gemini\config\plugins\agy-codex" -Target (Resolve-Path ".")
 ```
 
 ### 仅对单个工作区生效
 
+将仓库软链接或克隆到 `<目标项目>/.agents/plugins/agy-codex`：
+
 ```bash
 mkdir -p /path/to/your/project/.agents/plugins
-cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
+ln -s "$(pwd)" /path/to/your/project/.agents/plugins/agy-codex
 ```
 
 ### 验证安装

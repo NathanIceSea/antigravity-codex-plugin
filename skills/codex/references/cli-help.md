@@ -273,7 +273,7 @@ readiness, plugin data dir, and `SessionStart` host session binding.
 
 ## Standalone CLI Companion Notes
 
-When running `node plugins/codex/scripts/codex-companion.mjs <subcommand> ...` directly from a
+When running `node scripts/codex-companion.mjs <subcommand> ...` directly from a
 terminal (outside Antigravity MCP):
 
 - Help queries: `help` / `--help` / `-h` prints a compact command overview; `help <subcommand>` (or

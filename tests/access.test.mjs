@@ -12,8 +12,8 @@ import {
   resolveLevel,
   resolveWebSearch,
   tomlBasicString,
-} from "../plugins/codex/scripts/lib/access.mjs";
-import { canonicalPath } from "../plugins/codex/scripts/lib/paths.mjs";
+} from "../scripts/lib/access.mjs";
+import { canonicalPath } from "../scripts/lib/paths.mjs";
 import { cleanDir, makeTempDir } from "./helpers.mjs";
 
 describe("access levels & programmatic approval engine", () => {

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(HERE, "..");
-export const PLUGIN_ROOT = join(REPO_ROOT, "plugins", "codex");
+export const PLUGIN_ROOT = REPO_ROOT;
 export const FAKE_CODEX = join(HERE, "fixtures", "fake-codex.mjs");
 export const MCP_SERVER = join(PLUGIN_ROOT, "scripts", "mcp-server.mjs");
 export const COMPANION = join(PLUGIN_ROOT, "scripts", "codex-companion.mjs");

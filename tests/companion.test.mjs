@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { isJobId } from "../plugins/codex/scripts/lib/args.mjs";
+import { isJobId } from "../scripts/lib/args.mjs";
 import { COMPANION, cleanDir, makeFakeEnv, makeGitRepo, makeTempDir } from "./helpers.mjs";
 
 function runCompanion(args, env, cwd) {
