@@ -50,14 +50,15 @@ function printHelp() {
     "",
     "Run commands:   ask | plan | research | review | adversarial-review | rescue | transfer",
     "Job commands:   status [jobId] | result <jobId> [--mode <info|summary|content>] [--start-line <n> --max-lines <n>|--all]",
-    "                result <jobId> --save-to <path> [--overwrite] | cancel [jobId|--all|--force]",
+    "                export <jobId> <path> [--overwrite] | cancel <jobId [--force] | --all>",
     "                jobs <clean|delete>",
-    "Status list:    --scope <workspace|all> --state <all|active|finished>",
-    "                --category <all|thread|standalone> --thread-id <uuid> --lines <count>",
+    "Status list:    --state <all|active|finished> --category <all|conversation|standalone>",
+    "                [--scope <workspace|all> | --thread-id <uuid>] --lines <count>",
     "Single status:  --wait [--max-wait-sec <seconds>]",
     "Conversations:  conversations [list|show <uuid>|release <uuid...>|clean|delete <uuid...>]",
-    "                (plugin-tracked threads only;",
+    "                (plugin-tracked conversations only;",
     "                 list: --scope <session|workspace|all> [--session <id>];",
+    "                 show: <uuid>;",
     "                 clean: [--scope <workspace|all>] [--older-than <dur>|--all] | <uuid...>;",
     "                 release and delete also purge associated plugin jobs and unexported outputs)",
     "Codex threads:  threads <discover|adopt <uuid...>|history <uuid>>",
@@ -72,8 +73,10 @@ function printHelp() {
     "",
     "Common run options: --read | --write | --auto | --model <m> | --effort <e> |",
     "                    --resume [uuid] | --fork <uuid> | --detach | --sync | --timeout <s> |",
-    "                    --web-search <live|cached|disabled> | --base <ref> | --commit <sha> |",
+    "                    --web-search <live|cached|disabled> (default: cached for read/write, live for auto;",
+    "                    Antigravity /codex research passes live) | --base <ref> | --commit <sha> |",
     "                    --native-review | --source <transcript.jsonl>",
+    "Global transport:   --cwd <dir> | --session <id> | --input <file>",
     "Place request text after the final --prompt option. Use one quoted argument",
     "or an --input file for exact whitespace. Multiple arguments are joined with a space.",
   ].join("\n"));
@@ -82,7 +85,7 @@ function printHelp() {
 async function main() {
   const { sub, transport, tokens, run } = parseArgv(process.argv.slice(2));
   const cwd = transport.cwd ? resolve(transport.cwd) : process.cwd();
-  const conversationId = transport.session || null;
+  const session = transport.session ?? null;
 
   if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
     printHelp();
@@ -100,10 +103,10 @@ async function main() {
   try {
     if (RUN_KINDS.includes(sub)) {
       const { flags, text } = readRunInput(sub, transport, run);
-      const prep = await prepareRun(sub, { cwd, conversationId, flags, text }, { controlPlane: cp });
+      const prep = await prepareRun(sub, { cwd, session, flags, text }, { controlPlane: cp });
       if (prep.detach) {
         spawnDetachedWorker(prep.root, prep.id);
-        out(`${prep.startLine}\nStarted detached job ${prep.id}.\nCheck progress with \`status ${prep.id}\`; fetch output with \`result ${prep.id}\`.`);
+        out(`${prep.startLine}\nStarted detached job ${prep.id}.\nCheck progress with \`status ${prep.id}\`; fetch output with \`result ${prep.id}\` or export with \`export ${prep.id} <path>\`.`);
         return 0;
       }
       out(prep.startLine);
@@ -118,13 +121,13 @@ async function main() {
       const res = await statusCommand({
         cwd: transport.cwd ? cwd : null,
         id: positionals[0] ?? null,
-        wait: Boolean(flags.wait),
-        lines: flags.lines === undefined ? undefined : Number(flags.lines),
+        wait: flags.wait ? true : undefined,
+        lines: flags.lines === undefined ? undefined : parseSeconds(flags.lines, "lines", ""),
         state: flags.state,
         category: flags.category,
         threadId: flags["thread-id"],
         scope: flags.scope,
-        maxWaitSec: flags["max-wait-sec"] === undefined ? undefined : Number(flags["max-wait-sec"]),
+        maxWaitSec: flags["max-wait-sec"] === undefined ? undefined : parseSeconds(flags["max-wait-sec"], "max-wait-sec"),
       });
       out(res.text);
       return 0;
@@ -132,20 +135,6 @@ async function main() {
 
     if (sub === "result") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
-      if (flags["save-to"]) {
-        if (flags.mode !== undefined || flags["start-line"] !== undefined || flags["max-lines"] !== undefined || flags.all) {
-          throw new ArgError("--save-to exports full verbatim output and cannot be combined with --mode, --start-line, --max-lines, or --all.");
-        }
-        const exp = exportJobResult({
-          cwd: transport.cwd ? cwd : null,
-          id: positionals[0] || null,
-          destPath: flags["save-to"],
-          overwrite: Boolean(flags.overwrite),
-          conversationId,
-        });
-        out(`Exported job ${exp.jobId} (${exp.lines} lines, ${exp.bytes} bytes) to ${exp.savedTo}`);
-        return 0;
-      }
       const res = await getJobResult({
         cwd: transport.cwd ? cwd : null,
         id: positionals[0] || null,
@@ -158,9 +147,30 @@ async function main() {
       return res.ready && res.job?.status === "done" ? 0 : (res.ready ? 1 : 0);
     }
 
+    if (sub === "export") {
+      const { flags, positionals } = readAdminInput(sub, transport, tokens);
+      if (positionals.length !== 2) {
+        throw new ArgError("Usage: export <jobId> <path> [--overwrite]");
+      }
+      const exp = exportJobResult({
+        cwd: transport.cwd ? cwd : null,
+        id: positionals[0],
+        destPath: positionals[1],
+        overwrite: Boolean(flags.overwrite),
+        session,
+      });
+      out(`Exported job ${exp.jobId} (${exp.lines} lines, ${exp.bytes} bytes) to ${exp.savedTo}`);
+      return 0;
+    }
+
     if (sub === "cancel") {
       const { flags, positionals } = readAdminInput(sub, transport, tokens);
-      const res = await cancelCommand({ cwd: transport.cwd ? cwd : null, id: positionals[0] ?? null, all: Boolean(flags.all), force: Boolean(flags.force) });
+      const res = await cancelCommand({
+        cwd: transport.cwd ? cwd : null,
+        id: positionals[0] ?? null,
+        all: flags.all ? true : undefined,
+        force: flags.force ? true : undefined,
+      });
       out(res.text);
       return 0;
     }
@@ -188,14 +198,16 @@ async function main() {
       }
       const action = first || "list";
       const rawIds = first ? positionals.slice(1) : [];
-      const explicitSession = flags.session ?? transport.session ?? null;
+      if (action === "show" && rawIds.length > 1) {
+        throw new ArgError("Provide exactly one full conversation UUID for conversations show.");
+      }
       const res = await conversationsCommand({
         cwd,
         action,
         scope: flags.scope,
-        session: explicitSession,
-        conversationId: action === "list" ? conversationId : null,
-        ids: rawIds.length ? rawIds : undefined,
+        session,
+        id: action === "show" ? rawIds[0] : undefined,
+        ids: action === "show" ? undefined : (rawIds.length ? rawIds : undefined),
         olderThan: flags["older-than"],
         all: flags.all ? true : undefined,
       }, { controlPlane: cp });
@@ -228,8 +240,7 @@ async function main() {
         includeToolOutput: flags["include-tool-output"] ? true : undefined,
         destPath: flags["save-to"],
         overwrite: flags.overwrite ? true : undefined,
-        session: transport.session ?? null,
-        conversationId: null,
+        session,
       }, { controlPlane: cp });
       out(res.text);
       return 0;
@@ -248,7 +259,7 @@ async function main() {
         scope: flags.scope,
         ids: rawIds.length ? rawIds : undefined,
         olderThan: flags["older-than"],
-        all: Boolean(flags.all),
+        all: flags.all ? true : undefined,
       });
       out(res.text);
       return 0;
@@ -256,7 +267,7 @@ async function main() {
 
     if (sub === "setup") {
       const { flags } = readAdminInput(sub, transport, tokens);
-      const res = await setupCommand({ cwd, probe: Boolean(flags.probe), doctor: Boolean(flags.doctor), conversationId }, { controlPlane: cp });
+      const res = await setupCommand({ cwd, probe: Boolean(flags.probe), doctor: Boolean(flags.doctor), session }, { controlPlane: cp });
       out(res.text);
       return res.ready ? 0 : 1;
     }

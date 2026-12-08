@@ -284,7 +284,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
       const res1 = await threadsCommand({
         cwd: repoA,
         action: "adopt",
-        conversationId: "conv-agy-1",
+        session: "conv-agy-1",
         ids: [tGood.toUpperCase(), tGood, tArchived, tSubagent, tEph, tOtherWs, tDeletedCwd, tNotFound],
       });
       assert.deepEqual(res1.adopted, [tGood]);
@@ -319,7 +319,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
       const resAlready = await threadsCommand({
         cwd: repoB,
         action: "adopt",
-        conversationId: "conv-other",
+        session: "conv-other",
         force: true,
         ids: [tGood],
       });
@@ -337,7 +337,7 @@ test("adopt validates schema, rejects archived/subagent/ephemeral/not_found/inco
       const resForce = await threadsCommand({
         cwd: repoA,
         action: "adopt",
-        conversationId: "conv-agy-2",
+        session: "conv-agy-2",
         force: true,
         ids: [tOtherWs, tDeletedCwd, tArchived, tSubagent, tEph],
       });
@@ -380,14 +380,16 @@ test("regression: historical pre-adopt orphan job stays standalone, never hijack
       assert.ok(claimJob(orphanJobId, { pid: process.pid, nonce: "orp1" }));
       assert.ok(finishJob(orphanJobId, "orp1", { status: "done", threadId: tAdopted, outputFile: "output.md" }));
 
-      const adoptRes = await threadsCommand({ cwd: repo, action: "adopt", conversationId: "conv-1", ids: [tAdopted] });
+      const adoptRes = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-1", ids: [tAdopted] });
       assert.deepEqual(adoptRes.adopted, [tAdopted]);
 
-      // 1. Orphan stays standalone in status and jobs clean
+      // 1. Orphan stays standalone in status and jobs clean (and can now be queried with threadId + category=standalone!)
       const stStandalone = await statusCommand({ cwd: repo, category: "standalone" });
       assert.equal(stStandalone.jobs.some((j) => j.id === orphanJobId), true);
-      const stThread = await statusCommand({ cwd: repo, category: "thread" });
-      assert.equal(stThread.jobs.some((j) => j.id === orphanJobId), false);
+      const stOrphanByThread = await statusCommand({ cwd: repo, threadId: tAdopted, category: "standalone" });
+      assert.equal(stOrphanByThread.jobs.some((j) => j.id === orphanJobId), true);
+      const stConv = await statusCommand({ cwd: repo, category: "conversation" });
+      assert.equal(stConv.jobs.some((j) => j.id === orphanJobId), false);
       const jClean = await jobsCommand({ cwd: repo, action: "clean", all: true });
       assert.equal(jClean.candidates.some((c) => c.jobId === orphanJobId), true);
 
@@ -395,17 +397,17 @@ test("regression: historical pre-adopt orphan job stays standalone, never hijack
       const snap = ledger.readSnapshotWithPending().data;
       assert.equal(latestThreadJob(repo, { hostSession: "conv-1", trackedMap: snap.conversations }), null);
       await assert.rejects(
-        () => prepareRun("ask", { cwd: repo, conversationId: "conv-1", flags: { resume: true }, text: "hi" }),
-        /no earlier Codex thread/i,
+        () => prepareRun("ask", { cwd: repo, session: "conv-1", flags: { resume: true }, text: "hi" }),
+        /no earlier Codex conversation/i,
       );
 
-      // 3. Explicit --resume <uuid> runs cleanly, adds post-adopt job to entry.jobIds, and becomes thread-owned
-      const prep = await prepareRun("ask", { cwd: repo, conversationId: "conv-1", flags: { resume: tAdopted }, text: "hello" });
+      // 3. Explicit --resume <uuid> runs cleanly, adds post-adopt job to entry.jobIds, and becomes conversation-owned
+      const prep = await prepareRun("ask", { cwd: repo, session: "conv-1", flags: { resume: tAdopted }, text: "hello" });
       const execRes = await executeJob(prep.root, prep.id);
       assert.equal(execRes.ok, true);
       const postJobId = prep.id;
 
-      const stAfter = await statusCommand({ cwd: repo, category: "thread" });
+      const stAfter = await statusCommand({ cwd: repo, category: "conversation" });
       assert.equal(stAfter.jobs.some((j) => j.id === postJobId), true);
       assert.equal(stAfter.jobs.some((j) => j.id === orphanJobId), false);
 
@@ -434,7 +436,7 @@ test("regression: adopted transfer thread keeps original transfer job and transc
     await withEnv(env, async () => {
       const prepTr = await prepareRun("transfer", {
         cwd: repo,
-        conversationId: "conv-tr",
+        session: "conv-tr",
         flags: { source: transcriptFile },
         text: "Hand off to Codex",
       });
@@ -446,15 +448,17 @@ test("regression: adopted transfer thread keeps original transfer job and transc
       assert.equal(existsSync(jobPaths(trJobId).transcriptDir), true);
 
       // Adopt the transfer thread
-      const adopt1 = await threadsCommand({ cwd: repo, action: "adopt", conversationId: "conv-tr", ids: [trTid] });
+      const adopt1 = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-tr", ids: [trTid] });
       assert.deepEqual(adopt1.adopted, [trTid]);
 
-      // status --thread-id shows transfer job as standalone; category=thread excludes it; show has Jobs: (none)
+      // status --thread-id shows transfer job as standalone (also with category=standalone); category=conversation excludes it; show has Jobs: (none)
       const stByThread = await statusCommand({ cwd: repo, threadId: trTid });
       assert.equal(stByThread.data.jobs.find((j) => j.jobId === trJobId)?.category, "standalone");
-      const stThreadOnly = await statusCommand({ cwd: repo, category: "thread" });
-      assert.equal(stThreadOnly.jobs.some((j) => j.id === trJobId), false);
-      const shown = await conversationsCommand({ cwd: repo, action: "show", ids: [trTid] });
+      const stByThreadStandalone = await statusCommand({ cwd: repo, threadId: trTid, category: "standalone" });
+      assert.equal(stByThreadStandalone.data.jobs.some((j) => j.jobId === trJobId), true);
+      const stConvOnly = await statusCommand({ cwd: repo, category: "conversation" });
+      assert.equal(stConvOnly.jobs.some((j) => j.id === trJobId), false);
+      const shown = await conversationsCommand({ cwd: repo, action: "show", id: trTid });
       assert.match(shown.text, /Jobs: \(none\)/);
 
       // Release keeps transfer job + transcript readable
@@ -468,9 +472,9 @@ test("regression: adopted transfer thread keeps original transfer job and transc
 
       // Re-adopt, run one managed ask turn, then delete the thread:
       // managed ask job IS purged, while original transfer job + transcript copy STILL survive!
-      const adopt2 = await threadsCommand({ cwd: repo, action: "adopt", conversationId: "conv-tr", ids: [trTid] });
+      const adopt2 = await threadsCommand({ cwd: repo, action: "adopt", session: "conv-tr", ids: [trTid] });
       assert.deepEqual(adopt2.adopted, [trTid]);
-      const prepAsk = await prepareRun("ask", { cwd: repo, conversationId: "conv-tr", flags: { resume: trTid }, text: "follow up" });
+      const prepAsk = await prepareRun("ask", { cwd: repo, session: "conv-tr", flags: { resume: trTid }, text: "follow up" });
       const resAsk = await executeJob(prepAsk.root, prepAsk.id);
       assert.equal(resAsk.ok, true);
 
@@ -551,7 +555,7 @@ test("regression: per-thread lock serializes in-flight delete and concurrent ado
   }
 });
 
-test("CLI and MCP enforce strict discover/adopt parameter matrices including CLI --session rejection", async () => {
+test("CLI and MCP enforce strict discover/adopt parameter matrices and ambient session handling", async () => {
   const dir = makeTempDir();
   try {
     const repo = canonicalPath(makeGitRepo(join(dir, "repo")));
@@ -586,7 +590,8 @@ test("CLI and MCP enforce strict discover/adopt parameter matrices including CLI
       await assert.rejects(() => threadsCommand({ cwd: repo, action: "adopt", ids: overCap }), (e) => e instanceof ArgError && /at most 100/i.test(e.message));
     });
 
-    // CLI transport `--session` must be rejected for threads discover/adopt/history, and conversations rejects discover/adopt
+    // Ambient CLI transport `--session` is ignored on threads discover, bound as host session on threads adopt;
+    // conversations rejects moved discover/adopt actions.
     const cliOldDiscover = spawnSync(process.execPath, [COMPANION, "conversations", "discover"], {
       cwd: repo, env, encoding: "utf8", windowsHide: true,
     });
@@ -596,30 +601,36 @@ test("CLI and MCP enforce strict discover/adopt parameter matrices including CLI
     const cliDiscoverSess = spawnSync(process.execPath, [COMPANION, "threads", "discover", "--session", "conv-1"], {
       cwd: repo, env, encoding: "utf8", windowsHide: true,
     });
-    assert.notEqual(cliDiscoverSess.status, 0);
-    assert.match(cliDiscoverSess.stderr, /session applies only to conversations list/i);
+    assert.equal(cliDiscoverSess.status, 0, cliDiscoverSess.stderr);
+    assert.ok(cliDiscoverSess.stdout.includes(tid));
 
     const cliAdoptSess = spawnSync(process.execPath, [COMPANION, "threads", "adopt", tid, "--session", "conv-1"], {
       cwd: repo, env, encoding: "utf8", windowsHide: true,
     });
-    assert.notEqual(cliAdoptSess.status, 0);
-    assert.match(cliAdoptSess.stderr, /session applies only to conversations list/i);
+    assert.equal(cliAdoptSess.status, 0, cliAdoptSess.stderr);
+    assert.match(cliAdoptSess.stdout, /Host session: conv-1/);
 
-    // MCP end-to-end discover + adopt via codex_threads with host conversationId
+    // Release so MCP end-to-end discover + adopt sees tid again
+    const cliRel = spawnSync(process.execPath, [COMPANION, "conversations", "release", tid], {
+      cwd: repo, env, encoding: "utf8", windowsHide: true,
+    });
+    assert.equal(cliRel.status, 0, cliRel.stderr);
+
+    // MCP end-to-end discover + adopt via codex_threads with host session
     const mcp = startMcp(repo, env);
     try {
       await mcp.init();
       const oldConvDisc = await mcp.callTool("codex_conversations", { action: "discover", workspace: repo });
       assert.equal(oldConvDisc.isError, true);
 
-      const disc = await mcp.callTool("codex_threads", { action: "discover", workspace: repo, lines: 10 });
+      const disc = await mcp.callTool("codex_threads", { action: "discover", workspace: repo, lines: 10, session: "mcp-conv-9" });
       assert.equal(Boolean(disc.isError), false);
       assert.deepEqual(disc.structuredContent.threads.map((t) => t.id), [tid]);
 
       const adopt = await mcp.callTool("codex_threads", {
         action: "adopt",
         workspace: repo,
-        conversationId: "mcp-conv-9",
+        session: "mcp-conv-9",
         ids: [tid],
       });
       assert.equal(Boolean(adopt.isError), false);

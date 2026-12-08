@@ -10,8 +10,16 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { IS_WIN, canonicalPath, dataDir, ensureDir, readJson, writeJson } from "./paths.mjs";
 
-const SESSION_ID_SAFE_RE = /^[A-Za-z0-9._-]{4,128}$/;
+const SESSION_ID_SAFE_RE = /^[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?$/;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+export const SESSION_SOURCES_HINT =
+  "Pass `session` from Antigravity `<user_information>` (`Conversation ID`) in MCP, " +
+  "or provide CLI `--session <id>`, `ANTIGRAVITY_CONVERSATION_ID`, or `AGY_CODEX_SESSION_ID`.";
+
+export function isValidSessionId(id) {
+  return typeof id === "string" && SESSION_ID_SAFE_RE.test(id);
+}
 
 export function sessionsDir() {
   return join(dataDir(), "sessions");
@@ -64,12 +72,12 @@ function pruneOldSessions(now = Date.now()) {
   } catch {}
 }
 
-/** Resolve the current Antigravity conversation ID and where it came from. */
+/** Resolve the current Antigravity host session ID and where it came from. */
 export function resolveHostSession(explicitId = null) {
   const clean = explicitId && SESSION_ID_SAFE_RE.test(String(explicitId).trim()) ? String(explicitId).trim() : null;
-  if (clean) return { id: clean, source: "tool argument" };
+  if (clean) return { id: clean, source: "session argument" };
   if (process.env.ANTIGRAVITY_CONVERSATION_ID && SESSION_ID_SAFE_RE.test(process.env.ANTIGRAVITY_CONVERSATION_ID)) {
-    return { id: process.env.ANTIGRAVITY_CONVERSATION_ID, source: "Antigravity" };
+    return { id: process.env.ANTIGRAVITY_CONVERSATION_ID, source: "ANTIGRAVITY_CONVERSATION_ID" };
   }
   if (process.env.AGY_CODEX_SESSION_ID && SESSION_ID_SAFE_RE.test(process.env.AGY_CODEX_SESSION_ID)) {
     return { id: process.env.AGY_CODEX_SESSION_ID, source: "AGY_CODEX_SESSION_ID" };
@@ -117,20 +125,20 @@ export function validateSource(src) {
 /**
  * Pick the transcript for `/codex transfer`:
  *   1. Explicit `--source` (validated; invalid path throws);
- *   2. SessionStart record strictly matching `conversationId` (verified regular .jsonl file, non-symlink);
+ *   2. SessionStart record strictly matching `session` (verified regular .jsonl file, non-symlink);
  *   3. Never guesses another session's transcript; returns `{ path: null, why }` to rely on the brief alone.
  */
-export function pickTranscript({ source = null, conversationId = null } = {}) {
+export function pickTranscript({ source = null, session = null } = {}) {
   if (source) return { path: validateSource(source), how: "given with --source" };
-  if (!conversationId) {
-    return { path: null, why: "no Antigravity conversation id was provided" };
+  if (!session) {
+    return { path: null, why: "no Antigravity session was provided" };
   }
-  const rec = readHostSession(conversationId);
+  const rec = readHostSession(session);
   if (!rec) {
-    return { path: null, why: "the plugin's SessionStart hook did not record this conversation's transcript" };
+    return { path: null, why: "the plugin's SessionStart hook did not record this session's transcript" };
   }
-  if (rec.conversationId !== conversationId) {
-    return { path: null, why: "recorded session id did not match the active conversation" };
+  if (rec.conversationId !== session) {
+    return { path: null, why: "recorded session id did not match the active session" };
   }
   const hookPath = rec.transcriptPath;
   if (!hookPath) {
@@ -138,11 +146,11 @@ export function pickTranscript({ source = null, conversationId = null } = {}) {
   }
   let st = null;
   try { st = lstatSync(hookPath); } catch {}
-  if (!st) return { path: null, why: `this conversation's transcript was not found at ${hookPath}` };
+  if (!st) return { path: null, why: `this session's transcript was not found at ${hookPath}` };
   if (!hookPath.toLowerCase().endsWith(".jsonl") || st.isSymbolicLink() || !st.isFile()) {
     return { path: null, why: `${hookPath} is not a regular .jsonl file` };
   }
-  return { path: canonicalPath(hookPath), how: "this Antigravity conversation" };
+  return { path: canonicalPath(hookPath), how: "this Antigravity session" };
 }
 
 /** Copy the transcript into a private per-job directory with mode 0600 (mounted read-only for Codex). */

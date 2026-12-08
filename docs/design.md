@@ -85,7 +85,7 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
 | Path | Role |
 |---|---|
 | `plugins/codex/plugin.json` | Antigravity plugin manifest (`name: "agy-codex"`, starter prompts, logo). |
-| `plugins/codex/mcp_config.json` | Declares the host stdio MCP server (`timeoutSeconds: -1`, `AGY_CODEX_DATA_DIR`, `AGY_CODEX_PLUGIN_ROOT`). |
+| `plugins/codex/mcp_config.json` | Declares the `agy-codex` host stdio MCP server (`timeoutSeconds: -1`, `AGY_CODEX_DATA_DIR`, `AGY_CODEX_PLUGIN_ROOT`). |
 | `plugins/codex/hooks.json` | Registers the silent `SessionStart` hook (`agy-codex-session-context`). |
 | `plugins/codex/skills/codex/SKILL.md` | Concise `/codex` skill (delegation, execution protocol, mode rules, guardrails) with progressive-disclosure `references/{access-levels,prompting,cleanup}.md`. |
 | `plugins/codex/bin/agy-codex-wait(.cmd)` | Narrow-prefix shell shim invoking `scripts/wait-client.mjs` for Background Tasks. |
@@ -109,7 +109,7 @@ Google Antigravity Host (App 2.0 / IDE / agy CLI)
 | `plugins/codex/scripts/lib/render.mjs` | Structured review Markdown renderer, 3-part model receipt formatter, `[codex]` footer, and compact wait receipt. |
 | `plugins/codex/scripts/lib/paths.mjs` | Canonical physical paths, trusted absolute `PATH` lookups, `probeProcessLiveness`, atomic `0600` file writes, and safe read-only `git` wrapper. |
 | `plugins/codex/scripts/lib/sensitive.mjs` | Case-insensitive sensitive file/directory matcher with `config.json` customization. |
-| `plugins/codex/scripts/lib/transcript.mjs` | Host session resolution and strict `conversationId`-matched transcript lookup/copy for `transfer`. |
+| `plugins/codex/scripts/lib/transcript.mjs` | Host `session` resolution and strict session-matched transcript lookup/copy for `transfer` (internal hook reads Antigravity's `payload.conversationId`). |
 | `plugins/codex/scripts/lib/workspace.mjs` | Workspace change snapshots (`git status` + content signature), `snapshotHead` (ref + commit), and filtered review material collection. |
 | `tests/fixtures/fake-codex.mjs` | Protocol-accurate mock `codex app-server` v2 driving all zero-quota unit and E2E tests. |
 
@@ -160,7 +160,9 @@ lock to `read` only.
 Access level is **strictly decoupled from command kind**: `buildCodexConfig()` and
 `resolveWebSearch(level, explicit)` depend only on `level` plus explicit overrides. Command kind
 only picks the default level (`rescue` -> `write`, all others -> `read`) and enforces the read-only
-lock. When `/codex research` wants live search, `SKILL.md` passes `webSearch: "live"` explicitly.
+lock. When `/codex research` wants live search, `SKILL.md` passes `webSearch: "live"` explicitly
+(standalone CLI `codex-companion.mjs research` inherits `read`'s `cached` default unless
+`--web-search live` is given).
 
 | Level | Default for | Runtime Boundary |
 |---|---|---|
@@ -239,19 +241,25 @@ deliberately so threads remain portable and unelevated Windows sandboxes stay co
   `--native-review` requires a fresh `review` with a standard target (rejecting focus text, explicit
   `--effort`, `--resume`, and `--fork`) and consumes `item/completed` `exitedReviewMode.review`.
 - **Multi-turn `--resume` and `--fork`:**
-  - Explicit thread references use full 36-character UUIDs, normalized to lowercase, and resolve
-    strictly against the global plugin-tracked ledger. This includes `--resume`, `--fork`, and
-    `conversations show / release / clean / delete`. Lists display full UUIDs. If a tracked thread
-    was deleted externally in Codex, Codex's own error is surfaced verbatim. `show` accepts exactly
-    one UUID. `clean` previews a non-empty UUID list; `release` and `delete` execute explicit UUID
-    lists.
-  - MCP bare `--resume` requires a bound `conversationId` and selects only that conversation's
-    newest non-transfer thread (including active ones so an active thread is rejected rather than
-    silently falling back to an older finished job). Standalone CLI bare `--resume` may pick the
-    newest workspace thread and prints the chosen thread ID.
+  - Explicit conversation references use full 36-character UUIDs, normalized to lowercase, and
+    resolve strictly against the global plugin-tracked ledger. This includes `--resume`, `--fork`,
+    and `conversations show / release / clean / delete`. Lists display full UUIDs. If a tracked
+    conversation's underlying thread was deleted externally in Codex, Codex's own error is surfaced
+    verbatim. `show` accepts a single UUID via `id` (rejecting `ids`). `clean` previews a non-empty
+    `ids` list; `release` and `delete` execute explicit `ids` lists. `codex_conversations` returns
+    `structuredContent` on every action (`list`, `show`, `release`, `clean`, `delete`).
+  - Host session binding is unified under `session` (CLI `--session`, falling back to
+    `ANTIGRAVITY_CONVERSATION_ID` then `AGY_CODEX_SESSION_ID`; the internal `SessionStart` hook
+    reads Antigravity's protojson `payload.conversationId`). `session` is ambient caller context
+    and is silently ignored when unused, while operations that require it (MCP bare `--resume`,
+    explicit `conversations list --scope session`) hard-error listing all resolution sources when
+    unbound. MCP bare `--resume` selects only that session's newest non-transfer conversation
+    (including active ones so an active conversation is rejected rather than silently falling back
+    to an older finished job). Standalone CLI bare `--resume` may pick the newest workspace
+    conversation and prints the chosen thread ID.
   - `SESSION POLICY` is sent on every turn (declaring replacement when the level changes);
     `## Role` is re-sent on command switches or when no prior workspace job exists.
-- **Handoff (`transfer`):** strictly matches `SessionStart` metadata by active `conversationId` (or
+- **Handoff (`transfer`):** strictly matches `SessionStart` metadata by active `session` (or
   validates `--source` inside Antigravity app data, refusing symlinks), copies `transcript.jsonl`
   to a private `0600` job subdirectory, runs the first turn in standard `read-only` mode, excludes
   the thread from the cleanup ledger, and ends with `codex resume <id>`.
@@ -484,34 +492,39 @@ code-based exception** for `codex app-server`:
 ### Job Discovery, Two Lifecycles, and Completion Facts
 
 - **Two disjoint job lifecycles (zero `KEEP_JOBS` rolling cap, zero persisted read/ack flags):**
-  - **Tracked-thread jobs (`category="thread"`):** active non-transfer jobs and terminal owned jobs
-    belonging to a thread in `conversations.json` (for `kind === "adopted"`, restricted to
-    `entry.jobIds`). Retained in full until the owning thread leaves via `conversations release` or
-    `conversations delete`.
+  - **Tracked-conversation jobs (`category="conversation"`):** active non-transfer jobs and terminal
+    owned jobs belonging to a conversation in `conversations.json` (for `kind === "adopted"`,
+    restricted to `entry.jobIds`). Retained in full until the owning conversation leaves via
+    `conversations release` or `conversations delete`.
   - **Standalone jobs (`category="standalone"`):** `transfer` handoff jobs (including private
     `transcript/` copies, remaining standalone even if their thread is later adopted) and terminal
-    jobs without an owning tracked thread (such as pre-thread failures/cancellations or pre-adopt
-    orphans). Previewed via `codex_jobs(action="clean")` (explicit `ids` or filter by
+    jobs without an owning tracked conversation (such as pre-thread failures/cancellations or
+    pre-adopt orphans). Previewed via `codex_jobs(action="clean")` (explicit `ids` or filter by
     `scope="workspace"|"all"`, default `"workspace"`, and `olderThan` default `"7d"` or `all: true`)
     and deleted explicitly via `codex_jobs(action="delete", ids=[...])` after interactive
-    confirmation. Active jobs and tracked-thread jobs are always skipped by `codex_jobs`.
+    confirmation. Active jobs and tracked-conversation jobs are always skipped by `codex_jobs`.
 - **Unified 7-day soft nudges (`>= 1` stale item):** at the end of a run, the footer notes any
-  tracked threads not used through the plugin for > 7 days and any terminal standalone jobs whose
-  last update (`updatedAt || endedAt || createdAt`) is > 7 days old, tailoring the command hint to
-  the current workspace vs `--scope all` when stale items exist only in other workspaces.
-- **Unified `scope` / `--scope` naming:** `conversations list` defaults to `session` (falling back
-  to `workspace`); `status` list (without `threadId`), `threads discover`, `conversations clean`
-  (without `ids`), and `jobs clean` (without `ids`) all default to `workspace`. `--all` selects all
-  active workspace jobs on `cancel`, all ages on `conversations clean` and `jobs clean`, all output
-  lines on `result` (`mode="content"`), and all turns on `threads history`
-  (`mode="summary"|"content"`).
-- `codex_result` and `codex_export_result` require an explicit job ID, including the standalone CLI.
-  Export writes the answer to disk and returns file metadata.
+  tracked conversations not used through the plugin for > 7 days and any terminal standalone jobs
+  whose last update (`updatedAt || endedAt || createdAt`) is > 7 days old, tailoring the command
+  hint to the current workspace vs `--scope all` when stale items exist only in other workspaces.
+- **Unified `scope` / `--scope` naming and strict defaults:** `conversations list` defaults to
+  `session` (falling back to `workspace` only when `scope` is omitted and unbound; explicit
+  `scope="session"` errors when unbound); `status` list (when both `jobId` and `threadId` are
+  omitted), `threads discover`, `conversations clean` (without `ids`), and `jobs clean` (without
+  `ids`) all unconditionally default to `workspace`. `cancel` requires either an explicit `jobId`
+  or `all: true` (bare `cancel` is rejected; `force` applies only with an explicit `jobId`).
+  `--all` selects all active workspace jobs on `cancel`, all ages on `conversations clean` and
+  `jobs clean`, all output lines on `result` (`mode="content"`), and all turns on `threads history`
+  (`mode="summary"|"content"`). Inapplicable explicit boolean options (including `false`) are
+  rejected consistently via presence-based validation across all admin commands.
+- `codex_result` and `codex_export_result` (standalone CLI `export <jobId> <path> [--overwrite]`)
+  require an explicit job ID. Export writes the answer to disk and returns file metadata.
 - `codex_status(jobId)` returns progress for a live job or the shared receipt for a terminal job.
-  Only this mode can wait. `waitTimedOut` describes the caller's wait and `timedOut` describes the job.
-  Without a job ID, `state`, `category`, `threadId` (mutually exclusive with `category="standalone"`,
-  defaulting `scope` to `"all"`), `scope` (default `"workspace"`), and `lines` filter and sort jobs
-  by last update time descending before applying the limit.
+  Only this mode can wait. `waitTimedOut` describes the caller's wait and `timedOut` describes the
+  job. Without a job ID, `state`, `category` (`all | conversation | standalone`), either `scope`
+  (default `"workspace"`) or `threadId` (searches across all workspaces, mutually exclusive with
+  `scope`, compatible with `category="standalone"`), and `lines` filter and sort jobs by last
+  update time descending before applying the limit.
 - The receipt uses metadata and file information without reading the answer. It reports up to ten
   changed paths in text, with the complete array in MCP facts and the complete list in the saved
   footer. Cancelled inspections, failed inspections, old unknown records, and successful zero-change

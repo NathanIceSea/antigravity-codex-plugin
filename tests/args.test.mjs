@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   ArgError, SPECS, isThreadId, parseArgv, parseDuration, parseSeconds, parseWithSpec,
-  splitInput, tokenize, validateRunFlags,
+  splitInput, tokenize, validateCancelArgs, validateRunFlags,
 } from "../plugins/codex/scripts/lib/args.mjs";
 
 describe("args parser & validator", () => {
@@ -64,6 +64,40 @@ describe("args parser & validator", () => {
     assert.equal(parseSeconds("60"), 60);
     assert.throws(() => parseSeconds("0"), ArgError);
     assert.throws(() => parseSeconds("-5"), ArgError);
+    assert.throws(() => parseSeconds("1e1"), ArgError);
+    assert.throws(() => parseSeconds("1.5"), ArgError);
     assert.deepEqual(tokenize('clean "one two" \'three\''), ["clean", "one two", "three"]);
+
+    // Removed dead transport options (--job, --runtime) must fail as Unknown option on run & admin commands
+    assert.throws(() => parseArgv(["ask", "--job", "20261205-000000-0123456789abcdef", "--prompt", "hi"]), /Unknown option --job/);
+    assert.throws(() => parseArgv(["ask", "--runtime", "/tmp/rt.json", "--prompt", "hi"]), /Unknown option --runtime/);
+    const stJob = parseArgv(["status", "--job", "20261205-000000-0123456789abcdef"]);
+    assert.throws(() => parseWithSpec(stJob.tokens, SPECS.status), /Unknown option --job/);
+    const stRt = parseArgv(["status", "--runtime", "/tmp/rt.json"]);
+    assert.throws(() => parseWithSpec(stRt.tokens, SPECS.status), /Unknown option --runtime/);
+
+    // Standalone CLI `export` vs `result` vs `threads history` overwrite rules
+    const expParsed = parseWithSpec(["20261205-000000-0123456789abcdef", "out.md", "--overwrite"], SPECS.export);
+    assert.deepEqual(expParsed.positionals, ["20261205-000000-0123456789abcdef", "out.md"]);
+    assert.equal(expParsed.flags.overwrite, true);
+    assert.throws(() => parseWithSpec(["a", "b", "c"], SPECS.export), /Unexpected argument/);
+    assert.throws(() => parseWithSpec(["20261205-000000-0123456789abcdef", "--save-to", "out.md"], SPECS.result), /Unknown option --save-to/);
+    assert.throws(() => parseWithSpec(["20261205-000000-0123456789abcdef", "--overwrite"], SPECS.result), /Unknown option --overwrite/);
+    assert.throws(() => parseWithSpec(["history", "01a23b03-fa11-7290-ba32-3053092a5b4e", "--overwrite"], SPECS.threads), /--overwrite requires --save-to/);
+
+    // Strict cancel Option A + presence-based mutual exclusion
+    const validJob = "20261205-000000-0123456789abcdef";
+    assert.doesNotThrow(() => validateCancelArgs({ id: validJob }));
+    assert.doesNotThrow(() => validateCancelArgs({ id: validJob, force: true }));
+    assert.doesNotThrow(() => validateCancelArgs({ id: validJob, force: false }));
+    assert.doesNotThrow(() => validateCancelArgs({ all: true }));
+    assert.throws(() => validateCancelArgs({}), /Specify a jobId or pass --all/);
+    assert.throws(() => validateCancelArgs({ all: false }), /Specify a jobId or pass --all/);
+    assert.throws(() => validateCancelArgs({ id: validJob, all: false }), /cannot be combined/);
+    assert.throws(() => validateCancelArgs({ id: validJob, all: true }), /cannot be combined/);
+    assert.throws(() => validateCancelArgs({ all: true, force: true }), /--force requires one explicit job ID/);
+    assert.throws(() => validateCancelArgs({ all: true, force: false }), /--force requires one explicit job ID/);
+    assert.throws(() => validateCancelArgs({ force: true }), /--force requires one explicit job ID/);
+    assert.throws(() => validateCancelArgs({ force: false }), /--force requires one explicit job ID/);
   });
 });

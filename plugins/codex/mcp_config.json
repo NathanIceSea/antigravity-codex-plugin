@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "codex": {
+    "agy-codex": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/scripts/mcp-server.mjs"

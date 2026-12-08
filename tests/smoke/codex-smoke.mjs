@@ -213,7 +213,7 @@ try {
   mcp.notify("notifications/initialized", {});
   const toolsList = await mcp.request("tools/list", {});
   const toolNames = (toolsList?.tools || []).map((t) => t.name);
-  const mcpSetup = await mcp.callTool("codex_setup", { workspace: repo, conversationId: "smoke-conv" });
+  const mcpSetup = await mcp.callTool("codex_setup", { workspace: repo, session: "smoke-conv" });
   const mcpModels = await mcp.callTool("codex_models", {});
   check(
     "MCP initialize, tools/list, codex_setup, and codex_models succeeded",
@@ -227,7 +227,7 @@ try {
   const askStart = await mcp.callTool("codex_start", {
     kind: "ask",
     workspace: repo,
-    conversationId: "smoke-conv",
+    session: "smoke-conv",
     timeoutSec: 60,
     prompt: "Read calc.js and identify the arithmetic error in one sentence.",
   });
@@ -263,14 +263,19 @@ try {
   const askExport = askJobId ? await mcp.callTool("codex_export_result", { jobId: askJobId, workspace: repo, destPath: exportRel }) : null;
   const exportedOk = existsSync(exportAbs) && readFileSync(exportAbs, "utf8").trim().length > 0;
   try { if (existsSync(exportAbs)) unlinkSync(exportAbs); } catch {}
+  const cliExportRel = "smoke-cli-export.md";
+  const cliExportAbs = join(repo, cliExportRel);
+  const cliExport = askJobId ? run("export", askJobId, cliExportRel) : { status: 1, stderr: "no jobId" };
+  const cliExportedOk = cliExport.status === 0 && existsSync(cliExportAbs) && readFileSync(cliExportAbs, "utf8").trim().length > 0;
+  try { if (existsSync(cliExportAbs)) unlinkSync(cliExportAbs); } catch {}
   check(
-    "MCP codex_result (info/summary/content) and codex_export_result retrieved and exported output",
+    "MCP codex_result (info/summary/content), codex_export_result, and CLI export retrieved and exported output",
     Boolean(askInfo && !askInfo.isError && askInfo.structuredContent?.mode === "info" && askInfo.structuredContent?.status === "done" &&
       askSummary && !askSummary.isError && askSummary.structuredContent?.mode === "summary" &&
       askResult && !askResult.isError && askResult.structuredContent?.mode === "content" &&
       (askResult.content?.[0]?.text || "").trim().length > 0 &&
-      askExport && !askExport.isError && exportedOk),
-    `info=${summarizeTool(askInfo)} | summary=${summarizeTool(askSummary)} | result=${summarizeTool(askResult)} | export=${summarizeTool(askExport)}`,
+      askExport && !askExport.isError && exportedOk && cliExportedOk),
+    `info=${summarizeTool(askInfo)} | summary=${summarizeTool(askSummary)} | result=${summarizeTool(askResult)} | export=${summarizeTool(askExport)} | cliExport=${summarizeRun(cliExport)}`,
   );
 
   if (askTid) {
@@ -293,6 +298,16 @@ try {
       "resumed read-only turn left disk contents and HEAD unchanged",
       readFileSync(file, "utf8") === original && head() === baseline,
       `head=${head()} baseline=${baseline}`,
+    );
+
+    const mcpConvShow = await mcp.callTool("codex_conversations", { action: "show", workspace: repo, id: askTid, session: "smoke-conv" });
+    const mcpConvList = await mcp.callTool("codex_conversations", { action: "list", workspace: repo, scope: "session", session: "smoke-conv" });
+    check(
+      "MCP codex_conversations list/show returned structuredContent with session & singular id",
+      !mcpConvShow.isError && mcpConvShow.structuredContent?.entry?.id === askTid &&
+        !mcpConvList.isError && mcpConvList.structuredContent?.scope === "session" &&
+        (mcpConvList.structuredContent?.entries || []).some((e) => e.id === askTid),
+      `show=${summarizeTool(mcpConvShow)} | list=${summarizeTool(mcpConvList)}`,
     );
 
     const histInfo = await mcp.callTool("codex_threads", { action: "history", workspace: repo, threadId: askTid, mode: "info" });
@@ -445,7 +460,7 @@ try {
       const adoptTr = await mcp.callTool("codex_threads", {
         action: "adopt",
         workspace: repo,
-        conversationId: "smoke-conv",
+        session: "smoke-conv",
         ids: [trTid],
       });
       const showTr = run("conversations", "show", trTid);
@@ -459,9 +474,9 @@ try {
         `${summarizeTool(adoptTr)} | show=${summarizeRun(showTr)}`,
       );
 
-      const stStandalone = run("status", "--category", "standalone", "--scope", "workspace");
+      const stStandalone = run("status", "--thread-id", trTid, "--category", "standalone");
       check(
-        "status --category standalone listed the transfer job",
+        "status --thread-id --category standalone listed the transfer job",
         stStandalone.status === 0 && (stStandalone.stdout || "").includes(trJobId),
         summarizeRun(stStandalone),
       );
@@ -525,7 +540,7 @@ try {
     const cancelStart = await mcp.callTool("codex_start", {
       kind: "ask",
       workspace: repo,
-      conversationId: "smoke-conv",
+      session: "smoke-conv",
       timeoutSec: 120,
       prompt: "Write a 3000-word technical manual covering 30 numbered IEEE-754 floating-point edge cases in JavaScript with detailed code examples for each.",
     });
@@ -660,7 +675,7 @@ try {
         "conversations delete removed remote thread(s) and purged local jobs",
         deleted.status === 0 && allDeleted && !/^Failed:/m.test(deleted.stdout || "") &&
           remainingJobs.length === 0 && afterList.status === 0 &&
-          /No tracked Codex threads/.test(afterList.stdout || ""),
+          /No tracked Codex conversations/.test(afterList.stdout || ""),
         `${summarizeRun(deleted)} | remainingJobs=${remainingJobs.length} | afterList=${summarizeRun(afterList)}`,
       );
 

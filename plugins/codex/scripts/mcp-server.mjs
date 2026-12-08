@@ -37,12 +37,12 @@ const TOOLS = [
         kind: { type: "string", enum: RUN_KINDS, description: "Command kind to execute." },
         prompt: { type: "string", description: "Request text, plan brief, review focus, or handoff brief." },
         workspace: { type: "string", description: "Absolute workspace path (defaults to current working directory)." },
-        conversationId: { type: "string", description: "Current Antigravity conversation ID for session-scoped --resume and transfer transcript lookup." },
+        session: { type: "string", description: "Current Antigravity host session ID (from `<user_information>` `Conversation ID`) for session-scoped --resume and transfer transcript lookup." },
         level: { type: "string", enum: ["read", "write", "auto"], description: "Explicit access level override (only when user requested it; never self-escalate). Review, adversarial-review, and transfer allow read only." },
         model: { type: "string", description: "Optional Codex model slug or family alias (display names are rejected; run codex_models for slugs)." },
         effort: { type: "string", description: "Optional reasoning effort (low, medium, high, xhigh, max, ultra)." },
-        resume: { anyOf: [{ type: "boolean" }, { type: "string" }], description: "true to resume the latest tracked thread of this conversation, or a full UUID of a plugin-tracked thread." },
-        fork: { type: "string", description: "Full UUID of a plugin-tracked thread to fork into a new Codex thread." },
+        resume: { anyOf: [{ type: "boolean" }, { type: "string" }], description: "true to resume the latest tracked conversation of this session, or a full UUID of a plugin-tracked conversation." },
+        fork: { type: "string", description: "Full UUID of a plugin-tracked conversation to fork into a new Codex thread." },
         detach: { type: "boolean", description: "Run as a detached worker process outside Background Task management." },
         sync: { type: "boolean", description: "Prefer synchronous MCP codex_wait instead of Background Task waitCommand." },
         timeoutSec: { type: "integer", minimum: 20, maximum: MAX_TIMEOUT_SEC, description: `Optional job timeout in seconds (20..${MAX_TIMEOUT_SEC}). Omitted means no timeout.` },
@@ -100,7 +100,7 @@ const TOOLS = [
       properties: {
         jobId: { type: "string", description: "Explicit job ID." },
         workspace: { type: "string", description: "Optional workspace path." },
-        conversationId: { type: "string", description: "Current Antigravity conversation ID (permits exporting into its artifact directory)." },
+        session: { type: "string", description: "Current Antigravity host session ID (from `<user_information>` `Conversation ID`; permits exporting into its artifact directory)." },
         destPath: { type: "string", description: "Destination path (absolute, or relative to workspace root)." },
         overwrite: { type: "boolean", description: "Replace an existing regular file if true (default false)." },
       },
@@ -109,40 +109,40 @@ const TOOLS = [
   },
   {
     name: "codex_status",
-    description: "Inspect one job (returning its completion receipt when terminal), or list jobs filtered by state, category (thread or standalone), threadId, and scope.",
+    description: "Inspect one job (returning its completion receipt when terminal), or list jobs filtered by state, category (conversation or standalone), and either threadId (across all workspaces) or scope.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         jobId: { type: "string", description: "Specific job ID to inspect." },
         workspace: { type: "string", description: "Workspace path." },
-        wait: { type: "boolean", description: "Wait up to 9 minutes for jobId to finish (does not cancel job on abort)." },
+        wait: { type: "boolean", description: "Wait up to 9 minutes for jobId to finish (does not cancel job on abort; requires jobId)." },
         lines: { type: "integer", minimum: 1, description: "Number of matching jobs when jobId is omitted (default 10)." },
         state: { type: "string", enum: ["all", "active", "finished"], description: "Filter the list when jobId is omitted (default all)." },
-        category: { type: "string", enum: ["all", "thread", "standalone"], description: "Filter by job lifecycle category when jobId is omitted (default all)." },
-        threadId: { type: "string", description: "Filter jobs by a full 36-char thread UUID when jobId is omitted (cannot combine with category=standalone; defaults scope to all)." },
-        scope: { type: "string", enum: ["workspace", "all"], description: "List scope when jobId is omitted (default workspace, or all when threadId is given)." },
+        category: { type: "string", enum: ["all", "conversation", "standalone"], description: "Filter by job lifecycle category when jobId is omitted (default all)." },
+        threadId: { type: "string", description: "Filter jobs across all workspaces by a full 36-char Codex thread UUID when jobId is omitted (mutually exclusive with scope; compatible with category=standalone)." },
+        scope: { type: "string", enum: ["workspace", "all"], description: "List scope when both jobId and threadId are omitted (default workspace; mutually exclusive with threadId)." },
         maxWaitSec: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_SEC, description: "Optional wait limit for a specific job with wait=true (default 540 seconds)." },
       },
     },
   },
   {
     name: "codex_cancel",
-    description: "Cancel one active Codex job (or all active jobs in the workspace with all=true). Interrupts Codex cleanly via turn/interrupt.",
+    description: "Cancel one explicit active Codex job (jobId) or all active jobs in the workspace (all=true). Interrupts Codex cleanly via turn/interrupt.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        jobId: { type: "string", description: "Job ID to cancel (defaults to newest active job when all is false)." },
+        jobId: { type: "string", description: "Explicit job ID to cancel (required unless all=true; mutually exclusive with all)." },
         workspace: { type: "string", description: "Workspace path." },
-        all: { type: "boolean", description: "Cancel every active job in the workspace." },
-        force: { type: "boolean", description: "Close one explicit stalled job locally after checking its worker." },
+        all: { type: "boolean", description: "Cancel every active job in the workspace (mutually exclusive with jobId and force)." },
+        force: { type: "boolean", description: "Close one explicit stalled job locally after checking its worker (only valid with jobId)." },
       },
     },
   },
   {
     name: "codex_conversations",
-    description: "List, inspect, release, preview cleanup (action=clean), or delete (action=delete) plugin-tracked Codex threads. Both release and delete remove associated plugin jobs, logs, and unexported outputs (transfer jobs remain standalone; export first with codex_export_result if needed); release keeps the Codex thread, while action=delete deletes it in Codex after user confirmation.",
+    description: "List, inspect, release, preview cleanup (action=clean), or delete (action=delete) plugin-tracked Codex conversations. Both release and delete remove associated plugin jobs, logs, and unexported outputs (transfer jobs remain standalone; export first with codex_export_result if needed); release keeps the underlying Codex thread, while action=delete deletes it in Codex after user confirmation.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -150,11 +150,11 @@ const TOOLS = [
         action: { type: "string", enum: ["list", "show", "release", "clean", "delete"], description: "Operation (default: list)." },
         scope: { type: "string", enum: ["session", "workspace", "all"], description: "Filter scope: session|workspace|all for list (default session), workspace|all for clean without ids (default workspace)." },
         workspace: { type: "string", description: "Workspace path." },
-        conversationId: { type: "string", description: "Current Antigravity conversation ID (used for list default session scope)." },
-        session: { type: "string", description: "Specific Antigravity conversation ID to filter by (list only)." },
-        ids: { type: "array", items: { type: "string" }, description: "Full thread UUIDs for show, release, clean (explicit preview), or delete." },
+        session: { type: "string", description: "Antigravity host session ID (from `<user_information>` `Conversation ID`, or another session ID to filter by on action=list with scope=session; ignored when unused)." },
+        id: { type: "string", description: "Single full conversation UUID for action=show." },
+        ids: { type: "array", items: { type: "string" }, description: "Full conversation UUIDs for action=release, clean (explicit preview), or delete." },
         olderThan: { type: "string", description: "Minimum inactivity duration for action=clean without ids, e.g. '7d', '24h', '2w' (default '7d'; mutually exclusive with all)." },
-        all: { type: "boolean", description: "Select all tracked threads in scope regardless of age for action=clean without ids (mutually exclusive with olderThan)." },
+        all: { type: "boolean", description: "Select all tracked conversations in scope regardless of age for action=clean without ids (mutually exclusive with olderThan)." },
       },
     },
   },
@@ -167,7 +167,7 @@ const TOOLS = [
       properties: {
         action: { type: "string", enum: ["discover", "adopt", "history"], description: "Operation: discover, adopt, or history." },
         workspace: { type: "string", description: "Workspace path." },
-        conversationId: { type: "string", description: "Current Antigravity conversation ID (host binding for adopt, artifact export root for history destPath)." },
+        session: { type: "string", description: "Current Antigravity host session ID (host binding for adopt, artifact export root for history destPath; ignored when unused)." },
         scope: { type: "string", enum: ["workspace", "all"], description: "For action=discover: workspace (default) or all." },
         lines: { type: "integer", minimum: 1, maximum: 100, description: "For action=discover: max threads to return (default 20, max 100)." },
         ids: { type: "array", items: { type: "string" }, description: "For action=adopt: 1..100 full 36-char Codex thread UUIDs." },
@@ -186,7 +186,7 @@ const TOOLS = [
   },
   {
     name: "codex_jobs",
-    description: "Preview (action=clean) or delete (action=delete) terminal standalone Codex jobs (transfer handoffs and failed/cancelled jobs without a tracked thread). Active jobs and jobs belonging to tracked threads are skipped (use codex_conversations release/delete for tracked threads).",
+    description: "Preview (action=clean) or delete (action=delete) terminal standalone Codex jobs (transfer handoffs and failed/cancelled jobs without a tracked conversation). Active jobs and jobs belonging to tracked conversations are skipped (use codex_conversations release/delete for tracked conversations); action=delete removes confirmed job directories after user confirmation.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -232,7 +232,7 @@ const TOOLS = [
       additionalProperties: false,
       properties: {
         workspace: { type: "string", description: "Workspace path." },
-        conversationId: { type: "string", description: "Current Antigravity conversation ID." },
+        session: { type: "string", description: "Current Antigravity host session ID (from `<user_information>` `Conversation ID`)." },
         probe: { type: "boolean", description: "Run a zero-quota read-only command/exec probe to verify host OS sandbox execution." },
         doctor: { type: "boolean", description: "Also run `codex doctor --json`." },
       },
@@ -482,7 +482,7 @@ export class CodexMcpServer {
       const flags = startArgsToFlags(args);
       const prep = await prepareRun(
         args.kind,
-        { cwd: args.workspace || process.cwd(), conversationId: args.conversationId || null, flags, text: args.prompt || "" },
+        { cwd: args.workspace || process.cwd(), session: args.session ?? null, flags, text: args.prompt || "" },
         { controlPlane: this.controlPlane, runtimeFile: this.waitServer?.runtimeFile || null, signal, requireHostSession: true },
       );
 
@@ -571,7 +571,7 @@ export class CodexMcpServer {
         id: args.jobId || null,
         destPath: args.destPath,
         overwrite: Boolean(args.overwrite),
-        conversationId: args.conversationId || null,
+        session: args.session ?? null,
       });
       return textResult(
         `Exported job ${res.jobId} output (${res.lines} lines, ${res.bytes} bytes) to: ${res.savedTo}`,
@@ -584,7 +584,7 @@ export class CodexMcpServer {
         cwd: args.workspace || null,
         signal,
         id: args.jobId ?? null,
-        wait: Boolean(args.wait),
+        wait: args.wait,
         lines: args.lines,
         state: args.state,
         category: args.category,
@@ -598,9 +598,9 @@ export class CodexMcpServer {
     if (name === "codex_cancel") {
       const res = await cancelCommand({
         cwd: args.workspace || null,
-        force: Boolean(args.force),
+        force: args.force,
         id: args.jobId ?? null,
-        all: Boolean(args.all),
+        all: args.all,
       });
       return textResult(res.text, { cancelled: res.cancelled });
     }
@@ -612,7 +612,7 @@ export class CodexMcpServer {
         action,
         scope: args.scope,
         session: args.session ?? null,
-        conversationId: args.conversationId || null,
+        id: args.id,
         ids: args.ids,
         olderThan: args.olderThan,
         all: args.all,
@@ -620,7 +620,7 @@ export class CodexMcpServer {
       if (["delete", "release"].includes(action)) this.deletionBatches.add(batch);
       try {
         const { text, ...data } = await batch;
-        return textResult(text, ["clean", "delete", "release"].includes(action) ? data : undefined);
+        return textResult(text, data);
       } finally {
         this.deletionBatches.delete(batch);
       }
@@ -642,7 +642,7 @@ export class CodexMcpServer {
         includeToolOutput: args.includeToolOutput,
         destPath: args.destPath,
         overwrite: args.overwrite,
-        conversationId: args.conversationId || null,
+        session: args.session ?? null,
       }, { controlPlane: this.controlPlane, signal });
       if (args.action === "adopt") this.deletionBatches.add(batch);
       try {
@@ -660,7 +660,7 @@ export class CodexMcpServer {
         scope: args.scope,
         ids: args.ids,
         olderThan: args.olderThan,
-        all: Boolean(args.all),
+        all: args.all,
       }, { signal });
       if (args.action === "delete") this.deletionBatches.add(batch);
       try {
@@ -684,7 +684,7 @@ export class CodexMcpServer {
     if (name === "codex_setup") {
       const res = await setupCommand({
         cwd: args.workspace || process.cwd(),
-        conversationId: args.conversationId || null,
+        session: args.session ?? null,
         probe: Boolean(args.probe),
         doctor: Boolean(args.doctor),
       }, { controlPlane: this.controlPlane, signal });

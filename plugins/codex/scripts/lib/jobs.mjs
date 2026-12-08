@@ -604,23 +604,23 @@ export function jobBelongsToTrackedEntry(job, entry) {
 
 /**
  * Partition every job into one of two disjoint lifecycles without extra persisted state:
- *   - `thread`: active non-transfer jobs and terminal jobs belonging to a tracked thread;
- *   - `standalone`: `transfer` handoffs and terminal jobs with no tracked thread (e.g. pre-thread
+ *   - `conversation`: active non-transfer jobs and terminal jobs belonging to a tracked conversation;
+ *   - `standalone`: `transfer` handoffs and terminal jobs with no tracked conversation (e.g. pre-thread
  *     failures/cancellations, pre-adopt orphans, or unattached residuals).
  * Accepts either a tracked `conversations` map (preferred, enforces `adopted` `jobIds` ownership)
- * or a `Set` of tracked thread IDs.
+ * or a `Set` of tracked conversation UUIDs.
  */
 export function jobCategory(job, tracked = null) {
   if (!job || job.kind === "transfer") return "standalone";
-  if (isActive(job)) return "thread";
+  if (isActive(job)) return "conversation";
   const tid = normalizeThreadId(job.threadId);
   if (!tid) return "standalone";
-  if (tracked instanceof Set) return tracked.has(tid) ? "thread" : "standalone";
+  if (tracked instanceof Set) return tracked.has(tid) ? "conversation" : "standalone";
   if (tracked && typeof tracked === "object") {
     const entry = Object.hasOwn(tracked, tid) ? tracked[tid] : null;
-    return entry && jobBelongsToTrackedEntry(job, entry) ? "thread" : "standalone";
+    return entry && jobBelongsToTrackedEntry(job, entry) ? "conversation" : "standalone";
   }
-  return "thread";
+  return "conversation";
 }
 
 /**

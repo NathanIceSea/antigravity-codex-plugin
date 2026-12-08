@@ -66,7 +66,9 @@ it("uses field 22 after the final comm delimiter and validates native review and
   assert.equal(linuxStartTime("22 (has closing ) paren) " + ["S", ...Array(18).fill("0"), "121325"].join(" ")), "121325");
   assert.throws(() => validateCancelArgs({ force: true, all: true, id: "20261230-000000-0123456789abcdef" }), /cannot be combined/);
   assert.throws(() => validateCancelArgs({ force: false, all: true, id: "20261230-000000-0123456789abcdef" }), /cannot be combined/);
-  assert.throws(() => validateCancelArgs({ force: false, all: false, id: "bad-id" }), /Invalid jobId/);
+  assert.throws(() => validateCancelArgs({ id: "20261230-000000-0123456789abcdef", all: false }), /cannot be combined/);
+  assert.throws(() => validateCancelArgs({ id: "bad-id" }), /Invalid jobId/);
+  assert.throws(() => validateCancelArgs({}), /Specify a jobId or pass --all/);
   assert.throws(() => validateRunFlags("review", { "native-review": true, effort: "high" }), /structured review/);
   assert.throws(() => validateRunFlags("review", { "native-review": true }, "focus"), /structured review/);
 });
@@ -340,11 +342,11 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const oldThread = execRes.job.threadId;
     await assert.rejects(
       () => prepareRun("ask", { cwd: repo, flags: { resume: "ffffffff-ffff-4fff-8fff-ffffffffffff" }, text: "external" }),
-      /No tracked thread has id/,
+      /No tracked conversation has id/,
     );
     await assert.rejects(
       () => prepareRun("ask", { cwd: repo, flags: { fork: "ffffffff-ffff-4fff-8fff-ffffffffffff" }, text: "external" }),
-      /No tracked thread has id/,
+      /No tracked conversation has id/,
     );
     const rejected = await prepareRun("ask", { cwd: repo, flags: { resume: oldThread, effort: "xhigh" }, text: "continue" });
     const result = await executeJob(rejected.root, rejected.id);
@@ -360,7 +362,7 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const staleHereTid = "44444444-4444-4444-8444-444444444444";
     track({ id: staleHereTid, workspace: repo, kind: "ask", at: tenDaysAgo });
     const hereOnlyNudge = await run("ask", "check here-only thread nudge");
-    assert.match(hereOnlyNudge.fullText, /tracked Codex thread\(s\) in this workspace have not been used through the plugin for over a week; run `\/codex conversations clean` to review/);
+    assert.match(hereOnlyNudge.fullText, /tracked Codex conversation\(s\) in this workspace have not been used through the plugin for over a week; run `\/codex conversations clean` to review/);
     assert.doesNotMatch(hereOnlyNudge.fullText, /conversations clean --scope all/);
 
     // Resuming the sole stale thread must NOT warn about itself before its touch ledgerOp commits
@@ -398,9 +400,11 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const stStandaloneHere = await statusCommand({ cwd: repo, category: "standalone" });
     assert.ok(stStandaloneHere.data.jobs.some((j) => j.jobId === oldStandaloneHere && j.category === "standalone"));
     assert.ok(!stStandaloneHere.data.jobs.some((j) => j.jobId === oldStandaloneOther));
-    const stThreadHere = await statusCommand({ cwd: repo, category: "thread" });
-    assert.ok(stThreadHere.data.jobs.length >= 1 && stThreadHere.data.jobs.every((j) => j.category === "thread"));
-    assert.ok(!stThreadHere.data.jobs.some((j) => j.jobId === oldStandaloneHere));
+    const stConvHere = await statusCommand({ cwd: repo, category: "conversation" });
+    assert.ok(stConvHere.data.jobs.length >= 1 && stConvHere.data.jobs.every((j) => j.category === "conversation"));
+    assert.ok(!stConvHere.data.jobs.some((j) => j.jobId === oldStandaloneHere));
+    await assert.rejects(() => statusCommand({ cwd: repo, category: "thread" }), /category must be all, conversation, or standalone/);
+    await assert.rejects(() => statusCommand({ cwd: repo, wait: false }), /wait requires a jobId/);
     // Older-created job with newer updatedAt must sort ahead before slicing `lines: 1`
     const bumpedJob = reserveJobId();
     const futureIso = new Date(Date.now() + 60000).toISOString();
@@ -419,9 +423,12 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const stByThread = await statusCommand({ cwd: repoOther, threadId: oldThread });
     assert.equal(stByThread.data.scope, "all");
     assert.ok(stByThread.data.jobs.length >= 1 && stByThread.data.jobs.every((j) => j.threadId === oldThread));
-    const stByThreadLocal = await statusCommand({ cwd: repoOther, threadId: oldThread, scope: "workspace" });
-    assert.equal(stByThreadLocal.data.jobs.length, 0);
-    await assert.rejects(() => statusCommand({ cwd: repo, category: "standalone", threadId: oldThread }), /cannot be combined/);
+    // threadId is mutually exclusive with scope, and compatible with category=standalone
+    await assert.rejects(() => statusCommand({ cwd: repoOther, threadId: oldThread, scope: "workspace" }), /threadId cannot be combined with scope/);
+    await assert.rejects(() => statusCommand({ cwd: repoOther, threadId: oldThread, scope: "all" }), /threadId cannot be combined with scope/);
+    const stThreadStandalone = await statusCommand({ cwd: repo, category: "standalone", threadId: oldThread });
+    assert.equal(stThreadStandalone.data.scope, "all");
+    assert.equal(stThreadStandalone.data.jobs.length, 0);
     await assert.rejects(() => statusCommand({ cwd: repo, id: oldStandaloneHere, category: "standalone" }), /only when jobId is omitted/);
 
     // Standalone jobs clean & delete: age-before-eligibility, explicit ids, unacked ledgerOp, strict workspace scoping
@@ -473,7 +480,7 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     const jCleanExplicit = await jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere, execRes.job.id, missingId] });
     assert.equal(jCleanExplicit.scope, null);
     assert.deepEqual(jCleanExplicit.candidates.map((c) => c.jobId), [oldStandaloneHere]);
-    assert.ok(jCleanExplicit.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked thread/.test(s.reason)));
+    assert.ok(jCleanExplicit.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked conversation/.test(s.reason)));
     assert.ok(jCleanExplicit.skipped.some((s) => s.id === missingId && /not found/.test(s.reason)));
 
     // Strict workspace scoping: explicit cwd=repo MUST NOT match or delete a job belonging to repoOther
@@ -489,33 +496,60 @@ it("enforces model slug rules on saved defaults and records overload retries in 
     assert.deepEqual(new Set(jCleanAll.candidates.map((c) => c.jobId)), new Set([oldStandaloneHere, oldStandaloneOther]));
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", all: true, olderThan: "7d" }), /not both/);
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere], scope: "all" }), /Cannot combine/);
+    await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [oldStandaloneHere], all: false }), (e) => e instanceof ArgError);
+    await assert.rejects(() => jobsCommand({ cwd: repo, action: "delete", ids: [oldStandaloneHere], all: false }), (e) => e instanceof ArgError);
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [] }), (e) => e instanceof ArgError);
     await assert.rejects(() => jobsCommand({ cwd: repo, action: "clean", ids: [], scope: "all" }), (e) => e instanceof ArgError);
-    // Global delete (cwd omitted) removes standalone jobs across workspaces while skipping tracked-thread jobs
+    // Global delete (cwd omitted) removes standalone jobs across workspaces while skipping tracked-conversation jobs
     const jDel = await jobsCommand({ action: "delete", ids: [oldStandaloneHere, oldStandaloneOther, execRes.job.id, missingId] });
     assert.deepEqual(new Set(jDel.deleted), new Set([oldStandaloneHere, oldStandaloneOther]));
     assert.equal(jDel.skipped.length, 2);
-    assert.ok(jDel.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked thread/.test(s.reason)));
+    assert.ok(jDel.skipped.some((s) => s.id === execRes.job.id && /belongs to tracked conversation/.test(s.reason)));
     assert.ok(jDel.skipped.some((s) => s.id === missingId && /not found/.test(s.reason)));
     assert.equal(existsSync(jobPaths(oldStandaloneHere).dir), false);
     assert.equal(existsSync(jobPaths(oldStandaloneOther).dir), false);
     assert.equal(existsSync(jobPaths(execRes.job.id).dir), true);
 
-    // cancelCommand rejects empty string jobId instead of cancelling newest active job
+    // cancelCommand requires explicit jobId or all=true and rejects bare cancel / empty id / inapplicable flags
+    await assert.rejects(() => cancelCommand({ cwd: repo }), (e) => e instanceof ArgError && /Specify a jobId or pass --all/.test(e.message));
+    await assert.rejects(() => cancelCommand({ cwd: repo, all: false }), (e) => e instanceof ArgError && /Specify a jobId or pass --all/.test(e.message));
     await assert.rejects(() => cancelCommand({ cwd: repo, id: "" }), (e) => e instanceof ArgError && /Invalid jobId/.test(e.message));
     await assert.rejects(() => cancelCommand({ cwd: repo, id: "", all: true }), (e) => e instanceof ArgError);
+    await assert.rejects(() => cancelCommand({ cwd: repo, id: execRes.job.id, all: false }), (e) => e instanceof ArgError);
+    await assert.rejects(() => cancelCommand({ cwd: repo, all: true, force: false }), (e) => e instanceof ArgError);
 
-    // conversations clean/list validation & continuedOutside 7-day boundary
+    // conversations clean/list/show validation, presence-based all:false rejection, ambient session & continuedOutside 7-day boundary
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "clean", scope: "session" }), /workspace or all/);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "clean", all: true, olderThan: "7d" }), /not both/);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "clean", ids: [oldThread], scope: "all" }), /Cannot combine/);
+    await assert.rejects(() => conversationsCommand({ cwd: repo, action: "clean", ids: [oldThread], all: false }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "clean", ids: [] }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "clean", ids: [], scope: "all" }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", ids: [] }), (e) => e instanceof ArgError);
+    await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", id: oldThread }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", all: true }), (e) => e instanceof ArgError);
+    await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", all: false }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", olderThan: "7d" }), (e) => e instanceof ArgError);
+    await assert.rejects(() => conversationsCommand({ cwd: repo, action: "show", ids: [oldThread] }), (e) => e instanceof ArgError);
+    await assert.rejects(() => conversationsCommand({ cwd: repo, action: "show", id: oldThread, all: false }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", scope: "workspace", session: "" }), (e) => e instanceof ArgError);
     await assert.rejects(() => conversationsCommand({ cwd: repo, action: "list", session: "" }), (e) => e instanceof ArgError);
+    // Explicit scope=session when unbound hard-errors listing all sources; omitted scope falls back to workspace
+    const prevAgyConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+    const prevAgySess = process.env.AGY_CODEX_SESSION_ID;
+    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    delete process.env.AGY_CODEX_SESSION_ID;
+    try {
+      await assert.rejects(
+        () => conversationsCommand({ cwd: repo, action: "list", scope: "session" }),
+        (e) => e instanceof UserError && /ANTIGRAVITY_CONVERSATION_ID/.test(e.message) && /AGY_CODEX_SESSION_ID/.test(e.message),
+      );
+      const fallbackList = await conversationsCommand({ cwd: repo, action: "list" });
+      assert.equal(fallbackList.scope, "workspace");
+    } finally {
+      if (prevAgyConv !== undefined) process.env.ANTIGRAVITY_CONVERSATION_ID = prevAgyConv;
+      if (prevAgySess !== undefined) process.env.AGY_CODEX_SESSION_ID = prevAgySess;
+    }
 
     // Thread with old plugin lastUsedAt (>7d) but recent Codex updatedAtMs stays excluded by default 7d clean
     const outsideTid = "66666666-6666-4666-8666-666666666666";

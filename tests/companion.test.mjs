@@ -80,32 +80,58 @@ describe("CLI companion end-to-end", () => {
       const threadId = /\bthread ([0-9a-f-]{36})\b/i.exec(exact.stdout)?.[1];
       assert.ok(threadId);
       assert.notEqual(runCompanion(["result"], env, repo).status, 0);
-      assert.notEqual(runCompanion(["result", "--save-to", "docs/missing.md"], env, repo).status, 0);
+      assert.notEqual(runCompanion(["result", jobId, "--save-to", "docs/missing.md"], env, repo).status, 0);
+      assert.match(runCompanion(["result", jobId, "--save-to", "docs/missing.md"], env, repo).stderr, /Unknown option --save-to/);
+      assert.match(runCompanion(["result", jobId, "--overwrite"], env, repo).stderr, /Unknown option --overwrite/);
       const status = runCompanion(["status", jobId], env, repo);
       assert.equal(status.status, 0, status.stderr);
       assert.match(status.stdout, /finished: done/);
       assert.doesNotMatch(status.stdout, /Fake Codex reply/);
 
-      // CLI `result --save-to` matches MCP: refuses overwrite by default, succeeds with --overwrite
-      const save1 = runCompanion(["result", jobId, "--save-to", "docs/cli-out.md"], env, repo);
+      // CLI `export <jobId> <path> [--overwrite]` matches MCP: refuses overwrite by default, succeeds with --overwrite
+      const save1 = runCompanion(["export", jobId, "docs/cli-out.md"], env, repo);
       assert.equal(save1.status, 0, save1.stderr);
-      const save2 = runCompanion(["result", jobId, "--save-to", "docs/cli-out.md"], env, repo);
+      const save2 = runCompanion(["export", jobId, "docs/cli-out.md"], env, repo);
       assert.notEqual(save2.status, 0);
       assert.match(save2.stderr, /Destination already exists/);
-      const save3 = runCompanion(["result", jobId, "--save-to", "docs/cli-out.md", "--overwrite"], env, repo);
+      const save3 = runCompanion(["export", jobId, "docs/cli-out.md", "--overwrite"], env, repo);
       assert.equal(save3.status, 0, save3.stderr);
+      assert.match(runCompanion(["export", jobId], env, repo).stderr, /Usage: export <jobId> <path>/);
+      assert.match(runCompanion(["export", jobId, "a.md", "b.md"], env, repo).stderr, /Unexpected argument/);
+
+      // Dead transport flags --job / --runtime fail loudly on both run and admin commands
+      assert.match(runCompanion(["ask", "--job", jobId, "--prompt", "hi"], env, repo).stderr, /Unknown option --job/);
+      assert.match(runCompanion(["status", "--runtime", "rt.json"], env, repo).stderr, /Unknown option --runtime/);
+
+      // CLI status numeric parsing rejects scientific/float forms via parseSeconds
+      assert.match(runCompanion(["status", "--lines", "1e1"], env, repo).stderr, /--lines must be a whole number/);
+      assert.match(runCompanion(["status", jobId, "--wait", "--max-wait-sec", "1.5"], env, repo).stderr, /--max-wait-sec must be a whole number/);
+
       const badConvAction = runCompanion(["conversations", "relase", threadId], env, repo);
       assert.notEqual(badConvAction.status, 0);
       assert.match(badConvAction.stderr, /Unknown conversations action/);
       const badConvFlags = runCompanion(["conversations", "release", "--all", threadId], env, repo);
       assert.notEqual(badConvFlags.status, 0);
       assert.match(badConvFlags.stderr, /do not apply to conversations release/);
-      const cliClean = runCompanion(["conversations", "clean", "--all"], env, repo);
+      const cliShow = runCompanion(["conversations", "show", threadId, "--session", "conv-ignored"], env, repo);
+      assert.equal(cliShow.status, 0, cliShow.stderr);
+      assert.match(cliShow.stdout, new RegExp(`Conversation: ${threadId}`));
+      assert.match(cliShow.stdout, /Host session: /);
+      assert.match(runCompanion(["conversations", "show", threadId, threadId], env, repo).stderr, /exactly one full conversation UUID/);
+      // Explicit --scope session when unbound must hard-error listing all sources
+      const unboundSessionList = runCompanion(["conversations", "list", "--scope", "session"], env, repo);
+      assert.notEqual(unboundSessionList.status, 0);
+      assert.match(unboundSessionList.stderr, /ANTIGRAVITY_CONVERSATION_ID/);
+      assert.match(unboundSessionList.stderr, /AGY_CODEX_SESSION_ID/);
+      // Ambient --session is ignored on workspace scope and clean
+      const cliClean = runCompanion(["conversations", "clean", "--all", "--session", "conv-ignored"], env, repo);
       assert.equal(cliClean.status, 0, cliClean.stderr);
       assert.ok(cliClean.stdout.includes(threadId));
-      const cliStatusFiltered = runCompanion(["status", "--category", "thread", "--scope", "workspace"], env, repo);
+      const cliStatusFiltered = runCompanion(["status", "--category", "conversation", "--scope", "workspace"], env, repo);
       assert.equal(cliStatusFiltered.status, 0, cliStatusFiltered.stderr);
       assert.ok(cliStatusFiltered.stdout.includes(jobId));
+      assert.match(runCompanion(["status", "--category", "thread"], env, repo).stderr, /category must be all, conversation, or standalone/);
+      assert.match(runCompanion(["status", "--thread-id", threadId, "--scope", "workspace"], env, repo).stderr, /threadId cannot be combined with scope/);
       const removedCleanupCli = runCompanion(["cleanup"], env, repo);
       assert.notEqual(removedCleanupCli.status, 0);
       assert.match(removedCleanupCli.stderr, /Unknown command: cleanup/);
@@ -115,6 +141,9 @@ describe("CLI companion end-to-end", () => {
       const badJobsAction = runCompanion(["jobs", "purge"], env, repo);
       assert.notEqual(badJobsAction.status, 0);
       assert.match(badJobsAction.stderr, /Specify a jobs action/);
+      const bareCancelCli = runCompanion(["cancel"], env, repo);
+      assert.notEqual(bareCancelCli.status, 0);
+      assert.match(bareCancelCli.stderr, /Specify a jobId or pass --all/);
       const emptyCancelCli = runCompanion(["cancel", ""], env, repo);
       assert.notEqual(emptyCancelCli.status, 0);
       assert.match(emptyCancelCli.stderr, /Invalid jobId/);

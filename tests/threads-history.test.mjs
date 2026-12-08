@@ -407,13 +407,13 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
       recordHostSession({ conversationId: "conv-mine", artifactDirectoryPath: myArtDir, workspacePaths: [repo] });
       recordHostSession({ conversationId: "conv-other", artifactDirectoryPath: otherArtDir, workspacePaths: [repo] });
       const okArt = await threadsCommand({
-        cwd: repo, conversationId: "conv-mine", action: "history", threadId: tid, destPath: join(myArtDir, "hist.md"),
+        cwd: repo, session: "conv-mine", action: "history", threadId: tid, destPath: join(myArtDir, "hist.md"),
       });
       assert.equal(okArt.savedTo, canonicalPath(join(myArtDir, "hist.md")));
       assert.equal(existsSync(join(myArtDir, "hist.md")), true);
       await assert.rejects(
         () => threadsCommand({
-          cwd: repo, conversationId: "conv-mine", action: "history", threadId: tid, destPath: join(otherArtDir, "steal.md"),
+          cwd: repo, session: "conv-mine", action: "history", threadId: tid, destPath: join(otherArtDir, "steal.md"),
         }),
         (e) => e instanceof UserError && /Refusing to export outside/i.test(e.message),
       );
@@ -474,11 +474,20 @@ test("threads history supports info/summary/content, verbatim large outputs, pag
     assert.match(cliSave.stdout, /Exported Codex thread .* history/i);
     assert.match(readFileSync(join(repo, "exports/cli-hist.md"), "utf8"), /Review looks solid overall/);
 
-    const cliSessErr = spawnSync(process.execPath, [COMPANION, "threads", "history", tid, "--session", "conv-1"], {
+    // Ambient --session is accepted cleanly on threads history (ignored when unused, used as artifact root when exporting)
+    const cliSessOk = spawnSync(process.execPath, [COMPANION, "threads", "history", tid, "--session", "conv-1"], {
       cwd: repo, env, encoding: "utf8", windowsHide: true,
     });
-    assert.notEqual(cliSessErr.status, 0);
-    assert.match(cliSessErr.stderr, /session applies only to conversations list/i);
+    assert.equal(cliSessOk.status, 0, cliSessOk.stderr);
+    assert.match(cliSessOk.stdout, /Codex thread history:/);
+
+    const cliArtExport = spawnSync(
+      process.execPath,
+      [COMPANION, "threads", "history", tid, "--session", "conv-mine", "--save-to", join(env.AGY_APP_DATA_DIR, "brain", "conv-mine", "cli-hist.md")],
+      { cwd: repo, env, encoding: "utf8", windowsHide: true },
+    );
+    assert.equal(cliArtExport.status, 0, cliArtExport.stderr);
+    assert.equal(existsSync(join(env.AGY_APP_DATA_DIR, "brain", "conv-mine", "cli-hist.md")), true);
 
     const mcp = startMcp(repo, env);
     try {
@@ -620,19 +629,24 @@ test("result refactor: info/summary/content modes, 0-line empty output, cancelNo
       await assert.rejects(() => getJobResult({ cwd: repo, id: jMulti, mode: "content", all: true, startLine: 1 }), (e) => e instanceof ArgError);
       await assert.rejects(() => getJobResult({ cwd: repo, id: jMulti, mode: "content", all: true, maxLines: 10 }), (e) => e instanceof ArgError);
 
-      // 5. CLI `--save-to` mutual exclusion with `--mode`/`--start-line`/`--max-lines`/`--all` & `--overwrite` without `--save-to`
+      // 5. CLI `result` rejects removed `--save-to`/`--overwrite` and inapplicable `--all`; `export <jobId> <path>` handles file export
       for (const badArgs of [
-        ["result", jMulti, "--save-to", "out.md", "--mode", "summary"],
-        ["result", jMulti, "--save-to", "out.md", "--all"],
-        ["result", jMulti, "--save-to", "out.md", "--start-line", "1"],
+        ["result", jMulti, "--save-to", "out.md"],
         ["result", jMulti, "--overwrite"],
         ["result", jMulti, "--all"],
+        ["export", jMulti],
+        ["export", jMulti, "a.md", "b.md"],
       ]) {
         const res = spawnSync(process.execPath, [COMPANION, ...badArgs], {
           cwd: repo, env, encoding: "utf8", windowsHide: true,
         });
         assert.notEqual(res.status, 0, `expected CLI failure for: ${badArgs.join(" ")}`);
       }
+      const cliExp = spawnSync(process.execPath, [COMPANION, "export", jMulti, "exports/cli-res.md"], {
+        cwd: repo, env, encoding: "utf8", windowsHide: true,
+      });
+      assert.equal(cliExp.status, 0, cliExp.stderr);
+      assert.equal(readFileSync(join(repo, "exports/cli-res.md"), "utf8"), lines25);
     });
   } finally {
     cleanDir(dir);

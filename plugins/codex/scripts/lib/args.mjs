@@ -6,7 +6,7 @@ export class ArgError extends Error {}
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const JOB_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{16}$/;
-const TRANSPORT_OPTIONS = new Set(["cwd", "input", "job", "session", "runtime"]);
+const TRANSPORT_OPTIONS = new Set(["cwd", "input", "session"]);
 const FLAG_RE = /^--([a-z][a-z0-9-]*)(?:=([\s\S]*))?$/;
 
 export const LEVEL_FLAGS = ["read", "write", "auto"];
@@ -43,12 +43,13 @@ export const SPECS = {
   // transfer never resumes or forks an earlier Codex thread.
   transfer: { bool: ["read", "detach", "sync"], value: ["model", "effort", "timeout", "web-search", "source"], optional: [], levels: ["read"] },
   status: { bool: ["wait"], value: ["lines", "state", "category", "thread-id", "scope", "max-wait-sec"], positionals: 1 },
-  result: { bool: ["all", "overwrite"], value: ["mode", "start-line", "max-lines", "save-to"], positionals: 1 },
+  result: { bool: ["all"], value: ["mode", "start-line", "max-lines"], positionals: 1 },
+  export: { bool: ["overwrite"], value: [], positionals: 2 },
   cancel: { bool: ["all", "force"], value: [], positionals: 1 },
   models: { bool: ["refresh"], value: [], positionals: 0 },
   model: { bool: [], value: ["effort"], positionals: Infinity },
   setup: { bool: ["probe", "doctor"], value: [], positionals: 0 },
-  conversations: { bool: ["all"], value: ["scope", "session", "older-than"], positionals: Infinity },
+  conversations: { bool: ["all"], value: ["scope", "older-than"], positionals: Infinity },
   threads: { bool: ["all", "force", "include-tool-output", "overwrite"], value: ["scope", "lines", "mode", "start-turn", "max-turns", "save-to"], positionals: Infinity },
   jobs: { bool: ["all"], value: ["scope", "older-than"], positionals: Infinity },
   "new-input": { bool: [], value: [], positionals: 0 },
@@ -163,7 +164,7 @@ export function validateFlagCombinations(flags, spec) {
   if (flags["web-search"] && !["live", "cached", "disabled"].includes(String(flags["web-search"]).toLowerCase())) {
     throw new ArgError(`Unknown --web-search mode "${flags["web-search"]}". Use live, cached, or disabled.`);
   }
-  if (flags.overwrite && !flags["save-to"]) {
+  if (flags.overwrite && spec?.value?.includes("save-to") && !flags["save-to"]) {
     throw new ArgError("--overwrite requires --save-to <path>.");
   }
 }
@@ -217,14 +218,26 @@ export function validateRunFlags(kind, flags = {}, text = "") {
 }
 
 export function validateCancelArgs({ id, all, force }) {
-  if (all && id != null) {
+  const hasId = id !== undefined && id !== null;
+  const hasAll = all !== undefined;
+  const hasForce = force !== undefined;
+  if (hasAll && typeof all !== "boolean") {
+    throw new ArgError("all must be a boolean.");
+  }
+  if (hasForce && typeof force !== "boolean") {
+    throw new ArgError("force must be a boolean.");
+  }
+  if (hasId && hasAll) {
     throw new ArgError("--all cannot be combined with a job ID.");
   }
-  if (id != null && !isJobId(String(id))) {
+  if (hasId && !isJobId(String(id))) {
     throw new ArgError("Invalid jobId.");
   }
-  if (force && (all || !isJobId(id))) {
+  if (hasForce && (!hasId || hasAll)) {
     throw new ArgError("--force requires one explicit job ID and cannot be combined with --all.");
+  }
+  if (!hasId && all !== true) {
+    throw new ArgError("Specify a jobId or pass --all.");
   }
 }
 

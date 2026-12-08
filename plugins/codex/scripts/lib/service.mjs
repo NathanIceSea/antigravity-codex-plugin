@@ -41,7 +41,9 @@ import {
 import { ROLES, composeFollowUp, composePrompt, threadTitle } from "./prompts.mjs";
 import { formatElapsed, renderFooter, renderModelLabel, renderReview, renderWaitReceipt, structuredFrom } from "./render.mjs";
 import { makePathMatcher, patternsText } from "./sensitive.mjs";
-import { copyTranscript, pickTranscript, readHostSession, resolveHostSession } from "./transcript.mjs";
+import {
+  SESSION_SOURCES_HINT, copyTranscript, isValidSessionId, pickTranscript, readHostSession, resolveHostSession,
+} from "./transcript.mjs";
 import { loadBootId } from "./process-identity.mjs";
 import { changeSummary, diffSnapshots, isSecretEntry, snapshot, snapshotHead } from "./workspace.mjs";
 
@@ -80,6 +82,18 @@ export function requireCodex() {
 
 export function resolveWorkspaceRoot(cwd, opts) {
   try { return workspaceRoot(cwd || process.cwd(), opts); } catch (e) { throw new UserError(e.message); }
+}
+
+function normalizeSessionArg(session) {
+  if (session === undefined || session === null) return null;
+  if (typeof session !== "string" || !session.trim()) {
+    throw new ArgError("session cannot be empty.");
+  }
+  const clean = session.trim();
+  if (!isValidSessionId(clean)) {
+    throw new ArgError("Invalid session ID.");
+  }
+  return clean;
 }
 
 function timeoutFor(timeoutVal) {
@@ -152,9 +166,9 @@ function resolveTargetThread(root, { resume = null, fork = null, hostSession = n
     exclude: (j) => j.kind === "transfer",
   });
   if (!job && hostSession) {
-    throw new UserError("This Antigravity conversation has no earlier Codex thread to resume. Run without --resume, or find a thread from another conversation with `/codex conversations --scope workspace` and pass `--resume <id>`.");
+    throw new UserError("This Antigravity session has no earlier Codex conversation to resume. Run without --resume, or find a conversation from another session with `/codex conversations --scope workspace` and pass `--resume <id>`.");
   }
-  if (!job) throw new UserError("There is no earlier Codex thread in this workspace to resume. Run without --resume.");
+  if (!job) throw new UserError("There is no earlier Codex conversation in this workspace to resume. Run without --resume.");
   return { threadId: normalizeThreadId(job.threadId), forkFromThreadId: null, previous: job };
 }
 
@@ -200,12 +214,13 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
   const ownCp = !controlPlane;
 
   const cwd = opts.cwd || process.cwd();
-  const hostSession = resolveHostSession(opts.conversationId || null).id;
+  const explicitSession = normalizeSessionArg(opts.session);
+  const hostSession = resolveHostSession(explicitSession).id;
   const notes = [];
 
   try {
     if (requireHostSession && flags.resume === true && !hostSession) {
-      throw new UserError("Bare --resume requires an Antigravity conversation; specify a thread ID.");
+      throw new UserError("Bare --resume requires an Antigravity session. " + SESSION_SOURCES_HINT + " Or pass an explicit conversation UUID to resume.");
     }
     await loadBootId();
     throwIfAborted(signal);
@@ -338,7 +353,7 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
       } else if (kind === "transfer") {
         if (!hasText) throw new UserError("transfer needs a handoff brief.");
         let pick;
-        try { pick = pickTranscript({ source: flags.source || null, conversationId: hostSession }); } catch (e) { throw new UserError(e.message); }
+        try { pick = pickTranscript({ source: flags.source || null, session: hostSession }); } catch (e) { throw new UserError(e.message); }
         material = [{ title: "Handoff brief", body: text }];
         if (pick.path) {
           ensureReserved();
@@ -432,10 +447,10 @@ export async function prepareRun(kind, opts = {}, { controlPlane = null, runtime
           throwIfAborted(signal);
           const selected = resolveTargetThread(root, { ...targetArgs, snapshot: data });
           const target = selected.threadId || selected.forkFromThreadId;
-          if (target !== (threadId || forkFromThreadId)) throw new UserError("The latest thread changed; retry with the thread ID.");
+          if (target !== (threadId || forkFromThreadId)) throw new UserError("The latest conversation changed; retry with the conversation ID.");
           const occupied = collectOccupiedThreadsReadOnly().get(target);
           if (occupied && threadId) throw new UserError(occupancyMessage(occupied));
-          if (!Object.hasOwn(data.conversations, target)) throw new UserError(`No tracked thread has id ${target}.`);
+          if (!Object.hasOwn(data.conversations, target)) throw new UserError(`No tracked conversation has id ${target}.`);
           createQueued();
         });
       } else {
@@ -638,11 +653,11 @@ export async function executeJob(root, id, { onProgress = null, externalStop = n
         }
       }
       if (hereThreads > 0 && otherThreads > 0) {
-        notes.push(`${hereThreads + otherThreads} tracked Codex thread(s) (${hereThreads} in this workspace, ${otherThreads} in other workspaces) have not been used through the plugin for over a week; run \`/codex conversations clean\` (or add \`--scope all\`) to review and remove them`);
+        notes.push(`${hereThreads + otherThreads} tracked Codex conversation(s) (${hereThreads} in this workspace, ${otherThreads} in other workspaces) have not been used through the plugin for over a week; run \`/codex conversations clean\` (or add \`--scope all\`) to review and remove them`);
       } else if (hereThreads > 0) {
-        notes.push(`${hereThreads} tracked Codex thread(s) in this workspace have not been used through the plugin for over a week; run \`/codex conversations clean\` to review and remove them`);
+        notes.push(`${hereThreads} tracked Codex conversation(s) in this workspace have not been used through the plugin for over a week; run \`/codex conversations clean\` to review and remove them`);
       } else if (otherThreads > 0) {
-        notes.push(`${otherThreads} tracked Codex thread(s) in other workspaces have not been used through the plugin for over a week; run \`/codex conversations clean --scope all\` to review and remove them`);
+        notes.push(`${otherThreads} tracked Codex conversation(s) in other workspaces have not been used through the plugin for over a week; run \`/codex conversations clean --scope all\` to review and remove them`);
       }
 
       let hereStandalone = 0;
@@ -1110,7 +1125,7 @@ function ensureAllowedRootReal(rootSpec) {
 function writeExportFile({
   root,
   cwd = null,
-  conversationId = null,
+  session = null,
   fallbackHostSession = null,
   destPath,
   overwrite = false,
@@ -1126,7 +1141,7 @@ function writeExportFile({
       allowedRoots.push({ raw: rawCwd, real: canonicalPath(root) });
     }
   }
-  const hostId = resolveHostSession(conversationId).id || fallbackHostSession;
+  const hostId = resolveHostSession(session).id || fallbackHostSession;
   const hostRec = hostId ? readHostSession(hostId) : null;
   if (hostRec?.artifactDirectoryPath) {
     allowedRoots.push({
@@ -1248,7 +1263,8 @@ function writeExportFile({
  * a workspace file or the conversation's artifact directory without loading the body
  * into the main agent's LLM context.
  */
-export function exportJobResult({ cwd = null, id = null, destPath, overwrite = false, conversationId = null } = {}) {
+export function exportJobResult({ cwd = null, id = null, destPath, overwrite = false, session = null } = {}) {
+  const normalizedSession = normalizeSessionArg(session);
   if (typeof destPath !== "string" || !destPath.trim()) throw new UserError("destPath is required.");
   if (/\0/.test(destPath)) throw new UserError("destPath contains an invalid NUL byte.");
   requireResultJobId(id);
@@ -1262,7 +1278,7 @@ export function exportJobResult({ cwd = null, id = null, destPath, overwrite = f
   const written = writeExportFile({
     root,
     cwd,
-    conversationId,
+    session: normalizedSession,
     fallbackHostSession: job.hostSession,
     destPath,
     overwrite: Boolean(overwrite),
@@ -1283,31 +1299,34 @@ export function throwIfAborted(signal) {
 }
 
 export async function statusCommand({
-  cwd = null, id = null, wait = false, lines, state, category, threadId, scope, maxWaitSec, signal = null,
+  cwd = null, id = null, wait, lines, state, category, threadId, scope, maxWaitSec, signal = null,
 } = {}) {
   throwIfAborted(signal);
+  const hasWait = wait !== undefined;
+  if (hasWait && typeof wait !== "boolean") throw new ArgError("wait must be a boolean.");
   if (id != null && (typeof id !== "string" || !JOB_ID_RE.test(id))) throw new ArgError("Invalid jobId.");
   if (id != null && (lines !== undefined || state !== undefined || category !== undefined || threadId !== undefined || scope !== undefined)) {
     throw new ArgError("state, category, threadId, scope, and lines apply only when jobId is omitted.");
   }
-  if (id == null && wait) throw new ArgError("wait requires a jobId.");
-  if (maxWaitSec !== undefined && (!wait || id == null || !Number.isSafeInteger(maxWaitSec) || maxWaitSec < 1 || maxWaitSec > MAX_TIMEOUT_SEC)) {
+  if (id == null && hasWait) throw new ArgError("wait requires a jobId.");
+  if (maxWaitSec !== undefined && (wait !== true || id == null || !Number.isSafeInteger(maxWaitSec) || maxWaitSec < 1 || maxWaitSec > MAX_TIMEOUT_SEC)) {
     throw new ArgError("maxWaitSec requires wait and a jobId, and must be between 1 and " + MAX_TIMEOUT_SEC + ".");
   }
   if (state !== undefined && !["all", "active", "finished"].includes(state)) throw new ArgError("state must be all, active, or finished.");
-  if (category !== undefined && !["all", "thread", "standalone"].includes(category)) {
-    throw new ArgError("category must be all, thread, or standalone.");
+  if (category !== undefined && !["all", "conversation", "standalone"].includes(category)) {
+    throw new ArgError("category must be all, conversation, or standalone.");
   }
   if (scope !== undefined && !["workspace", "all"].includes(scope)) throw new ArgError("scope must be workspace or all.");
   if (threadId !== undefined) {
     if (!isThreadId(threadId)) throw new ArgError("threadId must be a full thread UUID.");
-    if (category === "standalone") throw new ArgError("threadId cannot be combined with category=standalone.");
+    if (scope !== undefined) throw new ArgError("threadId cannot be combined with scope.");
   }
   if (lines !== undefined && (!Number.isSafeInteger(lines) || lines < 1)) throw new ArgError("lines must be a positive integer.");
   if (id != null) {
     const record = resolveJobRecord(cwd, id);
     let job = await reconcileJobAsync(record.job);
-    if (wait) {
+    const shouldWait = wait === true;
+    if (shouldWait) {
       const deadline = performance.now() + (maxWaitSec ?? STATUS_WAIT_SEC) * 1000;
       while (isActive(job) && performance.now() < deadline) {
         await sleep(Math.max(1, Math.min(1000, deadline - performance.now())), undefined, signal ? { signal } : undefined);
@@ -1332,18 +1351,18 @@ export async function statusCommand({
       note = " (cancelling)";
     }
     const latest = lastLogLine(id);
-    const data = { ...buildJobReceiptData(record.root, job, { waitTimedOut: Boolean(wait) }),
+    const data = { ...buildJobReceiptData(record.root, job, { waitTimedOut: shouldWait }),
       preview: job.preview || "", latest };
     const out = [[job.id, job.kind, job.level, job.status + note, data.elapsed].join("  ")];
     if (data.preview) out.push("request: " + data.preview);
     out.push(data.model);
     if (job.threadId) out.push("thread: " + job.threadId);
-    out.push("latest: " + latest + (wait ? " (still active after waiting)" : ""));
+    out.push("latest: " + latest + (shouldWait ? " (still active after waiting)" : ""));
     return { job, text: out.join("\n"), data };
   }
 
   const normalizedThread = threadId ? threadId.toLowerCase() : null;
-  const effectiveScope = scope ?? (normalizedThread ? "all" : "workspace");
+  const effectiveScope = normalizedThread ? "all" : (scope ?? "workspace");
   const effectiveState = state ?? "all";
   const effectiveCategory = category ?? "all";
   const ws = effectiveScope === "all"
@@ -1397,22 +1416,23 @@ export async function statusCommand({
   return { jobs, data, text: rows.length ? rows.join("\n") : emptyText };
 }
 
-export async function cancelCommand({ cwd = null, id = null, all = false, force = false } = {}) {
+export async function cancelCommand({ cwd = null, id = null, all, force } = {}) {
   validateCancelArgs({ id, all, force });
-  if (all) {
+  if (all === true) {
     const root = resolveWorkspaceRoot(cwd || process.cwd());
     const active = (await Promise.all(listJobs(root).map((job) => reconcileJobAsync(job)))).filter(isActive);
     const cancelled = [];
     for (const job of active) if (requestCancel(job.id)) cancelled.push(job.id);
     return { cancelled, text: "Cancel requested for " + cancelled.length + " job(s)." };
   }
-  const record = resolveJobRecord(cwd, id, { activeOnly: !id });
+  const forceClose = force === true;
+  const record = resolveJobRecord(cwd, id);
   const job = await reconcileJobAsync(record.job);
-  if (force && job?.status !== "stalled") throw new UserError("Force requires a stalled job whose heartbeat has not recovered.");
+  if (forceClose && job?.status !== "stalled") throw new UserError("Force requires a stalled job whose heartbeat has not recovered.");
   if (!isActive(job)) return { cancelled: [], text: "Job " + record.job.id + " is already " + (job?.status || "gone") + "." };
-  const result = requestCancel(job.id, { force });
+  const result = requestCancel(job.id, { force: forceClose });
   if (!result) return { cancelled: [], text: "Job " + job.id + " has already ended." };
-  return { cancelled: [job.id], text: force
+  return { cancelled: [job.id], text: forceClose
     ? "Force-closed job " + job.id + " locally; Codex process cleanup unconfirmed."
     : result.status === "cancelled" ? "Cancelled job " + job.id + "." : "Cancel requested for job " + job.id + "." };
 }
@@ -2015,7 +2035,7 @@ function deletionPreview(entries, codexList, { select = () => true, signal }) {
   }
   throwIfAborted(signal);
   const sourceCoverageComplete = Boolean(codexList.sourceCoverageComplete);
-  const text = ["Preview: " + candidates.length + " Codex thread(s) selected for review.", ...rows];
+  const text = ["Preview: " + candidates.length + " tracked Codex conversation(s) selected for review.", ...rows];
   if (!sourceCoverageComplete) text.push("Codex source coverage is incomplete. Deletion is blocked until coverage is complete.");
   text.push("Codex also deletes spawned subagent descendants, and deletion removes associated plugin jobs and unexported outputs. Review the full UUIDs before deletion.");
   return { candidates, skipped, sourceCoverageComplete, text: text.join("\n") };
@@ -2378,7 +2398,7 @@ async function adoptThreadBatch(exe, cp, ids, { root, hostSession = null, force 
     if (failed.length) headerParts.push(`Failed: ${failed.length}.`);
     const lines = [headerParts.join(" ")];
     if (adopted.length) {
-      lines.push(`Workspace: ${root} | Host conversation: ${hostSession || "(unbound)"}`);
+      lines.push(`Workspace: ${root} | Host session: ${hostSession || "(unbound)"}`);
     }
     for (const entry of adopted) {
       const tag = force ? " [bound via --force]" : "";
@@ -2417,7 +2437,7 @@ async function readThreadHistoryAction(
     threadId,
     root,
     cwd,
-    conversationId = null,
+    session = null,
     mode = "summary",
     startTurn = null,
     maxTurns = HISTORY_DEFAULT_MAX_TURNS,
@@ -2465,12 +2485,12 @@ async function readThreadHistoryAction(
   });
 
   if (destPath) {
-    // Allowed export roots come strictly from caller workspace + current conversationId artifact dir
+    // Allowed export roots come strictly from caller workspace + current session artifact dir
     // (never remote thread.cwd or another session's binding).
     const written = writeExportFile({
       root,
       cwd,
-      conversationId,
+      session,
       fallbackHostSession: null,
       destPath,
       overwrite,
@@ -2522,7 +2542,6 @@ export async function threadsCommand(
     destPath,
     overwrite,
     session = null,
-    conversationId = null,
   } = {},
   { controlPlane = null, signal = null } = {},
 ) {
@@ -2530,9 +2549,7 @@ export async function threadsCommand(
   if (!["discover", "adopt", "history"].includes(action)) {
     throw new ArgError(`Specify a threads action: discover, adopt, or history.`);
   }
-  if (session != null) {
-    throw new ArgError("session applies only to conversations list.");
-  }
+  const normalizedSession = normalizeSessionArg(session);
 
   const hasScope = scope !== undefined;
   const hasLines = lines !== undefined;
@@ -2630,7 +2647,7 @@ export async function threadsCommand(
       await reconcileAllActiveJobs(signal, true);
       return await adoptThreadBatch(exe, cp, targets, {
         root,
-        hostSession: resolveHostSession(conversationId).id,
+        hostSession: resolveHostSession(normalizedSession).id,
         force: force === true,
         signal,
       });
@@ -2651,7 +2668,7 @@ export async function threadsCommand(
       threadId: threadId.toLowerCase(),
       root,
       cwd,
-      conversationId,
+      session: normalizedSession,
       mode: effectiveMode,
       startTurn: hasStartTurn ? startTurn : null,
       maxTurns: effectiveMaxTurns,
@@ -2668,16 +2685,18 @@ export async function threadsCommand(
 }
 
 export async function conversationsCommand(
-  { cwd = process.cwd(), action = "list", scope, session = null, conversationId = null, ids, olderThan, all } = {},
+  { cwd = process.cwd(), action = "list", scope, session = null, id, ids, olderThan, all } = {},
   { controlPlane = null, signal = null } = {},
 ) {
   throwIfAborted(signal);
   if (!["list", "show", "release", "clean", "delete"].includes(action)) {
     throw new ArgError(`Unknown conversations action "${action}". Use list, show, release, clean, or delete.`);
   }
+  const normalizedSession = normalizeSessionArg(session);
+  const idProvided = id !== undefined && id !== null;
   const idsProvided = ids !== undefined && ids !== null;
   if (idsProvided && !Array.isArray(ids)) {
-    throw new ArgError("ids must be an array of full thread UUIDs.");
+    throw new ArgError("ids must be an array of full conversation UUIDs.");
   }
   const idList = idsProvided ? ids : [];
   const hasIds = idList.length > 0;
@@ -2691,28 +2710,31 @@ export async function conversationsCommand(
   let maxAgeMs = null;
 
   if (action === "list") {
-    if (idsProvided) throw new ArgError("ids apply only to show, release, clean, or delete.");
-    if (selectAll || hasAgeOpt) throw new ArgError("olderThan and all apply only to conversations clean.");
+    if (idProvided) throw new ArgError("id applies only to conversations show.");
+    if (idsProvided) throw new ArgError("ids apply only to release, clean, or delete.");
+    if (hasAllOpt || hasAgeOpt) throw new ArgError("olderThan and all apply only to conversations clean.");
     if (scope !== undefined && !["session", "workspace", "all"].includes(scope)) {
       throw new ArgError("scope must be session, workspace, or all.");
     }
-    if (session != null && scope !== undefined && scope !== "session") {
-      throw new ArgError("session can only be used with scope=session.");
+  } else if (action === "show") {
+    if (idsProvided) throw new ArgError("conversations show uses id, not ids.");
+    if (scope !== undefined || hasAllOpt || hasAgeOpt) {
+      throw new ArgError("scope, olderThan, and all do not apply to conversations show.");
     }
-    if (session != null && !String(session).trim()) {
-      throw new ArgError("session cannot be empty.");
+    if (!idProvided || typeof id !== "string" || !isThreadId(id)) {
+      throw new ArgError("Provide one full conversation UUID with id.");
     }
   } else if (action === "clean") {
-    if (session != null) throw new ArgError("session applies only to conversations list.");
+    if (idProvided) throw new ArgError("id applies only to conversations show.");
     if (scope !== undefined && !["workspace", "all"].includes(scope)) {
       throw new ArgError("conversations clean scope must be workspace or all.");
     }
     if (idsProvided) {
-      if (scope !== undefined || selectAll || hasAgeOpt) {
-        throw new ArgError("Cannot combine explicit thread UUIDs with scope, olderThan, or all.");
+      if (scope !== undefined || hasAllOpt || hasAgeOpt) {
+        throw new ArgError("Cannot combine explicit conversation UUIDs with scope, olderThan, or all.");
       }
-      if (!hasIds || !idList.every(isThreadId)) throw new ArgError("Provide one or more full thread UUIDs.");
-      targets = [...new Set(idList.map((id) => id.toLowerCase()))];
+      if (!hasIds || !idList.every(isThreadId)) throw new ArgError("Provide one or more full conversation UUIDs.");
+      targets = [...new Set(idList.map((entryId) => entryId.toLowerCase()))];
     } else {
       if (selectAll && hasAgeOpt) throw new ArgError("Choose either --all or --older-than, not both.");
       const effectiveOlderThan = olderThan ?? "7d";
@@ -2720,21 +2742,22 @@ export async function conversationsCommand(
       if (!selectAll && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + effectiveOlderThan);
     }
   } else {
-    if (scope !== undefined || session != null || selectAll || hasAgeOpt) {
-      throw new ArgError("scope, session, olderThan, and all do not apply to conversations " + action + ".");
+    if (idProvided) throw new ArgError("id applies only to conversations show.");
+    if (scope !== undefined || hasAllOpt || hasAgeOpt) {
+      throw new ArgError("scope, olderThan, and all do not apply to conversations " + action + ".");
     }
-    if (action === "release" || action === "delete") {
-      if (!hasIds || !idList.every(isThreadId)) {
-        throw new ArgError("Provide one or more full thread UUIDs.");
-      }
-      targets = [...new Set(idList.map((id) => id.toLowerCase()))];
+    if (!hasIds || !idList.every(isThreadId)) {
+      throw new ArgError("Provide one or more full conversation UUIDs.");
     }
+    targets = [...new Set(idList.map((entryId) => entryId.toLowerCase()))];
   }
 
   const exe = findCodex();
   const root = resolveWorkspaceRoot(cwd);
-  const resolvedHostSession = resolveHostSession(conversationId).id;
-  const activeHostSession = session || resolvedHostSession;
+  const activeHostSession = resolveHostSession(normalizedSession).id;
+  if (action === "list" && scope === "session" && !activeHostSession) {
+    throw new UserError("No Antigravity session is bound for scope=session. " + SESSION_SOURCES_HINT + " Or use scope=workspace or scope=all.");
+  }
   const cp = controlPlane || new ControlPlane({ idleMs: 0 });
   const ownCp = !controlPlane;
 
@@ -2746,15 +2769,14 @@ export async function conversationsCommand(
     const readSnapshot = isWriteAction ? null : ledger.readSnapshotWithPending().data;
 
     if (action === "show") {
-      if (idList.length !== 1) throw new UserError("Specify exactly one full thread UUID to inspect.");
-      const { ids: matched, errors } = ledger.resolveIds(idList, { snapshot: readSnapshot });
+      const { ids: matched, errors } = ledger.resolveIds([id], { snapshot: readSnapshot });
       if (errors.length) throw new UserError(errors[0]);
       const entry = ledger.get(matched[0], { snapshot: readSnapshot });
       const outLines = [
-        `Thread: ${entry.id}`,
+        `Conversation: ${entry.id}`,
         `Kind: ${entry.kind}${entry.forkedFrom ? ` (forked from ${entry.forkedFrom})` : ""}`,
         `Workspace: ${entry.workspace}`,
-        `Host conversation: ${entry.hostSession || "(unbound)"}`,
+        `Host session: ${entry.hostSession || "(unbound)"}`,
         `Created: ${entry.createdAt}`,
         `Last used by plugin: ${entry.lastUsedAt}`,
         `Jobs: ${entry.jobIds.join(", ") || "(none)"}`,
@@ -2813,15 +2835,15 @@ export async function conversationsCommand(
 
     if (!annotated.length) {
       const hint = displayScope === "session" ? " Try `--scope workspace` or `--scope all` to widen the view." : "";
-      return { entries: [], text: `No tracked Codex threads in this ${displayScope}.${hint}` };
+      return { scope: displayScope, entries: [], text: `No tracked Codex conversations in this ${displayScope}.${hint}` };
     }
     const occupied = collectOccupiedThreadsReadOnly(false);
-    const outLines = ["Tracked Codex threads (" + displayScope + ", " + annotated.length + "):",
+    const outLines = ["Tracked Codex conversations (" + displayScope + ", " + annotated.length + "):",
       ...annotated.map((entry) => threadRow(entry, occupied))];
     if (!codexList || !codexList.ok || !codexList.complete) {
       outLines.push("", `Note: live Codex thread list was unavailable (${codexList?.detail || (!exe ? "Codex CLI not found" : "incomplete")}); showing plugin ledger timestamps.`);
     }
-    return { entries: annotated, text: outLines.join("\n") };
+    return { scope: displayScope, entries: annotated, text: outLines.join("\n") };
   } finally {
     if (ownCp) await cp.close();
   }
@@ -2858,7 +2880,7 @@ function standaloneJobEligibility(job, trackedMap) {
   const tid = normalizeThreadId(job.threadId);
   const entry = tid && Object.hasOwn(trackedMap, tid) ? trackedMap[tid] : null;
   if (entry && jobBelongsToTrackedEntry(job, entry)) {
-    return { ok: false, reason: "belongs to tracked thread " + tid + "; use conversations release or delete instead" };
+    return { ok: false, reason: "belongs to tracked conversation " + tid + "; use conversations release or delete instead" };
   }
   if (!jobLedgerAcknowledged(job)) {
     return { ok: false, reason: "job ledger operation is not yet acknowledged" };
@@ -2879,7 +2901,7 @@ function standaloneJobRow(job, { showWorkspace = false, hasTranscript = false } 
 }
 
 export async function jobsCommand(
-  { cwd = null, action, scope, ids, olderThan, all = false } = {},
+  { cwd = null, action, scope, ids, olderThan, all } = {},
   { signal = null } = {},
 ) {
   throwIfAborted(signal);
@@ -2893,11 +2915,16 @@ export async function jobsCommand(
   const idList = idsProvided ? ids : [];
   const hasIds = idList.length > 0;
   const hasAgeOpt = olderThan !== undefined && olderThan !== null;
+  const hasAllOpt = all !== undefined && all !== null;
+  if (hasAllOpt && typeof all !== "boolean") {
+    throw new ArgError("all must be a boolean.");
+  }
+  const selectAll = all === true;
   let targets = null;
   let maxAgeMs = null;
 
   if (action === "delete") {
-    if (scope !== undefined || all || hasAgeOpt) {
+    if (scope !== undefined || hasAllOpt || hasAgeOpt) {
       throw new ArgError("scope, olderThan, and all apply only to jobs clean without job IDs.");
     }
     if (!hasIds || !idList.every((id) => typeof id === "string" && JOB_ID_RE.test(id))) {
@@ -2909,7 +2936,7 @@ export async function jobsCommand(
       throw new ArgError("scope must be workspace or all.");
     }
     if (idsProvided) {
-      if (scope !== undefined || all || hasAgeOpt) {
+      if (scope !== undefined || hasAllOpt || hasAgeOpt) {
         throw new ArgError("Cannot combine explicit job IDs with scope, olderThan, or all.");
       }
       if (!hasIds || !idList.every((id) => typeof id === "string" && JOB_ID_RE.test(id))) {
@@ -2917,10 +2944,10 @@ export async function jobsCommand(
       }
       targets = [...new Set(idList)];
     } else {
-      if (all && hasAgeOpt) throw new ArgError("Choose either --all or --older-than, not both.");
+      if (selectAll && hasAgeOpt) throw new ArgError("Choose either --all or --older-than, not both.");
       const effectiveOlderThan = olderThan ?? "7d";
-      maxAgeMs = all ? 0 : parseDuration(effectiveOlderThan);
-      if (!all && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + effectiveOlderThan);
+      maxAgeMs = selectAll ? 0 : parseDuration(effectiveOlderThan);
+      if (!selectAll && maxAgeMs == null) throw new UserError("Invalid --older-than duration: " + effectiveOlderThan);
     }
   }
 
@@ -2981,7 +3008,7 @@ export async function jobsCommand(
         throwIfAborted(signal);
         if (jobCategory(job, trackedMap) !== "standalone") continue;
         const updatedMs = jobUpdatedMs(job);
-        if (!all && (updatedMs == null || nowMs - updatedMs < maxAgeMs)) continue;
+        if (!selectAll && (updatedMs == null || nowMs - updatedMs < maxAgeMs)) continue;
         const elig = standaloneJobEligibility(job, trackedMap);
         if (!elig.ok) {
           const hasTranscript = existsSync(jobPaths(job.id).transcriptDir);
@@ -3053,10 +3080,11 @@ export async function jobsCommand(
 }
 
 export async function setupCommand(
-  { cwd = process.cwd(), probe = false, doctor = false, conversationId = null } = {},
+  { cwd = process.cwd(), probe = false, doctor = false, session = null } = {},
   { controlPlane = null, signal = null } = {},
 ) {
   throwIfAborted(signal);
+  const normalizedSession = normalizeSessionArg(session);
   const lines = ["agy-codex - health check"];
   lines.push(`- Node.js: ${process.version}`);
   const exe = findCodex();
@@ -3132,7 +3160,7 @@ export async function setupCommand(
       lines.push("  Fix: enable Codex's OS sandbox on this machine (required by all levels) and re-check with `/codex setup --probe`.");
     }
 
-    const host = resolveHostSession(conversationId);
+    const host = resolveHostSession(normalizedSession);
     const hostRec = host.id ? readHostSession(host.id) : null;
     lines.push(`- Host session: ${host.id ? `${host.id} (${host.source}${hostRec?.transcriptPath ? ", transcript recorded" : ""})` : "not bound (SessionStart hook not detected)"}`);
     lines.push(`- Plugin data dir: ${dataDir()}`);

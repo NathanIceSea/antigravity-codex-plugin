@@ -102,14 +102,14 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 |---|---|---|
 | `/codex ask` | 针对代码或设计一问一答 | 只读（`read`） |
 | `/codex plan` | 盲写问题简报让 Codex 出独立方案，再与主模型方案并排对比 | 只读（`read`） |
-| `/codex research` | 联网调研并附来源（默认显式传 `--web-search live`） | 只读（`read`） |
+| `/codex research` | 联网调研并附来源（Antigravity Skill 显式传 `--web-search live`；独立 CLI 默认沿用 `read` 的 `cached`，需联网时显式传 `--web-search live`） | 只读（`read`） |
 | `/codex review` | 结构化审查未提交改动、`--base <ref>` 或 `--commit <sha>` | 只读，不能提升 |
 | `/codex adversarial-review` | 质疑设计、假设与具体失败场景（范围同 `review`） | 只读，不能提升 |
 | `/codex rescue` | 委托 Codex 在工作区内局部改码并验证 | 写入（`write`） |
 | `/codex transfer` | 将当前任务与会话记录副本交接给 `codex resume <id>` | 首轮只读，不能提升 |
 | `/codex status` `/codex result` `/codex export` `/codex cancel` | 查询/筛选任务、按需读入上下文、导出到文件或取消任务 | - |
 | `/codex jobs` | 预览（`clean`）或删除（`delete`）终态独立任务（`transfer` 交接与未建线程的失败/取消任务） | - |
-| `/codex conversations` | 查看、释放、预览清理（`clean`）或删除插件受管线程 | - |
+| `/codex conversations` | 查看、释放、预览清理（`clean`）或删除插件纳管对话 | - |
 | `/codex threads` | 直接操作 Codex 线程：发现未纳管非归档线程（`discover`）、纳管（`adopt`）或只读查看任意线程历史（`history`） | - |
 | `/codex models` `/codex model` | 查看账号实时可用模型与思考强度；查看或设置默认模型 | - |
 | `/codex setup` | 健康检查（`--probe` 零模型沙盒探针，`--doctor` 调 `codex doctor`） | - |
@@ -120,15 +120,15 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 |---|---|
 | `--read` `--write` `--auto` | 指定权限级别（`review`、`adversarial-review`、`transfer` 仅允许 `read`）。 |
 | `--model <slug\|别名>` `--effort <effort>` | 通过规范 slug 或家族别名指定模型（不接受显示名，可用 `/codex models` 查看 slug）及思考强度。 |
-| `--resume [uuid]` | 按完整 UUID 续聊插件受管线程，省略 UUID 时使用最近一条符合条件的线程。 |
-| `--fork <uuid>` | 按完整 UUID 从插件受管线程分叉。 |
+| `--resume [uuid]` | 按完整 UUID 续聊插件纳管对话，省略 UUID 时使用最近一条符合条件的对话。 |
+| `--fork <uuid>` | 按完整 UUID 从插件纳管对话分叉。 |
 | `--detach` / `--sync` | 分离到独立后台 Worker 运行，或直接同步阻塞在 MCP `codex_wait`。 |
 | `--timeout <秒>` | 可选任务时限（20 到 86400 秒）；不传则不限时。 |
 | `--base <ref>` / `--commit <sha>` | 审查相对于某分支/引用的提交改动，或审查单个提交。 |
 | `--native-review` | 仅在新线程标准目标的 `review` 上启用 Codex 原生 `review/start`（需要焦点、显式 `--effort`、`--resume` 或 `--fork` 时请用默认结构化审查）。 |
 | `--web-search <live\|cached\|disabled>` | 覆盖本次运行的 Codex 原生网页搜索模式。 |
 | `--source <transcript.jsonl>` | `/codex transfer` 时显式指定 Antigravity 会话记录路径。 |
-| `--save-to <path>` / `--overwrite` | 将任务结果（`result`）或线程历史（`threads history`）保存到文件（默认不覆盖已有文件，需显式 `--overwrite`）。 |
+| `--save-to <path>` / `--overwrite` | 将线程历史（`threads history`）保存到文件，或在 `export <jobId> <path> --overwrite`、`threads history --save-to <path> --overwrite` 时允许覆盖已有文件。 |
 | `--force` | 配合 `/codex cancel <job-id> --force` 在核实 Worker 后仅本地结案单条失联任务（不能与 `--all` 同用）；配合 `/codex threads adopt --force <uuid...>` 将其他工作区或原目录已缺失的线程绑定到当前工作区。 |
 
 ## 权限级别
@@ -143,7 +143,7 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 | 运行终端命令 | 只读沙盒（Shell 断网） | 工作区沙盒（Shell 断网） | 工作区沙盒（Shell 断网；由 Codex `auto_review` 审查） |
 | 本地 Git 写操作（`add`、`commit`、`reset`、`clean` 等） | 否 | 审批拦截 `decline` | 交由 Codex `auto_review` 决定 |
 | 远端推送与发布（`git push`、`gh`、`* publish`、`docker push`） | 否 | 审批拦截 `decline` | 审批拦截 `decline`（路由到客户端时） |
-| Codex 原生 `web_search` 默认值 | `cached`（`/codex research` 显式传 `live`） | `cached` | `live` |
+| Codex 原生 `web_search` 默认值 | `cached`（Antigravity `/codex research` 显式传 `live`；独立 CLI 沿用 `cached`） | `cached` | `live` |
 | Codex 自身外部 MCP 工具 | 关闭（启动前强制核验） | 关闭（启动前强制核验） | 继承用户配置 |
 | 磁盘敏感文件（`.env`、`*.key` 等） | 会话权限软约束（且不纳入审查概览） | 会话权限软提醒 | 会话权限软提醒 |
 
@@ -178,35 +178,35 @@ cp -r plugins/codex /path/to/your/project/.agents/plugins/agy-codex
 
 - **默认后台模式（Attached）**：通过 Antigravity 原生后台任务运行 `agy-codex-wait`，不阻塞对话、实时流式显示进度、不消耗子 Agent 额度；你手动停止任务时立刻通知 Codex 中断回合。
 - **同步模式（`--sync`）**：直接阻塞在 MCP `codex_wait`，不走终端等待命令（适合禁止放行终端沙盒的环境）。
-- **分离模式（`--detach`）**：拉起独立于 MCP Server 的后台 Worker 进程，重载 MCP 或重启 Antigravity 均不中断，后续用 `/codex status`、`/codex result`、`/codex export` 和 `/codex cancel` 管理。
+- **分离模式（`--detach`）**：拉起独立于 MCP Server 的后台 Worker 进程，重载 MCP 或重启 Antigravity 均不中断，后续用 `/codex status`、`/codex result`、`/codex export` 和 `/codex cancel <job-id>`（或 `--all`）管理。
 - **失联任务处理**：若 Worker 停止心跳但无法确认其进程已退出，任务会进入 `stalled` 状态并继续保护对应线程不被并发续聊或删除。请先核实后台进程状态，再运行 `/codex cancel <job-id> --force` 在本地结案（进程清理状态会如实标为未确认）。
 
 ## 续聊、分叉与线程清理
 
 - **续聊与分叉**：
-  - 在 Antigravity（MCP）中，裸 `--resume` 要求已绑定当前宿主会话，且仅续接**当前对话**最近一条 Codex 线程（不会串到其他对话，也不会选到 `/codex transfer` 交接线程）；
-  - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接线程并打印所选线程 ID；
-  - 续聊、分叉和线程管理（`show` / `release` / `clean` / `delete`）的显式线程 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID；如需将已有的非归档 Codex 对话（含 `/codex transfer` 线程）纳入插件管理，请先运行 `/codex threads discover [--scope workspace|all] [--lines 1..100]` 发现，再用 `/codex threads adopt [--force] <uuid...>` 显式纳管。
-  - 针对同一条正在运行或失联的线程，并发 `--resume` 会被安全拒绝。
+  - 在 Antigravity（MCP）中，裸 `--resume` 要求已绑定当前宿主 `session`，且仅续接**当前宿主会话**最近一条纳管对话（不会串到其他会话，也不会选到 `/codex transfer` 交接线程）；
+  - 在独立 CLI 中，裸 `--resume` 可选择当前工作区最近一条非交接对话并打印所选线程 ID；
+  - 续聊、分叉和对话管理（`show` / `release` / `clean` / `delete`）的显式 ID 统一使用插件台账内的完整 UUID。列表和预览直接展示完整 UUID，不接受未纳管的外部 UUID；如需将已有的非归档 Codex 线程（含 `/codex transfer` 线程）纳入插件管理，请先运行 `/codex threads discover [--scope workspace|all] [--lines 1..100]` 发现，再用 `/codex threads adopt [--force] <uuid...>` 显式纳管。
+  - 针对同一条正在运行或失联的对话，并发 `--resume` 会被安全拒绝。
 - **直接操作 Codex 线程（`/codex threads`）**：
   - `/codex threads discover`（只读，默认 `--scope workspace`、`--lines 20`，上限 `100`）只查 Codex 非归档分区，列出尚未被插件纳管的线程，自动排除子代理与 `ephemeral` 临时线程，并对本地已知的 `transfer` 交接线程做标注。
-  - `/codex threads adopt [--force] <uuid...>` 核实每条完整 UUID 属于 Codex 中存在、非归档、非子代理、非临时的线程，并以与新开对话相同的方式绑定到当前工作区与当前 Antigravity 会话（`--force` 仅跳过远端 `cwd` 存在性与工作区一致检查，不覆盖已纳管条目）。裸 `--resume` 仍只选通过插件聊过的线程（首次续聊需传 `--resume <uuid>`）；原 `transfer` 任务及迁移稿副本始终保持独立，归 `/codex jobs` 管理。
+  - `/codex threads adopt [--force] <uuid...>` 核实每条完整 UUID 属于 Codex 中存在、非归档、非子代理、非临时的线程，并以与新开对话相同的方式绑定到当前工作区与当前 Antigravity 宿主会话（`--force` 仅跳过远端 `cwd` 存在性与工作区一致检查，不覆盖已纳管条目）。裸 `--resume` 仍只选通过插件聊过的对话（首次续聊需传 `--resume <uuid>`）；原 `transfer` 任务及迁移稿副本始终保持独立，归 `/codex jobs` 管理。
   - `/codex threads history <uuid>` 可只读查看任意 Codex 线程（无论是否已纳管）的历史回合，不消耗模型调用且不写台账：`--mode info` 输出全部回合的结构表（状态、消息与工具计数、行数与字节数），`--mode summary`（默认）输出所选回合的确定性首尾摘要（默认最近 1 轮，支持 `--start-turn <N>`、`--max-turns <1..100>` 或 `--all`），`--mode content` 输出完整回合正文（可加 `--include-tool-output` 展开命令输出与文件 diff）。传入 `--save-to <path> [--overwrite]`（MCP 为 `destPath` / `overwrite`）可直接导出到当前工作区或当前会话产物目录。
-- **受管线程列表、释放与交互删除（`/codex conversations`）**：
-  - `/codex conversations list`（默认 `--scope session`，无宿主会话回退 `workspace`）和 `/codex conversations clean`（支持按显式 `<uuid...>` 预览，或按 `--scope workspace|all`（默认 `workspace`）配合 `--older-than 7d` / `--all` 筛选预览）对线程台账、`ledger.ack` 与任务清理队列严格只读（活跃任务存活状态仍可按需对账 `meta.json`）：在 Codex 端已缺失的受管线程会标为 `[missing in Codex]`，不自动删台账或清理任务，也不写确认状态。
-  - `/codex conversations release <uuid...>` 将线程移出插件管理，并级联清除其关联的插件任务、日志与未导出结果（Codex 端对话仍完整保留，`transfer` 独立任务与纳管前历史孤儿不受影响；如需留存某次输出请先用 `/codex export` 导出）。
+- **纳管对话列表、释放与交互删除（`/codex conversations`）**：
+  - `/codex conversations list`（省略 `--scope` 默认 `session`，未绑定宿主会话时回退 `workspace`；显式传 `--scope session` 但未绑定宿主会话时硬报错并列出全部来源）、`/codex conversations show <uuid>`（MCP 参数为 `id`）和 `/codex conversations clean`（支持按显式 `<uuid...>` 预览，或按 `--scope workspace|all`（默认 `workspace`）配合 `--older-than 7d` / `--all` 筛选预览）对对话台账、`ledger.ack` 与任务清理队列严格只读（活跃任务存活状态仍可按需对账 `meta.json`）：在 Codex 端已缺失的纳管对话会标为 `[missing in Codex]`，不自动删台账或清理任务，也不写确认状态。
+  - `/codex conversations release <uuid...>` 将对话移出插件管理，并级联清除其关联的插件任务、日志与未导出结果（Codex 端底层线程仍完整保留，`transfer` 独立任务与纳管前历史孤儿不受影响；如需留存某次输出请先用 `/codex export` 导出）。
   - 删除时，Antigravity 会列明子代理级联影响及本地任务清理范围并让用户选择，再提交确认过的完整 UUID。插件工作流面向交互式 Antigravity 会话，不支持无头模式。
-  - 手工使用独立 CLI 时，可先预览，再运行 `codex-companion.mjs conversations delete <uuid...>`，删除 Codex 远端线程并级联清除关联的插件任务与未导出结果。
-  - 释放与删除均会拦截存在活跃任务的线程；删除还要求线程来源覆盖完整，在每条请求发出前核查当时的本地占用，之后由 Codex 仲裁删除并处理级联。
+  - 手工使用独立 CLI 时，可先预览，再运行 `codex-companion.mjs conversations delete <uuid...>`，删除 Codex 远端底层线程并级联清除关联的插件任务与未导出结果。
+  - 释放与删除均会拦截存在活跃任务的对话；删除还要求线程来源覆盖完整，在每条请求发出前核查当时的本地占用，之后由 Codex 仲裁删除并处理级联。
 - **独立任务清理（`/codex jobs`）**：
-  - 归属受管对话的任务全量保留，直至该对话通过 `conversations release` 或 `delete` 级联清除（不再按 50 条滚动自动删除）。终态独立任务（含私有会话副本的 `transfer` 交接任务，以及未建出线程的失败/取消任务）支持通过 `/codex jobs clean [--scope workspace|all] [--older-than 7d|--all]`（默认 `--scope workspace`）或 `/codex jobs clean <jobId...>` 只读预览，经交互确认后由 `/codex jobs delete <jobId...>` 显式删除。
-  - 只要存在超过 7 天未活跃的受管线程或超过 7 天未更新的终态独立任务，任务结果页脚即给出范围感知的软提示（仅其他工作区有超时记录时会提示加 `--scope all`）。
+  - 归属纳管对话的任务全量保留，直至该对话通过 `conversations release` 或 `delete` 级联清除（不再按 50 条滚动自动删除）。终态独立任务（含私有会话副本的 `transfer` 交接任务，以及未建出线程的失败/取消任务）支持通过 `/codex jobs clean [--scope workspace|all] [--older-than 7d|--all]`（默认 `--scope workspace`）或 `/codex jobs clean <jobId...>` 只读预览，经交互确认后由 `/codex jobs delete <jobId...>` 显式删除。
+  - 只要存在超过 7 天未活跃的纳管对话或超过 7 天未更新的终态独立任务，任务结果页脚即给出范围感知的软提示（仅其他工作区有超时记录时会提示加 `--scope all`）。
 
 ## 查找任务与读取结果
 
-不传 `jobId` 时，`/codex status` 按最后更新时间倒序列出近期任务，支持 `--state <all|active|finished>`、`--category <all|thread|standalone>`、`--thread-id <uuid>`（默认 `--scope all`，与 `--category standalone` 互斥）、`--scope <workspace|all>`（默认 `workspace`）和 `--lines <数量>`。传入具体 `jobId` 时返回实时进度或完成回执，单任务可加 `--wait`。
+不传 `jobId` 时，`/codex status` 按最后更新时间倒序列出近期任务，支持 `--state <all|active|finished>`、`--category <all|conversation|standalone>`、`--scope <workspace|all>`（默认 `workspace`）或 `--thread-id <uuid>`（固定跨全部工作区查找，与 `--scope` 互斥，支持搭配 `--category standalone`），以及 `--lines <数量>`。传入具体 `jobId` 时返回实时进度或完成回执，单任务可加 `--wait`。
 
-用 `/codex result <jobId>` 查看任务元信息或正文：`--mode info` 仅返回回执元信息，`--mode summary`（默认）返回回执加前 20 行预览，`--mode content` 按行段（默认 `--start-line 1 --max-lines 200`）或全文（`--all`）读取。用 `/codex export <jobId> <path>`（独立 CLI 为 `result <jobId> --save-to <path>`）可将完整原文直接保存到磁盘，避免正文进入主代理上下文。
+用 `/codex result <jobId>` 查看任务元信息或正文：`--mode info` 仅返回回执元信息，`--mode summary`（默认）返回回执加前 20 行预览，`--mode content` 按行段（默认 `--start-line 1 --max-lines 200`）或全文（`--all`）读取。用 `/codex export <jobId> <path> [--overwrite]`（独立 CLI 同为 `export <jobId> <path> [--overwrite]`）可将完整原文直接保存到磁盘，避免正文进入主代理上下文。取消活跃任务须显式指定 `/codex cancel <jobId> [--force]` 或 `/codex cancel --all`。
 
 ## 本地数据
 

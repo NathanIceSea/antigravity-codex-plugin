@@ -256,7 +256,7 @@ describe("P1 lifecycle, locking, IPC isolation, retry safety, and global thread 
       await mcp1.request("initialize", { protocolVersion: "2025-06-18" });
       mcp1.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
       const started = await mcp1.callTool("codex_start", {
-        kind: "ask", workspace: repo, conversationId: "conv-parent-kill", prompt: "TRIGGER_SLOW_TURN parent kill",
+        kind: "ask", workspace: repo, session: "conv-parent-kill", prompt: "TRIGGER_SLOW_TURN parent kill",
       });
       const jobId = started.structuredContent.id;
       // Wait briefly until worker claims job as running
@@ -578,7 +578,7 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     };
     const run = (ids, signal) => conversationsCommand({ cwd: repo, action: "delete", ids }, { controlPlane, signal });
 
-    await assert.rejects(() => run([root, "deadbeef"]), /full thread UUID/);
+    await assert.rejects(() => run([root, "deadbeef"]), /full conversation UUID/);
     list.sourceCoverageComplete = false;
     await assert.rejects(() => run([root]), /source coverage/);
     list.sourceCoverageComplete = true;
@@ -716,10 +716,10 @@ it("fails closed on incomplete delete coverage and records dispatched outcomes t
     const ledgerPath = join(tmp, "agy", "conversations.json");
     const ledgerBeforeReads = readFileSync(ledgerPath, "utf8");
     const stRo = await statusCommand({ cwd: repo, scope: "all" });
-    assert.ok(stRo.data.jobs.some((j) => j.jobId === pendingTrackJid && j.category === "thread"));
+    assert.ok(stRo.data.jobs.some((j) => j.jobId === pendingTrackJid && j.category === "conversation"));
     const listRo = await conversationsCommand({ cwd: repo, action: "list", scope: "all" }, { controlPlane: readMissingCp });
     assert.ok(listRo.entries.some((e) => e.id === pendingTrackTid));
-    const showRo = await conversationsCommand({ cwd: repo, action: "show", ids: [pendingTrackTid] });
+    const showRo = await conversationsCommand({ cwd: repo, action: "show", id: pendingTrackTid });
     assert.equal(showRo.entry.id, pendingTrackTid);
     const cleanRo = await conversationsCommand({ cwd: repo, action: "clean", all: true }, { controlPlane: readMissingCp });
     assert.ok(cleanRo.candidates.some((c) => c.id === pendingTrackTid));

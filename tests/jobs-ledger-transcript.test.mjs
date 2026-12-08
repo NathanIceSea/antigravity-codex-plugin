@@ -67,13 +67,13 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
       writeFileSync(jobPaths(idStale).heartbeat, "");
       assert.equal(reconcile(readJob(idStale), { nowUptime: uptime() + 61 })?.status, "failed");
 
-      // Job lifecycle categorization partitions jobs cleanly into `thread` vs `standalone`
+      // Job lifecycle categorization partitions jobs cleanly into `conversation` vs `standalone`
       const activeId = reserveJobId();
       createJob(root, { id: activeId, kind: "ask", level: "read" });
       claimJob(activeId, { pid: 105, nonce: "live" });
       const trackedSet = new Set(["11111111-1111-1111-1111-111111111111"]);
-      assert.equal(jobCategory(readJob(activeId), trackedSet), "thread");
-      assert.equal(jobCategory(readJob(id1), trackedSet), "thread");
+      assert.equal(jobCategory(readJob(activeId), trackedSet), "conversation");
+      assert.equal(jobCategory(readJob(id1), trackedSet), "conversation");
       assert.equal(jobCategory(readJob(idStale), trackedSet), "standalone");
       const transferId = reserveJobId();
       createJob(root, { id: transferId, kind: "transfer", level: "read" });
@@ -181,7 +181,7 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
       for (const bad of ["deadbe", "deadbeef", "deadbeef1", "20261205-030743-0123456789abcdef", "deadbeef-1111"]) {
         assert.match(ledger.resolveIds([bad]).errors[0], /Use a full UUID/);
       }
-      assert.match(ledger.resolveIds([external]).errors[0], /No tracked thread has id/);
+      assert.match(ledger.resolveIds([external]).errors[0], /No tracked conversation has id/);
 
       // Pure read-only snapshot overlays unacknowledged track ops without writing conversations.json or ledger.ack
       const beforeText = readFileSync(ledgerFile, "utf8");
@@ -235,11 +235,11 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
       const rec = readHostSession("conv-123");
       assert.equal(rec.transcriptPath, trPath);
 
-      const picked = pickTranscript({ conversationId: "conv-123" });
+      const picked = pickTranscript({ session: "conv-123" });
       assert.ok(picked.path && picked.path.endsWith("transcript.jsonl"));
 
-      // Different conversation MUST NOT pick conv-123's transcript
-      const wrong = pickTranscript({ conversationId: "conv-other" });
+      // Different session MUST NOT pick conv-123's transcript
+      const wrong = pickTranscript({ session: "conv-other" });
       assert.equal(wrong.path, null);
 
       // Valid --source inside appData passes; outside fails
@@ -248,7 +248,7 @@ describe("jobs state machine, ledger completeness, and host transcript binding",
       writeFileSync(outside, "{}\n");
       assert.throws(() => validateSource(outside), /must be inside an Antigravity data directory/);
       recordHostSession({ conversationId: "conv-456", transcriptPath: null });
-      assert.equal(pickTranscript({ conversationId: "conv-456" }).path, null);
+      assert.equal(pickTranscript({ session: "conv-456" }).path, null);
     } finally {
       if (prevHome === undefined) delete process.env.AGY_CODEX_HOME;
       else process.env.AGY_CODEX_HOME = prevHome;

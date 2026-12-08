@@ -28,9 +28,9 @@ own judgment.
 
 ## Execution Protocol
 
-1. **Start (`codex_start`)**: Always pass `conversationId` (from `<user_information>`) and
-   `workspace`. Forward text after a final `--prompt` verbatim; otherwise write a self-contained
-   request or brief. Show `startLine` before waiting.
+1. **Start (`codex_start`)**: Always pass `session` (from `<user_information>`'s `Conversation ID`)
+   and `workspace`. Forward text after a final `--prompt` verbatim; otherwise write a
+   self-contained request or brief. Show `startLine` before waiting.
 2. **Wait**:
    - **Attached (default)**: Run the literal `waitCommand` via `run_command` with
      `BypassSandbox: true` and `WaitMsBeforeAsync: 5000` (no variable expansions or shell chaining)
@@ -41,10 +41,11 @@ own judgment.
      stop.
 3. **Consume output**: Inspect the receipt, then read with `codex_result` (`summary` default,
    `info`, or `content` with `startLine`/`maxLines` or `all: true`) or save directly with
-   `codex_export_result` for large or save-first outputs without loading them into context.
+   `codex_export_result` (`/codex export`) for large or save-first outputs without loading them into
+   context.
 4. **Admin commands**: Call `codex_status`, `codex_cancel`, `codex_threads`, `codex_conversations`,
    `codex_jobs`, `codex_models`, `codex_model`, and `codex_setup` directly according to their MCP
-   tool schemas, passing `conversationId` and `workspace` where accepted.
+   tool schemas, passing `session` and `workspace` where accepted.
 
 ## Mode-Specific Rules
 

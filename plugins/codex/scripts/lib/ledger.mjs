@@ -551,19 +551,19 @@ export function list({ workspace = null, hostSession = null, snapshot = null } =
     .sort((a, b) => String(b.lastUsedAt || "").localeCompare(String(a.lastUsedAt || "")));
 }
 
-/** Resolve full UUIDs strictly against the global tracked thread ledger (or a single request snapshot). */
+/** Resolve full UUIDs strictly against the global tracked conversation ledger (or a single request snapshot). */
 export function resolveIds(inputs, { snapshot = null } = {}) {
   const { conversations } = snapshot || loadStrict();
   const ids = [];
   const errors = [];
   for (const raw of inputs) {
     if (!isThreadId(raw)) {
-      errors.push(`Invalid thread id ${JSON.stringify(raw)}. Use a full UUID.`);
+      errors.push(`Invalid conversation id ${JSON.stringify(raw)}. Use a full UUID.`);
       continue;
     }
     const id = raw.toLowerCase();
     if (Object.hasOwn(conversations, id)) ids.push(id);
-    else errors.push(`No tracked thread has id ${id}.`);
+    else errors.push(`No tracked conversation has id ${id}.`);
   }
   return { ids: [...new Set(ids)], errors };
 }

@@ -60,8 +60,11 @@ export function makeFakeEnv(baseDir, extra = {}) {
   const appData = join(baseDir, "agy-app-data");
   mkdirSync(home, { recursive: true });
   mkdirSync(appData, { recursive: true });
+  const base = { ...process.env };
+  delete base.ANTIGRAVITY_CONVERSATION_ID;
+  delete base.AGY_CODEX_SESSION_ID;
   return {
-    ...process.env,
+    ...base,
     AGY_CODEX_HOME: home,
     AGY_CODEX_DATA_DIR: home,
     AGY_CODEX_PLUGIN_ROOT: PLUGIN_ROOT,
